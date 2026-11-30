@@ -19,7 +19,9 @@ mod recall;
 pub mod support;
 pub use filtered::{FilterReport, build_elastic_buckets, filter_dev};
 pub use pruning::{PruningReport, pruning_dev};
-pub use recall::{diagnose_recall, tune_bounded_rescue, tune_regional_rerank};
+pub use recall::{
+    Reachability, diagnose_recall, reachability, tune_bounded_rescue, tune_regional_rerank,
+};
 
 const STRATEGIES: [Strategy; 3] = [Strategy::Bm25, Strategy::Global, Strategy::Regional];
 

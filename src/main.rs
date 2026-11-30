@@ -77,6 +77,14 @@ enum Command {
         #[arg(long)]
         db: PathBuf,
     },
+    /// Build and save passage title-mention links next to an index.
+    LinksBuild {
+        #[arg(long)]
+        db: PathBuf,
+        /// Write the build report here instead of stdout.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Tune bounded global lexical rescue on development queries only.
     RescueDev {
         #[arg(long)]
@@ -159,15 +167,20 @@ enum Command {
         dev: PathBuf,
         #[arg(long)]
         frozen_report: PathBuf,
-        #[arg(long)]
-        elastic_url: String,
-        #[arg(long)]
-        elastic_index: String,
+        #[arg(long, required_unless_present = "reachability")]
+        elastic_url: Option<String>,
+        #[arg(long, required_unless_present = "reachability")]
+        elastic_index: Option<String>,
         #[arg(long)]
         out: PathBuf,
         /// Sweep regional reranker weights and write the selected weights here.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "reachability")]
         tune_rerank: Option<PathBuf>,
+        /// Run the frozen Loci plan in process and report whether missing multi-hop
+        /// support is one link, HNSW neighbour or region step from the top hits.
+        /// Needs `loci links-build`; Elasticsearch is not used.
+        #[arg(long)]
+        reachability: bool,
     },
     /// Report how often every required passage is in the top 2, 5, 10, 20 and 100 hits.
     ///
@@ -473,6 +486,21 @@ fn main() -> Result<()> {
                 "bytes": std::fs::metadata(&path)?.len(),
             }))?;
         }
+        Command::LinksBuild { db, out } => {
+            let mut engine = Engine::open(&db)?;
+            let started = std::time::Instant::now();
+            let (path, stats) = engine.build_links()?;
+            let report = serde_json::json!({
+                "path": path,
+                "build_ms": started.elapsed().as_secs_f64() * 1000.0,
+                "bytes": std::fs::metadata(&path)?.len(),
+                "stats": stats,
+            });
+            match out {
+                Some(out) => write_json(&out, &report)?,
+                None => print_json(&report)?,
+            }
+        }
         Command::RescueDev {
             db,
             dev,
@@ -570,10 +598,19 @@ fn main() -> Result<()> {
             elastic_index,
             out,
             tune_rerank,
+            reachability,
         } => {
             let mut engine = Engine::open(&db)?;
             let queries = jsonl::<Query>(&dev)?;
             let frozen = json::<bench::FrozenComparison>(&frozen_report)?;
+            if reachability {
+                let report = bench::reachability(&mut engine, &queries, &frozen)?;
+                write_json(&out, &report)?;
+                return Ok(());
+            }
+            let (Some(elastic_url), Some(elastic_index)) = (elastic_url, elastic_index) else {
+                anyhow::bail!("--elastic-url and --elastic-index are required");
+            };
             let client = elastic::Client::new(&elastic_url, &elastic_index)?;
             if let Some(weights) = tune_rerank {
                 let tuning = bench::tune_regional_rerank(&mut engine, &queries, &frozen, &client)?;

@@ -152,6 +152,11 @@ impl Graph {
         self.links.len()
     }
 
+    /// Layer-0 neighbours of `id`.
+    pub fn neighbors(&self, id: usize) -> &[usize] {
+        self.links[id].first().map_or(&[], Vec::as_slice)
+    }
+
     pub fn save(&self, path: &Path, manifest: &str) -> Result<()> {
         let temporary = path.with_extension("hnsw.tmp");
         let mut out = BufWriter::new(File::create(&temporary)?);

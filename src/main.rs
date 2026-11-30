@@ -169,6 +169,22 @@ enum Command {
         #[arg(long)]
         tune_rerank: Option<PathBuf>,
     },
+    /// Report how often every required passage is in the top 2, 5, 10, 20 and 100 hits.
+    ///
+    /// Scores each strategy in bench traces (repeat 0), and with `--db` and
+    /// `--frozen-report` also runs the frozen Loci plan in process on the query vectors.
+    SupportDepth {
+        #[arg(long)]
+        queries: PathBuf,
+        #[arg(long)]
+        traces: Vec<PathBuf>,
+        #[arg(long, requires = "frozen_report")]
+        db: Option<PathBuf>,
+        #[arg(long, requires = "db")]
+        frozen_report: Option<PathBuf>,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Profile regional query phases with the settings from a prior comparison.
     Profile {
         #[arg(long)]
@@ -567,6 +583,25 @@ fn main() -> Result<()> {
                 let diagnosis = bench::diagnose_recall(&mut engine, &queries, &frozen, &client)?;
                 write_json(&out, &diagnosis)?;
             }
+        }
+        Command::SupportDepth {
+            queries,
+            traces,
+            db,
+            frozen_report,
+            out,
+        } => {
+            let queries = jsonl::<Query>(&queries)?;
+            let mut report = Vec::new();
+            for path in &traces {
+                report.extend(bench::support::from_traces(&queries, path)?);
+            }
+            if let (Some(db), Some(path)) = (db, frozen_report) {
+                let mut engine = Engine::open(&db)?;
+                let frozen = json::<bench::FrozenComparison>(&path)?;
+                report.push(bench::support::live(&mut engine, &queries, &frozen)?);
+            }
+            write_json(&out, &report)?;
         }
         Command::Profile {
             db,

@@ -182,6 +182,21 @@ enum Command {
         #[arg(long)]
         reachability: bool,
     },
+    /// Tune the palace walk on development queries only, in process, from a frozen
+    /// Loci plan. Needs `loci links-build`; Elasticsearch is not used.
+    WalkDev {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long)]
+        dev: PathBuf,
+        #[arg(long)]
+        frozen_report: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        /// Write the frozen report with the selected walk on its Loci plan here.
+        #[arg(long)]
+        freeze: Option<PathBuf>,
+    },
     /// Report how often every required passage is in the top 2, 5, 10, 20 and 100 hits.
     ///
     /// Scores each strategy in bench traces (repeat 0), and with `--db` and
@@ -428,6 +443,7 @@ impl From<Settings> for SearchConfig {
             regional_rerank: None,
             identifier_rerank: None,
             elastic_rerank: None,
+            walk: None,
         }
     }
 }
@@ -619,6 +635,24 @@ fn main() -> Result<()> {
             } else {
                 let diagnosis = bench::diagnose_recall(&mut engine, &queries, &frozen, &client)?;
                 write_json(&out, &diagnosis)?;
+            }
+        }
+        Command::WalkDev {
+            db,
+            dev,
+            frozen_report,
+            out,
+            freeze,
+        } => {
+            let mut engine = Engine::open(&db)?;
+            let queries = jsonl::<Query>(&dev)?;
+            let frozen = json::<bench::FrozenComparison>(&frozen_report)?;
+            let tuning = bench::walk_dev(&mut engine, &queries, &frozen)?;
+            write_json(&out, &tuning)?;
+            match (freeze, tuning.selected) {
+                (Some(path), Some(walk)) => bench::freeze_walk(&frozen_report, &walk, &path)?,
+                (Some(_), None) => eprintln!("No walk beat the baseline; nothing frozen"),
+                _ => {}
             }
         }
         Command::SupportDepth {

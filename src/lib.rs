@@ -14,6 +14,7 @@ mod regional;
 pub mod remote;
 pub mod store;
 mod topology;
+pub mod walk;
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};

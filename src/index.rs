@@ -419,6 +419,7 @@ pub struct Engine {
     graph: Option<Graph>,
     dense_graph: Option<Graph>,
     links: Option<Links>,
+    places: Option<crate::walk::Places>,
     regional: Option<RegionalIndex>,
     pub(crate) palace: Option<PalaceStats>,
     path: PathBuf,
@@ -499,6 +500,7 @@ impl Engine {
             graph: None,
             dense_graph: None,
             links: None,
+            places: None,
             regional: None,
             palace,
             path: path.to_path_buf(),
@@ -654,6 +656,20 @@ impl Engine {
         self.links.as_ref().expect("prepared links")
     }
 
+    /// Load the link graph and invert leaf memberships for the palace walk.
+    pub(crate) fn prepare_walk(&mut self) -> Result<()> {
+        self.prepare_links()?;
+        if self.places.is_none() {
+            self.places = Some(crate::walk::Places::build(&self.topology, self.ids.len()));
+        }
+        Ok(())
+    }
+
+    /// Links and leaf places, after [`Engine::prepare_walk`].
+    pub(crate) fn walk_graph(&self) -> Option<(&Links, &crate::walk::Places)> {
+        self.links.as_ref().zip(self.places.as_ref())
+    }
+
     /// Saved graphs are tied to these vectors, not only to the passage count.
     fn graph_identity(&self) -> Result<String> {
         use sha2::{Digest, Sha256};
@@ -733,6 +749,9 @@ impl Engine {
             );
             self.prepare_lexical()?;
             self.prepare_dense_graph()?;
+        }
+        if config.walk.is_some() && strategy.uses_rescue() {
+            self.prepare_walk()?;
         }
         Ok(())
     }

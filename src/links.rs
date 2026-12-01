@@ -11,7 +11,7 @@ use std::{
 };
 
 const FILE_MAGIC: &[u8; 8] = b"LOCILINK";
-const FILE_VERSION: u32 = 1;
+const FILE_VERSION: u32 = 2;
 /// Longest title, in tokens, that the body scan can match.
 pub const MAX_TITLE_TOKENS: usize = 8;
 /// Passages one title may name before the extra ones are dropped.
@@ -150,6 +150,9 @@ pub struct Links {
     out_targets: Vec<u32>,
     in_offsets: Vec<u64>,
     in_targets: Vec<u32>,
+    /// Normalized title key per passage (0 when the passage is not a link target), so
+    /// a walk can tell which out-links came from one ambiguous title.
+    titles: Vec<u64>,
 }
 
 impl Links {
@@ -165,6 +168,7 @@ impl Links {
         let stopwords = STOPWORDS.iter().copied().collect::<HashSet<_>>();
         let mut titles = TitleMap::default();
         let mut overfull = HashSet::new();
+        let mut keys = vec![0_u64; passages.len()];
         for (id, (title, _)) in passages.iter().enumerate() {
             let Some(title) = title else { continue };
             stats.titled += 1;
@@ -193,6 +197,7 @@ impl Links {
             let targets = titles.entry(key).or_default();
             if targets.len() < MAX_TARGETS {
                 targets.push(id as u32);
+                keys[id] = key.max(1);
             } else {
                 overfull.insert(key);
             }
@@ -240,9 +245,15 @@ impl Links {
                 out_targets,
                 in_offsets,
                 in_targets,
+                titles: keys,
             },
             stats,
         )
+    }
+
+    /// Normalized title key of `id`, or 0 when it is not a link target.
+    pub fn title_key(&self, id: usize) -> u64 {
+        self.titles[id]
     }
 
     pub fn len(&self) -> usize {
@@ -297,6 +308,9 @@ impl Links {
                 out.write_all(&target.to_le_bytes())?;
             }
         }
+        for &key in &self.titles {
+            out.write_all(&key.to_le_bytes())?;
+        }
         out.into_inner()?.sync_all()?;
         std::fs::rename(&temporary, path)?;
         Ok(())
@@ -349,11 +363,16 @@ impl Links {
         };
         let (out_offsets, out_targets) = read_rows()?;
         let (in_offsets, in_targets) = read_rows()?;
+        let mut titles = Vec::with_capacity(nodes);
+        for _ in 0..nodes {
+            titles.push(u64::from_le_bytes(read_array(&mut input)?));
+        }
         Ok(Some(Self {
             out_offsets,
             out_targets,
             in_offsets,
             in_targets,
+            titles,
         }))
     }
 }
@@ -468,6 +487,11 @@ mod tests {
         assert_eq!(links.incoming(3), [0, 4, 6]);
         assert_eq!(links.incoming(0), [1, 3]);
         assert_eq!(links.hubs(1), [(3, 3)]);
+        // Both "Thriller" passages share one title key; dropped titles have none.
+        assert_eq!(links.title_key(1), links.title_key(2));
+        assert_ne!(links.title_key(1), 0);
+        assert_ne!(links.title_key(0), links.title_key(1));
+        assert_eq!([4, 5, 6].map(|id| links.title_key(id)), [0, 0, 0]);
 
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("index.sqlite.links");

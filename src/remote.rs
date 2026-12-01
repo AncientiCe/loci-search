@@ -151,6 +151,7 @@ impl Client {
                     global_lexical_rank: None,
                     graph_rank: None,
                     routes: Vec::new(),
+                    walked_from: None,
                 })
             })
             .collect::<Result<Vec<_>>>()?;

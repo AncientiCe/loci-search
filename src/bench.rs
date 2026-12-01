@@ -17,11 +17,13 @@ mod filtered;
 mod pruning;
 mod recall;
 pub mod support;
+mod walk;
 pub use filtered::{FilterReport, build_elastic_buckets, filter_dev};
 pub use pruning::{PruningReport, pruning_dev};
 pub use recall::{
     Reachability, diagnose_recall, reachability, tune_bounded_rescue, tune_regional_rerank,
 };
+pub use walk::{WalkTuning, freeze_walk, walk_dev};
 
 const STRATEGIES: [Strategy; 3] = [Strategy::Bm25, Strategy::Global, Strategy::Regional];
 
@@ -375,7 +377,7 @@ struct PairedEffects {
     recall_at_100: Interval,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize)]
 struct Interval {
     mean: f64,
     lower_95: f64,
@@ -1193,6 +1195,11 @@ fn paired(
         .zip(elastic)
         .filter_map(|(a, b)| Some(field(a.quality)? - field(b.quality)?))
         .collect::<Vec<_>>();
+    bootstrap(&differences)
+}
+
+/// Mean of paired per-query differences with a 95% bootstrap interval (2,000 resamples).
+fn bootstrap(differences: &[f64]) -> Option<Interval> {
     if differences.is_empty() {
         return None;
     }

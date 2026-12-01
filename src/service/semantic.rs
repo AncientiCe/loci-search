@@ -118,11 +118,7 @@ impl Projection {
         let reader = |changed: &BTreeSet<String>| -> Result<Vec<Passage>> {
             let documents = snapshot.eligible_among(changed, filter, principals)?;
             let (mut passages, missing) = snapshot.encoded_passages(&documents, manifest)?;
-            let mut guard = lock(encoder)?;
-            passages.extend(encode(
-                missing.into_iter().map(|i| &documents[i]),
-                &mut guard,
-            )?);
+            passages.extend(encode_missing(&documents, &missing, encoder)?);
             Ok(passages)
         };
         match cached.as_ref() {
@@ -547,6 +543,29 @@ fn encode<'a>(
     Ok(passages)
 }
 
+/// Embed the `missing` documents. Writes store their vectors, so this is usually empty, and
+/// then the document encoder, which a write holds while it embeds, is never waited on.
+fn encode_missing(
+    documents: &[Document],
+    missing: &[usize],
+    encoder: &Mutex<LocalEncoder>,
+) -> Result<Vec<Passage>> {
+    with_encoder(!missing.is_empty(), encoder, |guard| {
+        encode(missing.iter().map(|&i| &documents[i]), guard)
+    })
+}
+
+fn with_encoder<T, R: Default>(
+    needed: bool,
+    encoder: &Mutex<T>,
+    run: impl FnOnce(&mut T) -> Result<R>,
+) -> Result<R> {
+    if !needed {
+        return Ok(R::default());
+    }
+    run(&mut *lock(encoder)?)
+}
+
 /// Build a projection of every passage `principals` may read at `snapshot`, or `None` when
 /// none has text. Only embedding holds the encoder lock, so searches keep embedding queries
 /// while the index and graph build.
@@ -563,12 +582,7 @@ fn project(
         return Ok(None);
     }
     let (mut passages, missing) = snapshot.encoded_passages(&documents, embedding)?;
-    let mut guard = lock(encoder)?;
-    passages.extend(encode(
-        missing.into_iter().map(|i| &documents[i]),
-        &mut guard,
-    )?);
-    drop(guard);
+    passages.extend(encode_missing(&documents, &missing, encoder)?);
     let count = passages.len();
     let workspace = tempfile::tempdir()?;
     let db = workspace.path().join("regional.sqlite");
@@ -611,6 +625,24 @@ fn spans(text: &str) -> Vec<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nothing_to_embed_never_waits_for_an_encoder_a_write_holds() {
+        let encoder = Arc::new(Mutex::new(()));
+        let held = encoder.lock().unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let shared = encoder.clone();
+        std::thread::spawn(move || {
+            let result = with_encoder(false, &shared, |_| -> Result<Vec<Passage>> {
+                unreachable!("nothing to embed")
+            });
+            sender
+                .send(result.map(|passages| passages.len()).ok())
+                .unwrap();
+        });
+        let finished = receiver.recv_timeout(std::time::Duration::from_secs(5));
+        drop(held);
+        assert_eq!(finished.unwrap(), Some(0));
+    }
     #[test]
     fn spans_preserve_utf8_source_offsets() {
         let text = "βeta résumé ".repeat(130);

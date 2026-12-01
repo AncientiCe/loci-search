@@ -105,6 +105,16 @@ enum Command {
         #[arg(long)]
         index: String,
     },
+    /// Build an Elasticsearch comparison index from this index's passages and vectors and
+    /// report the bulk, refresh, and force-merge times.
+    ElasticBuild {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long)]
+        elastic_url: String,
+        #[arg(long)]
+        index: String,
+    },
     /// Compare filtered Loci and Elasticsearch with an exhaustive filtered top 100.
     FilterDev {
         #[arg(long)]
@@ -607,6 +617,15 @@ fn main() -> Result<()> {
             let frozen = json::<bench::FrozenComparison>(&frozen_report)?;
             let tuning = bench::tune_bounded_rescue(&mut engine, &development, &frozen)?;
             write_json(&out, &tuning)?;
+        }
+        Command::ElasticBuild {
+            db,
+            elastic_url,
+            index,
+        } => {
+            let engine = Engine::open(&db)?;
+            let client = loci_search::elastic::Client::new(&elastic_url, &index)?;
+            print_json(&client.build(&engine, None)?)?;
         }
         Command::ElasticBuckets {
             db,

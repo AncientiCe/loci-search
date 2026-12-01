@@ -46,6 +46,16 @@ pub enum Analyzer {
     English,
 }
 
+/// Wall-clock phases of [`Client::build`]. Bulk includes index creation.
+#[derive(Debug, Serialize)]
+pub struct BuildTimings {
+    pub documents: usize,
+    pub bulk_seconds: f64,
+    pub refresh_seconds: f64,
+    pub force_merge_seconds: f64,
+    pub total_seconds: f64,
+}
+
 pub struct Client {
     agent: Agent,
     base: String,
@@ -161,31 +171,45 @@ impl Client {
 
     /// Create this index from the Loci passages and vectors, adding an integer
     /// `bucket` field from `bucket_of(passage id)`, then merge it to one segment.
-    /// The mapping matches the comparison indexes built by `tools/fiqa.py`.
     pub(crate) fn build_bucketed(
         &self,
         engine: &Engine,
         bucket_of: impl Fn(&str) -> u32 + Sync,
     ) -> Result<()> {
+        self.build(engine, Some(&bucket_of)).map(drop)
+    }
+
+    /// Create this index from the Loci passages and vectors with four bulk workers, then
+    /// refresh it and merge it to one segment, timing each phase. The mapping matches the
+    /// comparison indexes built by `tools/fiqa.py`; `bucket_of` adds an integer `bucket`.
+    pub fn build(
+        &self,
+        engine: &Engine,
+        bucket_of: Option<&(dyn Fn(&str) -> u32 + Sync)>,
+    ) -> Result<BuildTimings> {
+        let started = std::time::Instant::now();
         let long: Agent = Agent::config_builder()
             .timeout_global(None)
             .proxy(None)
             .build()
             .into();
         let url = |route: &str| format!("{}/{}{route}", self.base, self.index);
+        let mut mapping = json!({"dynamic": "strict", "_source": {"excludes": ["embedding"]}, "properties": {
+            "text": {"type": "text", "analyzer": "standard", "fields": {
+                "english": {"type": "text", "analyzer": "english"}}},
+            "embedding": {"type": "dense_vector", "dims": engine.manifest.embedding.dimensions,
+                "similarity": "cosine",
+                "index_options": {"type": "hnsw", "m": 16, "ef_construction": 100}},
+            "passage_id": {"type": "keyword"}
+        }});
+        if bucket_of.is_some() {
+            mapping["properties"]["bucket"] = json!({"type": "integer"});
+        }
         long.put(url(""))
             .header("Content-Type", "application/json")
             .send_json(json!({
                 "settings": {"number_of_shards": 1, "number_of_replicas": 0, "refresh_interval": "-1"},
-                "mappings": {"dynamic": "strict", "_source": {"excludes": ["embedding"]}, "properties": {
-                    "text": {"type": "text", "analyzer": "standard", "fields": {
-                        "english": {"type": "text", "analyzer": "english"}}},
-                    "embedding": {"type": "dense_vector", "dims": engine.manifest.embedding.dimensions,
-                        "similarity": "cosine",
-                        "index_options": {"type": "hnsw", "m": 16, "ef_construction": 100}},
-                    "passage_id": {"type": "keyword"},
-                    "bucket": {"type": "integer"}
-                }}
+                "mappings": mapping
             }))
             .with_context(|| format!("create index {}", self.index))?;
         let conn = engine.conn.get()?;
@@ -228,11 +252,12 @@ impl Client {
                 let text: String = row.get(2)?;
                 serde_json::to_writer(&mut batch, &json!({"index": {"_id": id}}))?;
                 batch.push(b'\n');
-                serde_json::to_writer(
-                    &mut batch,
-                    &json!({"passage_id": id, "text": text, "bucket": bucket_of(&id),
-                        "embedding": engine.vectors[rowid]}),
-                )?;
+                let mut document = json!({"passage_id": id, "text": text,
+                    "embedding": engine.vectors[rowid]});
+                if let Some(bucket_of) = bucket_of {
+                    document["bucket"] = json!(bucket_of(&id));
+                }
+                serde_json::to_writer(&mut batch, &document)?;
                 batch.push(b'\n');
                 count += 1;
                 if count % 400 == 0 {
@@ -251,15 +276,26 @@ impl Client {
             }
             Ok(())
         })?;
+        let bulk_seconds = started.elapsed().as_secs_f64();
         eprintln!("Refreshing and merging to one segment");
+        let phase = std::time::Instant::now();
         long.post(url("/_refresh")).send_empty()?;
+        let refresh_seconds = phase.elapsed().as_secs_f64();
+        let phase = std::time::Instant::now();
         long.post(url("/_forcemerge?max_num_segments=1"))
             .send_empty()?;
+        let force_merge_seconds = phase.elapsed().as_secs_f64();
         long.put(url("/_settings"))
             .header("Content-Type", "application/json")
             .send_json(json!({"index": {"refresh_interval": "1s"}}))?;
         long.post(url("/_refresh")).send_empty()?;
-        Ok(())
+        Ok(BuildTimings {
+            documents: engine.ids.len(),
+            bulk_seconds,
+            refresh_seconds,
+            force_merge_seconds,
+            total_seconds: started.elapsed().as_secs_f64(),
+        })
     }
 
     fn get(&self, route: &str) -> Result<Value> {

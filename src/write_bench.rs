@@ -311,8 +311,9 @@ trait Target: Sync {
     fn refresh(&self, index: &str) -> Result<Option<f64>>;
     /// The engine's normal text search: hybrid on Loci, match + kNN on Elasticsearch.
     fn search(&self, index: &str, query: &SearchQuery) -> Result<Vec<String>>;
-    /// The search used to find a visibility marker.
-    fn marker_search(&self, index: &str, marker: &str) -> Result<Vec<String>>;
+    /// The search used to find a visibility marker. `text` is the full text of one marked
+    /// document, so a query that finds an indexed document does not depend on ranking luck.
+    fn marker_search(&self, index: &str, marker: &str, text: &str) -> Result<Vec<String>>;
     fn disk(&self, index: &str) -> Result<Value>;
     fn embeds_queries(&self) -> bool;
 }
@@ -349,6 +350,7 @@ impl Loci {
             "note": "loci serve does not expose its version; bench_version is this binary's",
             "index_settings": {"model": MODEL_NAME},
             "search_body": {"text": "<query>", "limit": SEARCH_LIMIT},
+            "marker_search_body": {"text": "<full text of one marked document>", "limit": SEARCH_LIMIT},
         }))
     }
 
@@ -411,11 +413,14 @@ impl Target for Loci {
         Self::hits(&page)
     }
 
-    fn marker_search(&self, index: &str, marker: &str) -> Result<Vec<String>> {
+    /// Hybrid search for the marked document's own text. The marker alone is a nonsense word
+    /// whose embedding is noise, so a single marked document could rank outside the top hits
+    /// even once indexed; its full text ranks it first.
+    fn marker_search(&self, index: &str, _marker: &str, text: &str) -> Result<Vec<String>> {
         self.search(
             index,
             &SearchQuery {
-                text: marker.into(),
+                text: text.into(),
                 vector: None,
             },
         )
@@ -571,7 +576,9 @@ impl Target for Elastic {
         self.query(index, &elastic_hybrid_body(&query.text, vector))
     }
 
-    fn marker_search(&self, index: &str, marker: &str) -> Result<Vec<String>> {
+    /// BM25 `match` on the marker: Elasticsearch shows a document to every query type at the
+    /// same refresh, and the rare marker always ranks it first.
+    fn marker_search(&self, index: &str, marker: &str, _text: &str) -> Result<Vec<String>> {
         self.query(
             index,
             &json!({"size": SEARCH_LIMIT, "track_total_hits": false, "_source": false,
@@ -766,7 +773,7 @@ fn visibility(
             let id_prefix = format!("{prefix}-");
             let wait = wait_until(|| {
                 Ok(target
-                    .marker_search(index, &marker)?
+                    .marker_search(index, &marker, &docs[0].text)?
                     .iter()
                     .any(|id| id.starts_with(&id_prefix)))
             });

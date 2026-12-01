@@ -164,6 +164,7 @@ The installed binary is named `loci`.
 | `links-build` | Build and save the passage title-mention links that route scoring follows |
 | `bench` | Compare strategies, and optionally Elasticsearch, on judged queries |
 | `bench-serve` | Serve a frozen benchmark plan over HTTP for server-to-server comparisons |
+| `write-bench` | Measure bulk load, write-to-search visibility, and sustained writes on `loci serve` and Elasticsearch |
 | `pruning-dev`, `filter-dev`, `rescue-dev`, `recall-dev`, `walk-dev`, `route-dev`, `profile` | Experiment and tuning tools that run on development queries only |
 | `route-test`, `es-traces`, `support-depth` | Score a frozen route plan once on held-out queries, capture Elasticsearch's first-round lists, and report all-support depth for multi-hop queries |
 

@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, ensure};
 mod service;
+mod write_bench;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use loci_search::{
     Embedding, Passage, Query,
@@ -140,6 +141,8 @@ enum Command {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Measure bulk load, write-to-search visibility, and sustained writes on `loci serve` and Elasticsearch.
+    WriteBench(write_bench::Settings),
     /// Hold one prepared engine with a frozen regional or hybrid plan and answer `POST /search` over HTTP.
     BenchServe {
         #[arg(long)]
@@ -672,6 +675,7 @@ fn main() -> Result<()> {
             )?;
             write_json(&out, &report)?;
         }
+        Command::WriteBench(settings) => write_bench::run(&settings)?,
         Command::BenchServe {
             db,
             frozen_report,

@@ -80,6 +80,11 @@ pub struct Settings {
     /// Engines to measure, in order: `loci`, `elasticsearch`, or both.
     #[arg(long, value_delimiter = ',', default_value = "loci,elasticsearch")]
     engines: Vec<String>,
+    /// ONNX threads for each client-side query encoder. In the sustained phase every
+    /// Elasticsearch searcher embeds its query with its own encoder, under the same load
+    /// as Loci's server-side query embedding.
+    #[arg(long, default_value_t = 2)]
+    client_query_threads: usize,
     /// Directory for report.json.
     #[arg(long)]
     out: PathBuf,
@@ -856,21 +861,43 @@ fn sustained(
     feed: &mut Feed,
     run: &str,
     queries: &[SearchQuery],
+    encoders: Vec<LocalEncoder>,
 ) -> Value {
     let stop = AtomicBool::new(false);
     let deadline = Instant::now() + Duration::from_secs(seconds);
     let (writer, searchers) = std::thread::scope(|scope| {
         let stop = &stop;
+        let mut encoders = encoders.into_iter();
         let searchers = (0..SEARCHERS)
             .map(|worker| {
+                let mut encoder = encoders.next();
                 scope.spawn(move || {
                     let (mut latencies, mut errors, mut last_error) = (Vec::new(), 0usize, None);
                     let mut phases = BTreeMap::<String, Vec<f64>>::new();
+                    let mut client_embeds = Vec::new();
                     let mut next = worker;
                     while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
-                        let query = &queries[next % queries.len()];
+                        let mut query = &queries[next % queries.len()];
                         next += SEARCHERS;
                         let started = Instant::now();
+                        let embedded;
+                        if let Some(encoder) = encoder.as_mut() {
+                            match encoder.embed_query(&query.text) {
+                                Ok(vector) => {
+                                    client_embeds.push(ms(started.elapsed()));
+                                    embedded = SearchQuery {
+                                        text: query.text.clone(),
+                                        vector: Some(vector),
+                                    };
+                                    query = &embedded;
+                                }
+                                Err(error) => {
+                                    errors += 1;
+                                    last_error = Some(format!("{error:#}"));
+                                    continue;
+                                }
+                            }
+                        }
                         match target.timed_search(index, query) {
                             Ok(took) => {
                                 latencies.push(ms(started.elapsed()));
@@ -884,7 +911,7 @@ fn sustained(
                             }
                         }
                     }
-                    (latencies, errors, last_error, phases)
+                    (latencies, errors, last_error, phases, client_embeds)
                 })
             })
             .collect::<Vec<_>>();
@@ -922,8 +949,10 @@ fn sustained(
     let mut latencies = Vec::new();
     let (mut search_errors, mut search_error) = (0, None);
     let mut phases = BTreeMap::<String, Vec<f64>>::new();
-    for (samples, errors, last, took) in searchers {
+    let mut client_embeds = Vec::new();
+    for (samples, errors, last, took, embeds) in searchers {
         latencies.extend(samples);
+        client_embeds.extend(embeds);
         for (phase, values) in took {
             phases.entry(phase).or_default().extend(values);
         }
@@ -951,6 +980,7 @@ fn sustained(
         "search_errors": search_errors,
         "last_search_error": search_error,
         "search": summarize(&latencies),
+        "search_client_embed": (!client_embeds.is_empty()).then(|| summarize(&client_embeds)),
         "search_server_phases": phases
             .iter()
             .map(|(phase, values)| (phase.clone(), json!(summarize(values))))
@@ -1092,6 +1122,14 @@ pub fn run(settings: &Settings) -> Result<()> {
             format!("opening {MODEL_NAME} in {}", settings.model_cache.display())
         })?),
     };
+    let client_encoders = |target: &dyn Target| -> Result<Vec<LocalEncoder>> {
+        if !target.embeds_queries() {
+            return Ok(Vec::new());
+        }
+        (0..SEARCHERS)
+            .map(|_| MODEL.open_threads(&settings.model_cache, settings.client_query_threads))
+            .collect()
+    };
     let measured = |key: &str| settings.engines.iter().any(|engine| engine == key);
     let mut engines = json!({});
     if measured("loci") {
@@ -1120,6 +1158,7 @@ pub fn run(settings: &Settings) -> Result<()> {
             "rounds": settings.rounds,
             "sustain_seconds": settings.sustain_seconds,
             "engines": settings.engines,
+            "client_query_threads": settings.client_query_threads,
             "queries": settings.queries,
             "query_source": if given_queries.is_empty() { "document titles" } else { "--queries" },
             "load_batch": LOAD_BATCH,
@@ -1135,7 +1174,8 @@ pub fn run(settings: &Settings) -> Result<()> {
         "notes": [
             "Loci embeds documents server-side, splitting text into spans of about 320 characters, one vector per span. Elasticsearch gets one vector per document from the same encoder (embed_documents, 512-token limit) computed by this client; that time is embed_ms, apart from http_ms.",
             "Loci builds its search projection on the first search of a new generation; first_search_ms is that first request and is part of time_to_searchable_ms.",
-            "Elasticsearch time_to_searchable_ms is bulk wall time + _refresh + the first match+kNN search that returns hits. Query embedding is excluded from search latency and reported as query_embedding.",
+            "Elasticsearch time_to_searchable_ms is bulk wall time + _refresh + the first match+kNN search that returns hits. query_embedding is each query embedded once, up front, on an idle client.",
+            "In the sustained phase each Elasticsearch searcher embeds its query with its own client encoder (client_query_threads ONNX threads) right before the request; that time is part of sustained search latency and reported as search_client_embed. Loci embeds the query server-side, inside search latency, reported as search_server_phases.embed_ms.",
             "Visibility latencies are measured by polling every 50 ms, so they have 50 ms resolution. visible_after_ack starts when the write was acknowledged; visible_from_write_start also includes client-side embedding and the write request.",
             "All latencies are in milliseconds; summaries use the nearest-rank percentile."
         ],
@@ -1177,6 +1217,7 @@ pub fn run(settings: &Settings) -> Result<()> {
                 &mut feed,
                 &run,
                 &queries,
+                client_encoders(target)?,
             );
             let disk = target.disk(&index)?;
             entry[target.key()] = json!({
@@ -1397,6 +1438,7 @@ mod tests {
             loci_data: None,
             seed: None,
             engines: vec!["loci".into(), "elasticsearch".into()],
+            client_query_threads: 2,
             out: out.clone(),
         };
         run(&settings).unwrap();

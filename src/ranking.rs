@@ -6,7 +6,7 @@ use crate::{
     profile::{Phases, Timer},
     regional, terms,
     topology::Route,
-    walk::{self, WalkConfig},
+    walk::{self, RouteConfig, WalkConfig},
 };
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
@@ -74,6 +74,12 @@ pub struct SearchConfig {
     /// (see [`crate::walk`]). Needs `loci links-build`. Unset leaves the ranking unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub walk: Option<WalkConfig>,
+    /// Regional or hybrid search: after reranking (and the walk, when set), re-rank by
+    /// routes, a top hit and a passage one link from it scored as one unit (see
+    /// [`crate::walk::RouteConfig`]). Needs `loci links-build`. Unset leaves the ranking
+    /// unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<RouteConfig>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -132,6 +138,7 @@ impl Default for SearchConfig {
             identifier_rerank: None,
             elastic_rerank: None,
             walk: None,
+            route: None,
         }
     }
 }
@@ -174,6 +181,35 @@ impl SearchConfig {
                 protect: 0,
                 incoming: false,
                 variant: crate::walk::WalkVariant::Disambiguate,
+            }),
+            ..Self::hybrid(limit)
+        }
+    }
+
+    /// [`SearchConfig::hybrid`] plus route scoring frozen on HotpotQA dev queries
+    /// (`runs/walk/frozen-route.json`): the Phase 1 walk over plain links, then routes from
+    /// the top 3 hits, 2 partners each, link weight 0.2, margin 0.05, no residual term,
+    /// score-max merge, first hit protected. Needs `loci links-build`.
+    pub fn hybrid_route(limit: usize) -> Self {
+        Self {
+            walk: Some(WalkConfig {
+                seeds: 5,
+                per_seed: 8,
+                max_walked: 200,
+                lambda: 0.1,
+                protect: 0,
+                incoming: false,
+                variant: crate::walk::WalkVariant::Links,
+            }),
+            route: Some(RouteConfig {
+                seeds: 3,
+                partners: 2,
+                residual: 0.0,
+                link: 0.2,
+                margin: 0.05,
+                protect: 1,
+                merge: crate::walk::RouteMerge::Max,
+                variant: crate::walk::WalkVariant::Links,
             }),
             ..Self::hybrid(limit)
         }
@@ -230,6 +266,9 @@ impl SearchConfig {
         }
         if let Some(walk) = &self.walk {
             walk.validate()?;
+        }
+        if let Some(route) = &self.route {
+            route.validate()?;
         }
         Ok(())
     }
@@ -707,6 +746,45 @@ fn search_with(
             walk.protect,
             |&(id, _, score, _)| (score, id),
         );
+    }
+    if let Some(route) = config.route.as_ref().filter(|_| strategy.uses_rescue())
+        && let Some((links, places)) = engine.walk_graph()
+    {
+        let ranked = reranked
+            .iter()
+            .map(|&(id, _, score, _)| (id, score))
+            .collect::<Vec<_>>();
+        let context = walk::Context {
+            engine,
+            index: engine.regional_index(),
+            links,
+            places,
+            query: &query.text,
+            vector,
+            weights: &weights,
+            rerank,
+        };
+        let routed = walk::route(&context, &ranked, route, &mut work);
+        for &id in &routed.added {
+            candidate_ids.push(engine.ids[id].clone());
+        }
+        walked_from.extend(routed.via);
+        let mut entries = reranked
+            .drain(..)
+            .map(|entry| (entry.0, entry))
+            .collect::<HashMap<_, _>>();
+        reranked = routed
+            .order
+            .into_iter()
+            .map(|(id, score)| {
+                let mut entry =
+                    entries
+                        .remove(&id)
+                        .unwrap_or((id, Candidate::default(), score, None));
+                entry.2 = score;
+                entry
+            })
+            .collect();
     }
     let mut hits = Vec::new();
     for (id, candidate, score, source) in reranked.into_iter().take(config.limit) {

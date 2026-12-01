@@ -197,6 +197,45 @@ enum Command {
         #[arg(long)]
         freeze: Option<PathBuf>,
     },
+    /// Tune route scoring (a top hit and a passage one link from it scored as one unit) on
+    /// development queries only, on top of the Phase 1 walk. With `--es-traces`, also
+    /// scores Elasticsearch's first round with the shared reranker, the walk and routes.
+    RouteDev {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long)]
+        dev: PathBuf,
+        /// A frozen comparison whose Loci plan has no walk or routes.
+        #[arg(long)]
+        frozen_report: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        /// JSONL from `loci es-traces` for the same queries.
+        #[arg(long)]
+        es_traces: Option<PathBuf>,
+        /// Write the frozen report with the walk and selected routes on its Loci plan here.
+        #[arg(long)]
+        freeze: Option<PathBuf>,
+        /// Only summarise route features from the baseline rankings (to set grid ranges
+        /// before any trial runs); write them to `--out` and stop.
+        #[arg(long)]
+        features_only: bool,
+    },
+    /// Capture the frozen Elasticsearch plan's BM25 and kNN lists for queries as JSONL.
+    EsTraces {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long)]
+        queries: PathBuf,
+        #[arg(long)]
+        frozen_report: PathBuf,
+        #[arg(long)]
+        elastic_url: String,
+        #[arg(long)]
+        elastic_index: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Report how often every required passage is in the top 2, 5, 10, 20 and 100 hits.
     ///
     /// Scores each strategy in bench traces (repeat 0), and with `--db` and
@@ -444,6 +483,7 @@ impl From<Settings> for SearchConfig {
             identifier_rerank: None,
             elastic_rerank: None,
             walk: None,
+            route: None,
         }
     }
 }
@@ -654,6 +694,51 @@ fn main() -> Result<()> {
                 (Some(_), None) => eprintln!("No walk beat the baseline; nothing frozen"),
                 _ => {}
             }
+        }
+        Command::RouteDev {
+            db,
+            dev,
+            frozen_report,
+            out,
+            es_traces,
+            freeze,
+            features_only,
+        } => {
+            let mut engine = Engine::open(&db)?;
+            let queries = jsonl::<Query>(&dev)?;
+            let frozen = json::<bench::FrozenComparison>(&frozen_report)?;
+            if features_only {
+                let features = bench::route_features(&mut engine, &queries, &frozen)?;
+                write_json(&out, &features)?;
+                return Ok(());
+            }
+            let traces = es_traces
+                .map(|path| jsonl::<bench::EsTrace>(&path))
+                .transpose()?;
+            let tuning = bench::route_dev(&mut engine, &queries, &frozen, traces.as_deref())?;
+            write_json(&out, &tuning)?;
+            match (freeze, tuning.selected) {
+                (Some(path), Some(route)) => {
+                    bench::freeze_route(&frozen_report, &tuning.walk_config, &route, &path)?;
+                }
+                (Some(_), None) => eprintln!("No route beat the baseline; nothing frozen"),
+                _ => {}
+            }
+        }
+        Command::EsTraces {
+            db,
+            queries,
+            frozen_report,
+            elastic_url,
+            elastic_index,
+            out,
+        } => {
+            let engine = Engine::open(&db)?;
+            let queries = jsonl::<Query>(&queries)?;
+            let frozen = json::<bench::FrozenComparison>(&frozen_report)?;
+            let client = elastic::Client::new(&elastic_url, &elastic_index)?;
+            let traces = bench::capture_es_traces(&engine, &queries, &frozen, &client)?;
+            write_jsonl(&out, &traces)?;
         }
         Command::SupportDepth {
             queries,

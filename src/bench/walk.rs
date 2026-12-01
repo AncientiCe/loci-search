@@ -101,13 +101,52 @@ pub struct WalkTuning {
 }
 
 /// One development query's frozen-plan ranking and the inputs a walk scores with.
-struct Base<'a> {
-    query: &'a Query,
-    result: SearchResult,
-    ranked: Vec<(usize, f64)>,
-    vector: Vec<f32>,
-    weights: BTreeMap<String, f64>,
-    rerank: RegionalRerank,
+pub(super) struct Base<'a> {
+    pub query: &'a Query,
+    pub result: SearchResult,
+    pub ranked: Vec<(usize, f64)>,
+    pub vector: Vec<f32>,
+    pub weights: BTreeMap<String, f64>,
+    pub rerank: RegionalRerank,
+}
+
+/// Rank every query with the frozen plan at `limit = depth`, keeping every reranked
+/// candidate and its score.
+pub(super) fn bases<'a>(
+    engine: &Engine,
+    queries: &[&'a Query],
+    strategy: Strategy,
+    config: &SearchConfig,
+) -> Result<Vec<Base<'a>>> {
+    let full = SearchConfig {
+        limit: config.depth,
+        ..config.clone()
+    };
+    eprintln!("Ranking {} dev queries with the frozen plan", queries.len());
+    let mut bases = Vec::with_capacity(queries.len());
+    for &query in queries {
+        let result = engine.search_prepared(query, strategy, &full)?;
+        let ranked = result
+            .hits
+            .iter()
+            .map(|hit| {
+                let id = engine
+                    .ids
+                    .binary_search(&hit.source.id)
+                    .map_err(|_| anyhow::anyhow!("unknown hit {}", hit.source.id))?;
+                Ok((id, hit.score))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        bases.push(Base {
+            query,
+            result,
+            ranked,
+            vector: engine.query_vector(query)?,
+            weights: coverage_weights(engine, &terms(&query.text).collect())?,
+            rerank: rerank_weights(strategy, config, &query.text),
+        });
+    }
+    Ok(bases)
 }
 
 struct Outcome {
@@ -140,34 +179,7 @@ pub fn walk_dev(
         !queries.is_empty(),
         "no development queries have required passages"
     );
-    let full = SearchConfig {
-        limit: config.depth,
-        ..config.clone()
-    };
-    eprintln!("Ranking {} dev queries with the frozen plan", queries.len());
-    let mut bases = Vec::with_capacity(queries.len());
-    for &query in &queries {
-        let result = engine.search_prepared(query, strategy, &full)?;
-        let ranked = result
-            .hits
-            .iter()
-            .map(|hit| {
-                let id = engine
-                    .ids
-                    .binary_search(&hit.source.id)
-                    .map_err(|_| anyhow::anyhow!("unknown hit {}", hit.source.id))?;
-                Ok((id, hit.score))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        bases.push(Base {
-            query,
-            result,
-            ranked,
-            vector: engine.query_vector(query)?,
-            weights: coverage_weights(engine, &terms(&query.text).collect())?,
-            rerank: rerank_weights(strategy, &config, &query.text),
-        });
-    }
+    let bases = bases(engine, &queries, strategy, &config)?;
     let baseline = run(engine, &bases, None)?;
     let supported = baseline
         .qualities
@@ -375,7 +387,7 @@ fn run(engine: &Engine, bases: &[Base<'_>], config: Option<&WalkConfig>) -> Resu
     Ok(outcome)
 }
 
-fn mean(values: impl Iterator<Item = f64>) -> f64 {
+pub(super) fn mean(values: impl Iterator<Item = f64>) -> f64 {
     let (sum, count) = values.fold((0.0, 0), |(sum, count), value| (sum + value, count + 1));
     if count == 0 {
         0.0
@@ -411,7 +423,7 @@ fn delta(walked: &[Quality], baseline: &[Quality], get: fn(&Quality) -> Option<f
     bootstrap(&differences).expect("development queries have judgments")
 }
 
-fn percentile(values: &[f64], fraction: f64) -> f64 {
+pub(super) fn percentile(values: &[f64], fraction: f64) -> f64 {
     let mut sorted = values.to_vec();
     sorted.sort_unstable_by(f64::total_cmp);
     sorted[((sorted.len() as f64 * fraction).ceil() as usize).max(1) - 1]
@@ -505,7 +517,7 @@ fn arm(
 
 /// Warm, then time every config on every query in a rotating order, `LATENCY_ROUNDS` times,
 /// so no arm is favoured by running first or last. Returns p50 and p95 per config.
-fn latency(
+pub(super) fn latency(
     engine: &Engine,
     bases: &[Base<'_>],
     strategy: Strategy,

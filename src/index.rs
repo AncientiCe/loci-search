@@ -750,7 +750,7 @@ impl Engine {
             self.prepare_lexical()?;
             self.prepare_dense_graph()?;
         }
-        if config.walk.is_some() && strategy.uses_rescue() {
+        if (config.walk.is_some() || config.route.is_some()) && strategy.uses_rescue() {
             self.prepare_walk()?;
         }
         Ok(())

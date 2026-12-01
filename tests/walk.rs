@@ -2,7 +2,7 @@ use loci_search::{
     Embedding, Normalization, Passage, Query,
     index::{Engine, ingest},
     ranking::{SearchConfig, SearchResult, Strategy},
-    walk::{WalkConfig, WalkVariant},
+    walk::{RouteConfig, RouteMerge, WalkConfig, WalkVariant},
 };
 use std::collections::BTreeMap;
 
@@ -138,6 +138,7 @@ fn without_a_walk_hybrid_results_are_bit_identical_with_or_without_links() -> an
         !traced.contains("walked_from") && !serde_json::to_string(&after.work)?.contains("walk")
     );
     assert!(!serde_json::to_string(&config(None))?.contains("walk"));
+    assert!(!serde_json::to_string(&config(None))?.contains("route"));
     Ok(())
 }
 
@@ -211,5 +212,139 @@ fn every_walk_variant_runs_and_the_preset_round_trips() -> anyhow::Result<()> {
     let parsed: SearchConfig = serde_json::from_str(&json)?;
     assert_eq!(parsed.walk, preset.walk);
     assert!(preset.walk.is_some());
+    Ok(())
+}
+
+fn route(link: f64, margin: f64, merge: RouteMerge, protect: usize) -> RouteConfig {
+    RouteConfig {
+        seeds: 2,
+        partners: 1,
+        residual: 0.15,
+        link,
+        margin,
+        protect,
+        merge,
+        variant: WalkVariant::Links,
+    }
+}
+
+fn routed(route: RouteConfig) -> SearchConfig {
+    SearchConfig {
+        route: Some(route),
+        ..config(None)
+    }
+}
+
+#[test]
+fn a_strong_route_places_the_partner_behind_its_seed() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let db = directory.path().join("walk.sqlite");
+    ingest(&db, corpus(), embedding(), 16)?;
+    let mut engine = Engine::open(&db)?;
+    let query = question("which year did alpha band sign");
+    // Routes need the saved links.
+    assert!(
+        engine
+            .search(
+                &query,
+                Strategy::Hybrid,
+                &routed(route(1.0, 0.0, RouteMerge::Max, 0))
+            )
+            .is_err()
+    );
+    engine.build_links()?;
+    let base = engine.search(&query, Strategy::Hybrid, &config(None))?;
+    assert_eq!(base.hits[0].source.id, "alpha");
+    assert!(base.hits.iter().all(|hit| hit.source.id != "beta"));
+    for merge in [RouteMerge::Max, RouteMerge::Interleave] {
+        let result = engine.search(&query, Strategy::Hybrid, &routed(route(1.0, 0.0, merge, 0)))?;
+        let ids = result
+            .hits
+            .iter()
+            .map(|hit| hit.source.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids[..2], ["alpha", "beta"], "{merge:?}");
+        assert_eq!(result.hits[1].walked_from.as_deref(), Some("alpha"));
+        assert!(result.candidates.contains(&"beta".to_owned()));
+        assert_eq!(result.work.walk_seeds, Some(2));
+        assert_eq!(result.work.walk_added, Some(1));
+        assert_eq!(result.hits.len(), base.hits.len() + 1);
+    }
+    // A margin no route can pay leaves the ranking as it was.
+    let refused = engine.search(
+        &query,
+        Strategy::Hybrid,
+        &routed(route(0.0, 10.0, RouteMerge::Max, 0)),
+    )?;
+    assert_eq!(ranking(&refused), ranking(&base));
+    assert_eq!(refused.work.walk_added, Some(0));
+    // The protected prefix keeps its places.
+    let prefix = base.hits.len();
+    let protected = engine.search(
+        &query,
+        Strategy::Hybrid,
+        &routed(route(1.0, 0.0, RouteMerge::Interleave, prefix)),
+    )?;
+    assert_eq!(ranking(&protected)[..prefix], ranking(&base)[..]);
+    assert_eq!(protected.hits[prefix].source.id, "beta");
+    // Identifier lookups take no routes.
+    let identifier = engine.search(
+        &question("LMP-201"),
+        Strategy::Hybrid,
+        &routed(route(1.0, 0.0, RouteMerge::Max, 0)),
+    )?;
+    assert!(identifier.hits.iter().all(|hit| hit.walked_from.is_none()));
+    assert_eq!(identifier.work.walk_added, Some(0));
+    Ok(())
+}
+
+#[test]
+fn invalid_routes_are_rejected_and_routes_compose_with_the_walk() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let db = directory.path().join("walk.sqlite");
+    ingest(&db, corpus(), embedding(), 16)?;
+    let mut engine = Engine::open(&db)?;
+    engine.build_links()?;
+    let query = question("which year did alpha band sign");
+    let valid = route(0.2, 0.05, RouteMerge::Max, 0);
+    for invalid in [
+        RouteConfig { seeds: 0, ..valid },
+        RouteConfig {
+            margin: -1.0,
+            ..valid
+        },
+        RouteConfig {
+            variant: WalkVariant::Region,
+            ..valid
+        },
+    ] {
+        assert!(
+            engine
+                .search(&query, Strategy::Hybrid, &routed(invalid))
+                .is_err()
+        );
+    }
+    for variant in [
+        WalkVariant::Links,
+        WalkVariant::Places,
+        WalkVariant::Disambiguate,
+    ] {
+        let both = SearchConfig {
+            walk: Some(WalkConfig { variant, ..walk(0) }),
+            route: Some(RouteConfig { variant, ..valid }),
+            ..config(None)
+        };
+        let result = engine.search(&query, Strategy::Hybrid, &both)?;
+        assert!((1..=6).contains(&result.hits.len()), "{variant:?}");
+        assert!(result.work.walk_edges_read.is_some_and(|read| read >= 1));
+    }
+    let json = serde_json::to_string(&routed(valid))?;
+    let parsed: SearchConfig = serde_json::from_str(&json)?;
+    assert_eq!(parsed.route, Some(valid));
+    let preset = SearchConfig::hybrid_route(100);
+    let parsed: SearchConfig = serde_json::from_str(&serde_json::to_string(&preset)?)?;
+    assert_eq!(parsed.route, preset.route);
+    assert_eq!(parsed.walk, preset.walk);
+    assert!(preset.route.is_some() && preset.walk.is_some());
     Ok(())
 }

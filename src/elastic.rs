@@ -352,7 +352,7 @@ impl Client {
         })
     }
 
-    fn rankings(
+    pub(crate) fn rankings(
         &self,
         engine: &Engine,
         query: &Query,

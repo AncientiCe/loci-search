@@ -16,6 +16,7 @@ use std::{
 mod filtered;
 mod pruning;
 mod recall;
+mod route;
 pub mod support;
 mod walk;
 pub use filtered::{FilterReport, build_elastic_buckets, filter_dev};
@@ -23,6 +24,7 @@ pub use pruning::{PruningReport, pruning_dev};
 pub use recall::{
     Reachability, diagnose_recall, reachability, tune_bounded_rescue, tune_regional_rerank,
 };
+pub use route::{EsTrace, RouteTuning, capture_es_traces, freeze_route, route_dev, route_features};
 pub use walk::{WalkTuning, freeze_walk, walk_dev};
 
 const STRATEGIES: [Strategy; 3] = [Strategy::Bm25, Strategy::Global, Strategy::Regional];

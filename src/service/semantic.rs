@@ -19,8 +19,17 @@ use std::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
+    time::Instant,
 };
 use tempfile::TempDir;
+
+/// Milliseconds since `since`, restarting it, for the per-phase `took` of a search response.
+fn lap(since: &mut Instant) -> f64 {
+    let now = Instant::now();
+    let ms = (now - *since).as_secs_f64() * 1000.0;
+    *since = now;
+    ms
+}
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -350,6 +359,7 @@ impl RegionalService {
         strategy: Strategy,
         pinned: bool,
     ) -> Result<Value> {
+        let mut clock = Instant::now();
         let settings = snapshot.settings()?;
         let req: Request = serde_json::from_value(body)?;
         ensure!(
@@ -453,11 +463,18 @@ impl RegionalService {
                 built
             }
         };
+        let projection_ms = lap(&mut clock);
+        let query_encoder = self.query_encoder(pack)?;
+        let mut query_encoder = lock(&query_encoder)?;
+        let embed_wait_ms = lap(&mut clock);
+        let vector = query_encoder.embed_query(&req.text)?;
+        drop(query_encoder);
+        let embed_ms = lap(&mut clock);
         let query = Query {
             id: "http".into(),
             text: req.text.clone(),
             embedding: manifest.clone(),
-            vector: lock(&*self.query_encoder(pack)?)?.embed_query(&req.text)?,
+            vector,
             group: "general".into(),
             judgments: BTreeMap::new(),
             required: vec![],
@@ -492,19 +509,29 @@ impl RegionalService {
             Some(e) => e,
             None => Engine::open(&projection.db)?,
         };
+        engine.prepare(strategy, &config)?;
+        let engine_ms = lap(&mut clock);
         let result = match &overlay {
-            Some(overlay) => {
-                engine.prepare(strategy, &config)?;
-                engine.search_overlay(&query, strategy, &config, overlay)?
-            }
-            None => engine.search(&query, strategy, &config)?,
+            Some(overlay) => engine.search_overlay(&query, strategy, &config, overlay)?,
+            None => engine.search_prepared(&query, strategy, &config)?,
         };
+        let search_ms = lap(&mut clock);
         let mut response = serde_json::to_value(result)?;
         let mut pool = lock(&projection.readers)?;
         if pool.len() < 2 {
             pool.push(engine);
         }
         response["generation"] = json!(snapshot.generation);
+        // Server time per phase: projection (cache lookup, overlay or build), waiting for and
+        // running the query encoder, taking a reader (open + prepare), and the search itself.
+        response["took"] = json!({
+            "projection_ms": projection_ms,
+            "embed_wait_ms": embed_wait_ms,
+            "embed_ms": embed_ms,
+            "engine_ms": engine_ms,
+            "search_ms": search_ms,
+            "overlay_passages": overlay.as_ref().map_or(0, |o| o.passages()),
+        });
         Ok(response)
     }
 }

@@ -11,6 +11,7 @@ use loci_search::embedding::{LocalEncoder, ModelPack};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
@@ -76,6 +77,9 @@ pub struct Settings {
     /// Seed for markers and run ids; the clock otherwise.
     #[arg(long)]
     seed: Option<u64>,
+    /// Engines to measure, in order: `loci`, `elasticsearch`, or both.
+    #[arg(long, value_delimiter = ',', default_value = "loci,elasticsearch")]
+    engines: Vec<String>,
     /// Directory for report.json.
     #[arg(long)]
     out: PathBuf,
@@ -311,6 +315,9 @@ trait Target: Sync {
     fn refresh(&self, index: &str) -> Result<Option<f64>>;
     /// The engine's normal text search: hybrid on Loci, match + kNN on Elasticsearch.
     fn search(&self, index: &str, query: &SearchQuery) -> Result<Vec<String>>;
+    /// [`Target::search`], also returning the server's own time per phase in milliseconds:
+    /// Loci's `took` breakdown, Elasticsearch's `took`.
+    fn timed_search(&self, index: &str, query: &SearchQuery) -> Result<BTreeMap<String, f64>>;
     /// The search used to find a visibility marker. `text` is the full text of one marked
     /// document, so a query that finds an indexed document does not depend on ranking luck.
     fn marker_search(&self, index: &str, marker: &str, text: &str) -> Result<Vec<String>>;
@@ -352,6 +359,16 @@ impl Loci {
             "search_body": {"text": "<query>", "limit": SEARCH_LIMIT},
             "marker_search_body": {"text": "<full text of one marked document>", "limit": SEARCH_LIMIT},
         }))
+    }
+
+    fn page(&self, index: &str, query: &SearchQuery) -> Result<Value> {
+        let url = self.url(&format!("/v1/indexes/{index}/search"));
+        finish(
+            &url,
+            self.read
+                .post(&url)
+                .send_json(json!({"text": query.text, "limit": SEARCH_LIMIT})),
+        )
     }
 
     fn hits(page: &Value) -> Result<Vec<String>> {
@@ -403,14 +420,18 @@ impl Target for Loci {
     }
 
     fn search(&self, index: &str, query: &SearchQuery) -> Result<Vec<String>> {
-        let url = self.url(&format!("/v1/indexes/{index}/search"));
-        let page = finish(
-            &url,
-            self.read
-                .post(&url)
-                .send_json(json!({"text": query.text, "limit": SEARCH_LIMIT})),
-        )?;
-        Self::hits(&page)
+        Self::hits(&self.page(index, query)?)
+    }
+
+    fn timed_search(&self, index: &str, query: &SearchQuery) -> Result<BTreeMap<String, f64>> {
+        let page = self.page(index, query)?;
+        Self::hits(&page)?;
+        Ok(page["took"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(phase, ms)| Some((phase.clone(), ms.as_f64()?)))
+            .collect())
     }
 
     /// Hybrid search for the marked document's own text. The marker alone is a nonsense word
@@ -507,9 +528,14 @@ impl Elastic {
     }
 
     fn query(&self, index: &str, body: &Value) -> Result<Vec<String>> {
+        let (url, response) = self.response(index, body)?;
+        self.ids(&url, &response)
+    }
+
+    fn response(&self, index: &str, body: &Value) -> Result<(String, Value)> {
         let url = self.url(&format!("/{index}/_search"));
         let response = finish(&url, self.read.post(&url).send_json(body))?;
-        self.ids(&url, &response)
+        Ok((url, response))
     }
 }
 
@@ -574,6 +600,20 @@ impl Target for Elastic {
             .as_deref()
             .context("Elasticsearch hybrid search needs a query vector")?;
         self.query(index, &elastic_hybrid_body(&query.text, vector))
+    }
+
+    fn timed_search(&self, index: &str, query: &SearchQuery) -> Result<BTreeMap<String, f64>> {
+        let vector = query
+            .vector
+            .as_deref()
+            .context("Elasticsearch hybrid search needs a query vector")?;
+        let (url, response) = self.response(index, &elastic_hybrid_body(&query.text, vector))?;
+        self.ids(&url, &response)?;
+        Ok(response["took"]
+            .as_f64()
+            .map(|took| ("took_ms".to_string(), took))
+            .into_iter()
+            .collect())
     }
 
     /// BM25 `match` on the marker: Elasticsearch shows a document to every query type at the
@@ -825,20 +865,26 @@ fn sustained(
             .map(|worker| {
                 scope.spawn(move || {
                     let (mut latencies, mut errors, mut last_error) = (Vec::new(), 0usize, None);
+                    let mut phases = BTreeMap::<String, Vec<f64>>::new();
                     let mut next = worker;
                     while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
                         let query = &queries[next % queries.len()];
                         next += SEARCHERS;
                         let started = Instant::now();
-                        match target.search(index, query) {
-                            Ok(_) => latencies.push(ms(started.elapsed())),
+                        match target.timed_search(index, query) {
+                            Ok(took) => {
+                                latencies.push(ms(started.elapsed()));
+                                for (phase, ms) in took {
+                                    phases.entry(phase).or_default().push(ms);
+                                }
+                            }
                             Err(error) => {
                                 errors += 1;
                                 last_error = Some(format!("{error:#}"));
                             }
                         }
                     }
-                    (latencies, errors, last_error)
+                    (latencies, errors, last_error, phases)
                 })
             })
             .collect::<Vec<_>>();
@@ -875,8 +921,12 @@ fn sustained(
     let (acks, embeds, documents, write_errors, write_error, elapsed) = writer;
     let mut latencies = Vec::new();
     let (mut search_errors, mut search_error) = (0, None);
-    for (samples, errors, last) in searchers {
+    let mut phases = BTreeMap::<String, Vec<f64>>::new();
+    for (samples, errors, last, took) in searchers {
         latencies.extend(samples);
+        for (phase, values) in took {
+            phases.entry(phase).or_default().extend(values);
+        }
         search_errors += errors;
         search_error = last.or(search_error);
     }
@@ -901,6 +951,10 @@ fn sustained(
         "search_errors": search_errors,
         "last_search_error": search_error,
         "search": summarize(&latencies),
+        "search_server_phases": phases
+            .iter()
+            .map(|(phase, values)| (phase.clone(), json!(summarize(values))))
+            .collect::<serde_json::Map<_, _>>(),
     })
 }
 
@@ -982,6 +1036,14 @@ fn validate(settings: &Settings, documents: usize) -> Result<()> {
         "--batches must be between 1 and 10000 (the loci serve bulk limit)"
     );
     ensure!(settings.rounds > 0, "--rounds must be at least 1");
+    ensure!(
+        !settings.engines.is_empty()
+            && settings
+                .engines
+                .iter()
+                .all(|engine| matches!(engine.as_str(), "loci" | "elasticsearch")),
+        "--engines takes loci, elasticsearch, or both"
+    );
     let largest = settings.base.iter().copied().max().unwrap_or(0);
     ensure!(
         documents >= largest,
@@ -1030,7 +1092,14 @@ pub fn run(settings: &Settings) -> Result<()> {
             format!("opening {MODEL_NAME} in {}", settings.model_cache.display())
         })?),
     };
-    let engines = json!({"loci": loci.describe()?, "elasticsearch": elastic.describe()?});
+    let measured = |key: &str| settings.engines.iter().any(|engine| engine == key);
+    let mut engines = json!({});
+    if measured("loci") {
+        engines["loci"] = loci.describe()?;
+    }
+    if measured("elasticsearch") {
+        engines["elasticsearch"] = elastic.describe()?;
+    }
 
     let mut report = json!({
         "tool": "loci write-bench",
@@ -1050,6 +1119,7 @@ pub fn run(settings: &Settings) -> Result<()> {
             "batches": settings.batches,
             "rounds": settings.rounds,
             "sustain_seconds": settings.sustain_seconds,
+            "engines": settings.engines,
             "queries": settings.queries,
             "query_source": if given_queries.is_empty() { "document titles" } else { "--queries" },
             "load_batch": LOAD_BATCH,
@@ -1084,6 +1154,9 @@ pub fn run(settings: &Settings) -> Result<()> {
         ensure!(!texts.is_empty(), "no query texts for search load");
         let mut entry = json!({"base": base, "index": index});
         for target in [&loci as &dyn Target, &elastic as &dyn Target] {
+            if !measured(target.key()) {
+                continue;
+            }
             eprintln!("{}: base {base}, index {index}", target.key());
             let (queries, query_embedding) = prepare_queries(target, &elastic.encoder, &texts)?;
             let probe = &queries[queries.len() - 1];
@@ -1323,6 +1396,7 @@ mod tests {
             queries: None,
             loci_data: None,
             seed: None,
+            engines: vec!["loci".into(), "elasticsearch".into()],
             out: out.clone(),
         };
         run(&settings).unwrap();

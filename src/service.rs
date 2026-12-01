@@ -406,6 +406,7 @@ async fn search(
 ) -> Reply {
     let principals = app.authorize(&headers, &name, false)?;
     app.blocking(move |s| {
+        let started = std::time::Instant::now();
         let settings = s.catalog.snapshot(&name)?.settings()?;
         if generation::is_palace(&settings) {
             let request: PalaceSearch = serde_json::from_value(body)?;
@@ -448,7 +449,8 @@ async fn search(
                         "text" | "limit" | "filter" | "budget" | "routes"
                     )
                 }));
-        let result = if semantic {
+        let snapshot_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let mut result = if semantic {
             // Hybrid is the default; a request that sends a regional `budget` keeps regional search.
             let strategy = match mode.as_deref() {
                 Some("regional") => Strategy::Regional,
@@ -478,6 +480,13 @@ async fn search(
                 serde_json::to_value(s.catalog.search(&name, &request, &principals)?)?
             }
         };
+        if let Some(took) = result.get_mut("took").and_then(Value::as_object_mut) {
+            took.insert("snapshot_ms".into(), json!(snapshot_ms));
+            took.insert(
+                "total_ms".into(),
+                json!(started.elapsed().as_secs_f64() * 1000.0),
+            );
+        }
         s.searches.fetch_add(1, Ordering::Relaxed);
         Ok(result)
     })

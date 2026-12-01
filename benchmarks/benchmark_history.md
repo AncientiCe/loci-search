@@ -4,6 +4,18 @@ Every recorded comparison, newest first, including the runs where Loci lost or t
 
 The latency columns summarize all recorded warm sequential queries. The [machine-readable history](history.json) includes per-pass timings, dev trials, index preparation, and exact settings. See the [reproduction instructions](reproduce.md) for the corpus and launch steps.
 
+## Search during sustained writes, 10,000 documents
+
+`loci write-bench` over HTTP against Elasticsearch 8.19 on the same Linux machine: one writer sending batches of 100 documents and four searchers for 60 seconds, on a 10,000-document index. Loci embeds queries and documents on the server; Elasticsearch's client embeds them beforehand, and that time is not in its search latency or write acknowledgement.
+
+| Loci commit | Change | Loci searches | Loci p50 / p95 | Elasticsearch searches | Elasticsearch p50 / p95 |
+| --- | --- | --- | --- | --- | --- |
+| d3fdab0 | A pool of query encoders, so concurrent searches stop waiting for one | 13,979 | 16.4 / 23.2 ms | 59,581 | 3.7 / 6.2 ms |
+| 7e58c7e | Per-phase timing added; Loci only | 5,776 | 40.5 / 49.6 ms | not run | not run |
+| 3f6e927 | Searches stop waiting on the document encoder | 5,541 | 42.1 / 51.6 ms | 53,731 | 4.1 / 7.0 ms |
+
+At 7e58c7e, 26.6 ms of Loci's 40.5 ms median was waiting for the single query encoder, 10.0 ms was embedding, and 2.5 ms was the search. At d3fdab0 the wait was gone: embedding took 12.3 ms and the search 2.4 ms, against Elasticsearch's own `took` of 3 ms.
+
 ## Palace scoring on Loci candidates: LongMemEval M and BEAM 1M
 
 The Palace scorer (65% cosine, 35% BM25, date, recency, preference, and other bonuses) ranked candidates from each strategy over palace-rs exchange drawers embedded with `minilm-l6-v2-q8`. Every strategy fed the same scorer, so only the candidate set differed. `examples/palace_scale.rs` ran it in process on Windows (Ryzen 7 7800X3D); query embedding, about 2 ms, is excluded. The region budget for each dataset was the cheapest whose development any@5 and all@5 (and, on BEAM, evidence-turn any@5 and all@5) were each within one question of scoring every drawer, a rule fixed before the run.

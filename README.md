@@ -39,7 +39,7 @@ Beyond search, each engine wins somewhere:
 | Restart to first answer, cold cache | 33.8 s | 16.7 s |
 | Memory while serving | 3.0 GiB | 5.0 GiB |
 | A new write is searchable after, median (10k index, batches of 1 to 1,000) | 15 to 66 ms | 354 to 955 ms |
-| Search p95 while writes stream in (10k index) | 52 ms | 7 ms |
+| Search p50 / p95 while writes stream in (10k index) | 16 / 23 ms, embedding the query on the server | 4 / 6 ms, query embedded beforehand by the client |
 
 The [benchmark results](benchmarks/benchmark.md) list the setup, paired confidence intervals, every concurrency level, and the commands to reproduce them.
 
@@ -197,7 +197,7 @@ cargo run --locked --release -- bench --db runs/example.sqlite --queries runs/ex
 
 Loci is a single-node research preview, and its formats and APIs may change before 1.0.
 
-- The comparison with Elasticsearch covers two corpora on one machine. It measures retrieval, indexing, restart, and writes, not aggregations or other features that Loci does not have. While writes stream in, Loci's searches are about 10 times slower than Elasticsearch's, and a background rebuild can delay a large batch's visibility by seconds.
+- The comparison with Elasticsearch covers two corpora on one machine. It measures retrieval, indexing, restart, and writes, not aggregations or other features that Loci does not have. While writes stream in, Loci's median search takes 16 ms against Elasticsearch's 4 ms; 12 ms of Loci's is embedding the query on the server, which Elasticsearch's client did before the test. A background rebuild can delay a large batch's visibility by seconds.
 - Route scoring was measured on HotpotQA only, where passages are titled Wikipedia paragraphs that mention each other. In `loci serve` it is opt-in per request and links documents only through their `title` field. The route and conversation-memory timings were taken in process on Windows.
 - Hybrid search recognises identifiers by their shape: at most four words, one of them a code with letters and digits, an underscore name, or a number of three or more digits. A code that does not fit that shape, such as a plain product name inside a long question, is ranked mostly by its embedding. Exact search (`"mode": "exact"`) matches keywords literally.
 - There is no replication or sharding. One process serves one data directory.

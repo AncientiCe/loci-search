@@ -4,7 +4,7 @@ Loci Search returns the same retrieval quality as Elasticsearch 8.19 and answers
 
 Two further results use the memory-palace structure directly. On multi-hop HotpotQA questions, following stored links from the top hits put both supporting passages in the top 10 for 84.1% of held-out questions, against 66.6% for Elasticsearch ([multi-hop questions](#multi-hop-questions-route-scoring)). On conversation memory, Palace scoring over Loci's regions matched scoring every drawer on LongMemEval M and BEAM 1M, 6.8 to 240 times faster ([conversation memory](#conversation-memory-palace-scoring-on-loci-regions)). Both were measured in process on Windows, not over HTTP.
 
-Against Elasticsearch's own hybrid ranking, without the shared reranker, Loci is ahead on quality as well: +0.018 nDCG@10 and +3.0 points Recall@100 on HotpotQA, both outside their 95% intervals ([Elasticsearch's own ranking](#against-elasticsearchs-own-ranking)). Elasticsearch is faster to make a bulk load searchable, restarts faster, and answers searches about 10 times faster while writes stream in; Loci makes each new write searchable 5 to 60 times sooner and uses less memory and disk ([indexing, restart, and writes](#indexing-restart-and-writes)).
+Against Elasticsearch's own hybrid ranking, without the shared reranker, Loci is ahead on quality as well: +0.018 nDCG@10 and +3.0 points Recall@100 on HotpotQA, both outside their 95% intervals ([Elasticsearch's own ranking](#against-elasticsearchs-own-ranking)). Elasticsearch is faster to make a bulk load searchable, restarts faster, and answers searches about 4 times faster at the median while writes stream in, not counting the query embedding its client does beforehand; Loci makes each new write searchable 5 to 60 times sooner and uses less memory and disk ([indexing, restart, and writes](#indexing-restart-and-writes)).
 
 This page lists only the current results. The Elasticsearch comparison uses the hybrid search settings that `loci serve` uses. Earlier configurations, including the runs where Loci lost or tied, are in the [benchmark history](benchmark_history.md).
 
@@ -161,13 +161,15 @@ The write test, `loci write-bench`, sends the same documents to a running `loci 
 | --- | --- | --- |
 | Load 10,000 documents, including embedding | 205 s | 208 s |
 | A write is searchable after, median, batches of 1 / 100 / 1,000 | 15 / 21 / 66 ms | 955 / 755 / 354 ms |
-| Searches in 60 s of sustained writes | 5,541 | 53,731 |
-| Search latency during sustained writes, p50 / p95 | 42 / 52 ms | 4 / 7 ms |
-| Write acknowledgement for 100 documents, p50 | 2.4 s, with embedding | 43 ms, embedding excluded |
+| Searches in 60 s of sustained writes | 13,979 | 59,581 |
+| Search latency during sustained writes, p50 / p95 | 16 / 23 ms, query embedding included | 4 / 6 ms, query embedding excluded |
+| Write acknowledgement for 100 documents, p50 | 1.7 s, with embedding | 37 ms, embedding excluded |
+
+The load and visibility rows come from a run at commit 3f6e927. The sustained rows come from a later run at d3fdab0, after `loci serve` began sharing one prepared search engine per index build and embedding concurrent queries with a pool of encoders; that run measured one visibility round, so its visibility numbers are not shown.
 
 At 100,000 documents, Loci loaded in 1,844 s and Elasticsearch in 1,954 s. A write was searchable after a median of 28 / 38 / 110 ms in Loci, against 953 / 352 / 102 ms in Elasticsearch. One Loci round with a 1,000-document batch took 18.9 s, when a background rebuild finished during it. The sustained-write phase at 100,000 documents was last measured before the fix that stopped searches from waiting on the document encoder: Loci then answered 232 searches at 3.6 s p95, against Elasticsearch's 37,227 at 11 ms. It has not been rerun since.
 
-New writes are searchable at once because `loci serve` keeps a small overlay of changed documents on top of the last full build and scores them with the same reranker. A full rebuild runs in the background once changes pass 1,000 passages or 5% of the index. Search latency during writes is still about 10 times Elasticsearch's, partly because Loci embeds the query on the server.
+New writes are searchable at once because `loci serve` keeps a small overlay of changed documents on top of the last full build and scores them with the same reranker. A full rebuild runs in the background once changes pass 1,000 passages or 5% of the index. Most of Loci's search latency during writes is the query embedding. At the median, 12.3 ms of its 16.4 ms was embedding the query on the server and 2.4 ms was the search itself, against Elasticsearch's own `took` of 3 ms. Elasticsearch's client embedded each query once, before the test, in a median 8.9 ms on an idle machine, and that time is not in its search latency.
 
 On Windows, a hybrid server for the HotpotQA index was ready to answer in 12.1 seconds with a 2.49 GB working set. Regional search on the same index took 24.8 seconds and 4.51 GB.
 
@@ -179,7 +181,7 @@ On Windows, a hybrid server for the HotpotQA index was ready to answer in 12.1 s
 - The raw-text track includes about 9.5 ms of query encoding on both sides, which narrows the relative difference.
 - Elasticsearch's throughput at 16 clients varies between runs. Across the recorded HTTP runs it ranged from 258 to 276 raw-text queries per second and 407 to 565 vector queries per second on HotpotQA, and 396 to 473 on FiQA. Loci led at every concurrency in every run.
 - The comparison covers retrieval, indexing, restart, and writes. It does not cover aggregations, replication, or Elasticsearch features that Loci does not have. Elasticsearch's own ranking ran without reciprocal rank fusion or the linear retriever, which its basic license does not include.
-- The write tests ran once per size. The 100,000-document sustained-write numbers predate the last fix.
+- The write tests ran once per size. The 100,000-document sustained-write numbers predate the fixes to search during writes.
 - Route scoring was measured on HotpotQA only, whose passages are Wikipedia paragraphs with titles that other paragraphs mention. Collections without such links give it nothing to follow. `loci serve` runs it only when a request asks, and its timings are in process on Windows, not over HTTP.
 - The conversation-memory results compare candidate sets under one scorer on one Windows machine, in process. They do not compare Loci with another memory system, and their recall is the scorer's, not an answer accuracy.
 

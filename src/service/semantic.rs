@@ -437,8 +437,7 @@ impl RegionalService {
                 *built
                     .engine
                     .write()
-                    .map_err(|_| anyhow::anyhow!("search engine lock unavailable"))? =
-                    Some(engine);
+                    .map_err(|_| anyhow::anyhow!("search engine lock unavailable"))? = Some(engine);
                 let mut entry = lock(&slot.projection)?;
                 if entry
                     .as_ref()
@@ -606,7 +605,9 @@ impl RegionalService {
             }
         }
         let engine = projection.engine(strategy, &config)?;
-        let engine = engine.as_ref().context("search engine missing after prepare")?;
+        let engine = engine
+            .as_ref()
+            .context("search engine missing after prepare")?;
         let engine_ms = lap(&mut clock);
         let result = match &overlay {
             Some(overlay) => engine.search_overlay(&query, strategy, &config, overlay)?,

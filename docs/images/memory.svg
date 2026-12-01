@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" width="960" height="420" role="img" aria-labelledby="title desc">
+<title id="title">Palace memory scoring: every drawer compared with loci regions</title>
+<desc id="desc">Median query time with the same Palace scorer, log scale. LongMemEval M, about 4,070 drawers per question: scoring every drawer 109.5 ms, regions 4.2 ms. BEAM 1M, about 2,880 drawers per conversation: 85.3 ms and 12.5 ms. LongMemEval M pooled, 181,034 drawers: 4,676 ms and 19.5 ms. Quality matched within two questions on each.</desc>
+<style>
+  svg { --bg:#fcfcfb; --t1:#0b0b0b; --t2:#52514e; --t3:#77766f; --grid:#e4e3df; --line:#c9c8c2; --s1:#2a78d6; --s2:#eb6834; --box:#f3f2ef; }
+  @media (prefers-color-scheme: dark) {
+    svg { --bg:#1a1a19; --t1:#f0efec; --t2:#c3c2b7; --t3:#9a998f; --grid:#363633; --line:#4a4a46; --s1:#3987e5; --s2:#d95926; --box:#242423; }
+  }
+  text { font-family: -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; }
+  .bg { fill: var(--bg); }
+  .t1 { fill: var(--t1); } .t2 { fill: var(--t2); } .t3 { fill: var(--t3); }
+  .s1 { fill: var(--s1); } .s2 { fill: var(--s2); }
+  .ls1 { stroke: var(--s1); } .ls2 { stroke: var(--s2); }
+  .grid { stroke: var(--grid); stroke-width: 1; }
+  .axis { stroke: var(--line); stroke-width: 1; }
+  .box { fill: var(--box); stroke: var(--line); stroke-width: 1; }
+  .accent { fill: var(--box); stroke: var(--s1); stroke-width: 1.5; }
+  .arrow { stroke: var(--t3); stroke-width: 1.5; fill: none; }
+  .ttl { font-size: 20px; font-weight: 600; }
+  .sub { font-size: 13px; }
+  .h { font-size: 14px; font-weight: 600; }
+  .s { font-size: 12px; }
+  .v { font-size: 13px; font-variant-numeric: tabular-nums; }
+  .vb { font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .lg { font-size: 13px; }
+</style>
+<rect class="bg" width="960" height="420" rx="12"/>
+<text class="t1 ttl" x="28" y="42">Palace memory scoring at equal quality</text>
+<text class="t2 sub" x="28" y="64">Median query time, log scale. Same Palace scorer; only the candidates differ. Windows, in process.</text>
+<rect class="s1" x="28" y="86" width="12" height="12" rx="3"/>
+<text class="t2 lg" x="46" y="96">Loci regions</text>
+<rect class="s2" x="148" y="86" width="12" height="12" rx="3"/>
+<text class="t2 lg" x="166" y="96">Scoring every drawer</text>
+<line class="grid" x1="300" y1="114" x2="300" y2="376"/>
+<text class="t3 s" x="300" y="394" text-anchor="middle">1 ms</text>
+<line class="grid" x1="440" y1="114" x2="440" y2="376"/>
+<text class="t3 s" x="440" y="394" text-anchor="middle">10 ms</text>
+<line class="grid" x1="580" y1="114" x2="580" y2="376"/>
+<text class="t3 s" x="580" y="394" text-anchor="middle">100 ms</text>
+<line class="grid" x1="720" y1="114" x2="720" y2="376"/>
+<text class="t3 s" x="720" y="394" text-anchor="middle">1 s</text>
+<line class="grid" x1="860" y1="114" x2="860" y2="376"/>
+<text class="t3 s" x="860" y="394" text-anchor="middle">10 s</text>
+<text class="t1 h" x="28" y="146">LongMemEval M</text>
+<text class="t3 s" x="28" y="164">4,070 drawers per question</text>
+<text class="t1 vb" x="28" y="184">26× faster</text>
+<path class="s1" d="M300 132h83.11a4 4 0 0 1 4 4v14a4 4 0 0 1 -4 4h-83.11z"/>
+<text class="t1 v" x="395.11" y="148">4.2 ms</text>
+<path class="s2" d="M300 158h281.52a4 4 0 0 1 4 4v14a4 4 0 0 1 -4 4h-281.52z"/>
+<text class="t1 v" x="593.52" y="174">109.5 ms</text>
+<text class="t1 h" x="28" y="228">BEAM 1M</text>
+<text class="t3 s" x="28" y="246">2,880 drawers per conversation</text>
+<text class="t1 vb" x="28" y="266">6.8× faster</text>
+<path class="s1" d="M300 214h149.42a4 4 0 0 1 4 4v14a4 4 0 0 1 -4 4h-149.42z"/>
+<text class="t1 v" x="461.42" y="230">12.5 ms</text>
+<path class="s2" d="M300 240h266.31a4 4 0 0 1 4 4v14a4 4 0 0 1 -4 4h-266.31z"/>
+<text class="t1 v" x="578.31" y="256">85.3 ms</text>
+<text class="t1 h" x="28" y="310">LongMemEval M, pooled</text>
+<text class="t3 s" x="28" y="328">181,034 drawers in one index</text>
+<text class="t1 vb" x="28" y="348">240× faster</text>
+<path class="s1" d="M300 296h176.45a4 4 0 0 1 4 4v14a4 4 0 0 1 -4 4h-176.45z"/>
+<text class="t1 v" x="488.45" y="312">19.5 ms</text>
+<path class="s2" d="M300 322h509.79a4 4 0 0 1 4 4v14a4 4 0 0 1 -4 4h-509.79z"/>
+<text class="t1 v" x="821.79" y="338">4.68 s</text>
+<line class="axis" x1="300" y1="114" x2="300" y2="376"/>
+</svg>

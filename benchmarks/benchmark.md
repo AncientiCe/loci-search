@@ -2,7 +2,9 @@
 
 Loci Search returns the same retrieval quality as Elasticsearch 8.19 and answers faster. On two public corpora, with both engines answering over HTTP on the same Linux machine, Recall@100 and nDCG@10 were statistically tied, Loci's p95 latency was 44% to 75% lower, and Loci served 1.6 to 6.6 times as many queries per second at 16 concurrent clients.
 
-This page lists only the current results, measured with the hybrid search settings that `loci serve` uses. Earlier configurations, including the runs where Loci lost or tied, are in the [benchmark history](benchmark_history.md).
+Two further results use the memory-palace structure directly. On multi-hop HotpotQA questions, following stored links from the top hits put both supporting passages in the top 10 for 84.1% of held-out questions, against 66.6% for Elasticsearch ([multi-hop questions](#multi-hop-questions-route-scoring)). On conversation memory, Palace scoring over Loci's regions matched scoring every drawer on LongMemEval M and BEAM 1M, 6.8 to 240 times faster ([conversation memory](#conversation-memory-palace-scoring-on-loci-regions)). Both were measured in process on Windows, not over HTTP.
+
+This page lists only the current results. The Elasticsearch comparison uses the hybrid search settings that `loci serve` uses. Earlier configurations, including the runs where Loci lost or tied, are in the [benchmark history](benchmark_history.md).
 
 ![p95 latency at equal quality. HotpotQA 1M raw text: Loci 19.2 ms, Elasticsearch 34.3 ms. HotpotQA 1M precomputed vectors: Loci 6.9 ms, Elasticsearch 20.4 ms. FiQA: Loci 3.9 ms, Elasticsearch 15.7 ms.](../docs/images/latency.svg)
 
@@ -69,6 +71,61 @@ Loci minus Elasticsearch, paired by query: nDCG@10 −0.0011 (95% interval −0.
 | 8 | 2,134.5 | 397.4 |
 | 16 | 2,629.3 | 396.1 |
 
+## Multi-hop questions: route scoring
+
+A HotpotQA question usually needs two passages, one of which names the other. `loci links-build` stores a link from each passage to the passages whose titles it mentions. Route scoring then takes each of the top 3 hits, pairs it with passages one link away, and scores each pair as one unit with the shared reranker, plus 0.2 for the link and minus a 0.05 margin. The best two pairs per hit lift the linked passage, and the first hit keeps its place. These settings are `SearchConfig::hybrid_route` in the library; `loci serve` does not use them yet.
+
+![Share of held-out HotpotQA questions with both supporting passages in the top 10. First round only: Elasticsearch with the shared reranker 66.6%, Loci hybrid 66.9%. With route scoring: Elasticsearch 83.8%, Loci 84.1%.](../docs/images/multihop.svg)
+
+Every setting was frozen on 250 development questions and run once on the 320 held-out questions, in process on precomputed `bge-small-en-v1.5` vectors over the same one million passages. All-support@k is the share of questions with every required passage in the top k.
+
+| Engine | all-support@2 | all-support@5 | all-support@10 | all-support@100 | nDCG@10 | Recall@100 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Loci hybrid | 0.444 | 0.619 | 0.669 | 0.822 | 0.8219 | 90.78% |
+| Loci hybrid + routes | 0.575 | 0.791 | 0.841 | 0.913 | 0.8801 | 95.31% |
+| Elasticsearch + shared reranker | 0.444 | 0.619 | 0.666 | 0.816 | 0.8225 | 90.63% |
+| Elasticsearch + routes | 0.575 | 0.788 | 0.838 | 0.906 | 0.8801 | 95.16% |
+
+Loci with routes minus Elasticsearch with the shared reranker, paired by query: all-support@10 +0.175 (95% interval +0.128 to +0.222), 60 questions gained and 4 lost; nDCG@10 +0.058 (+0.040 to +0.075).
+
+- **The gain comes from the links, not from Loci's first round.** Given Elasticsearch's BM25 and kNN lists, the same links and route scoring reach 0.838 all-support@10, within 0.003 of Loci. Any engine with the link graph could do this.
+- **Questions that were already answered lose a little.** On the 214 questions where Loci hybrid already had every supporting passage in the top 10, nDCG@10 fell from 0.951 to 0.942, and 5 of them dropped a passage out of the top 10.
+- **Cost.** Links and routes add 0.19 ms at p50 and 0.41 ms at p95 to an in-process hybrid search (4.58 ms p50 with routes on Windows). The links file for one million passages is 78 MB and builds in 4.6 seconds. Elasticsearch latency on that machine was not reliable and is not reported.
+
+## Conversation memory: Palace scoring on Loci regions
+
+Palace scores a memory by comparing the question with every stored drawer: 65% cosine similarity and 35% BM25, plus date, recency, preference, and other bonuses. That is accurate but grows with the store. Loci's Palace retrieval profile (`RetrievalProfile::Palace`) keeps the same scorer and gives it only the candidates from a few regions of the store. These runs measured what that costs.
+
+![Median query time with the same Palace scorer, log scale. LongMemEval M: scoring every drawer 109.5 ms, regions 4.2 ms. BEAM 1M: 85.3 ms and 12.5 ms. LongMemEval M pooled into one 181,034-drawer index: 4.68 s and 19.5 ms.](../docs/images/memory.svg)
+
+Drawers are palace-rs exchange chunks embedded with `minilm-l6-v2-q8`, one per user turn and its reply. Scoring every drawer in Loci reproduced the published palace-rs counts exactly on both datasets, so the comparison isolates candidate selection. For each dataset, a rule fixed before the run picked the cheapest region budget whose development any@5 and all@5 were each within one question of scoring every drawer; on BEAM it also had to match the evidence turns. All timings are in process on Windows (Ryzen 7 7800X3D), with query embedding (about 2 ms) excluded.
+
+**LongMemEval M**, 470 questions, each over its own history of about 4,070 drawers. A session counts when any of its drawers is in the top results.
+
+| Candidates | Drawers scored | any@1 | any@5 | all@5 | all@10 | p50 | p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Every drawer | 4,072 | 345 | 432 | 343 | 381 | 109.5 ms | 228.9 ms |
+| Loci hybrid | 185 | 345 | 432 | 344 | 383 | 6.4 ms | 12.6 ms |
+| Loci regions (8 regions) | 100 | 347 | 434 | 347 | 382 | 4.2 ms | 9.3 ms |
+
+On the 239 held-out questions, regions reached any@5 221 and all@5 182, against 219 and 178 for every drawer.
+
+**BEAM 1M**, 625 scored questions over 35 conversations of about 2,880 drawers each. Each conversation has only 10 sessions, so session recall at 5 is easy; the strict measure is whether the turns BEAM cites as evidence are in the top 5 drawers.
+
+| Candidates | Drawers scored | any@5 | all@5 | Evidence turns, any@5 | Evidence turns, all@5 | p50 | p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Every drawer | 2,883 | 585 | 443 | 357 | 76 | 85.3 ms | 140.0 ms |
+| Loci hybrid | 185 | 583 | 441 | 358 | 76 | 6.0 ms | 8.9 ms |
+| Loci regions (32 regions) | 400 | 584 | 442 | 356 | 76 | 12.5 ms | 17.7 ms |
+| Loci regions (8 regions) | 100 | 581 | 440 | 358 | 77 | 3.5 ms | 5.1 ms |
+
+On the 321 held-out questions, the chosen 32-region budget reached any@5 299 and all@5 221, against 300 and 221 for every drawer, and the same 42 questions with every evidence turn in the top 5.
+
+**Pooled LongMemEval M.** Every 8th question (59 in all) was asked against one index holding the sessions of all of them, 181,034 drawers. Scoring every drawer took 4.68 s at p50; regions took 19.5 ms and hybrid 13.9 ms, with any@5 of 31, 32, and 30.
+
+- Regions beat scoring every drawer by a wide margin, but not Loci hybrid. Hybrid was as accurate within two questions everywhere, faster on BEAM and on the pooled index, and slower only on LongMemEval M per question.
+- The pooled sample is small, and pooling mixes different simulated users, so its recall is low for every method.
+
 ## Memory and startup
 
 On the HotpotQA index, the hybrid benchmark server held 2.6 GiB on Linux. On Windows, a hybrid server was ready to answer in 12.1 seconds with a 2.49 GB working set, against 24.8 seconds and 4.51 GB for regional search on the same index. Elasticsearch ran with a fixed 4 GiB heap.
@@ -81,6 +138,8 @@ On the HotpotQA index, the hybrid benchmark server held 2.6 GiB on Linux. On Win
 - The raw-text track includes about 9.5 ms of query encoding on both sides, which narrows the relative difference.
 - Elasticsearch's throughput at 16 clients varies between runs. Across the recorded HTTP runs it ranged from 258 to 276 raw-text queries per second and 407 to 565 vector queries per second on HotpotQA, and 396 to 473 on FiQA. Loci led at every concurrency in every run.
 - The comparison covers retrieval only. It does not cover indexing speed, aggregations, or Elasticsearch features that Loci does not have.
+- Route scoring was measured on HotpotQA only, whose passages are Wikipedia paragraphs with titles that other paragraphs mention. Collections without such links give it nothing to follow. It is in the library, not in `loci serve`, and its timings are in process on Windows.
+- The conversation-memory results compare candidate sets under one scorer on one Windows machine, in process. They do not compare Loci with another memory system, and their recall is the scorer's, not an answer accuracy.
 
 ## Reproduce
 
@@ -95,3 +154,24 @@ loci bench --db /data/loci.sqlite --queries /data/test.jsonl --frozen-report /da
 ```
 
 The frozen plan's hybrid settings are those of `SearchConfig::hybrid`: `graph_candidates` 150, `graph_width` 128, `rescue` 60, `rescue_max_terms` 8, `regional_rerank`, and `identifier_rerank`, which the Elasticsearch plan also sets. Leave out `--embed-model` and `--model-cache` for the precomputed-vector track. Each report records its settings, the index and Elasticsearch statistics it was checked against, paired confidence intervals, and throughput rows.
+
+The multi-hop run builds the links once, captures Elasticsearch's first-round lists, and scores the frozen route plan on the held-out queries:
+
+```sh
+loci links-build --db runs/hotpotqa-bge/loci.sqlite
+loci es-traces --db runs/hotpotqa-bge/loci.sqlite --queries test.jsonl --frozen-report runs/walk/frozen-route.json \
+  --elastic-url http://127.0.0.1:9200/ --elastic-index loci-hotpotqa-bge --out runs/walk/es-test-traces.jsonl
+loci route-test --db runs/hotpotqa-bge/loci.sqlite --queries test.jsonl \
+  --frozen-report runs/walk/frozen-route.json --es-traces runs/walk/es-test-traces.jsonl --out runs/walk/route-test.json
+```
+
+The conversation-memory runs use the Palace scale example. LongMemEval M is the cleaned JSON file; BEAM 1M is the JSONL that palace-rs `tools/beam-convert` writes from the `beam_1M` parquet shard:
+
+```sh
+cargo build --release --manifest-path encoder/minilm-rc11/Cargo.toml
+cargo run --release --example palace_scale -- embed <questions> --cache <vectors.bin>
+cargo run --release --example palace_scale -- run <questions> --cache <vectors.bin> --out <dir>
+cargo run --release --example palace_scale -- summarize <dir>/results.jsonl
+```
+
+Add `--pooled --every 8` to `run` for the pooled index.

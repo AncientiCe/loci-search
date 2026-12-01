@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 392" width="960" height="392" role="img" aria-labelledby="title desc">
+<title id="title">Multi-hop questions: both supporting passages in the top 10</title>
+<desc id="desc">HotpotQA 1M, 320 held-out questions. Share with every supporting passage in the top 10: Elasticsearch with the shared reranker 66.6%, Loci hybrid 66.9%, Elasticsearch with routes 83.8%, Loci with routes 84.1%.</desc>
+<style>
+  svg { --bg:#fcfcfb; --t1:#0b0b0b; --t2:#52514e; --t3:#77766f; --grid:#e4e3df; --line:#c9c8c2; --s1:#2a78d6; --s2:#eb6834; --box:#f3f2ef; }
+  @media (prefers-color-scheme: dark) {
+    svg { --bg:#1a1a19; --t1:#f0efec; --t2:#c3c2b7; --t3:#9a998f; --grid:#363633; --line:#4a4a46; --s1:#3987e5; --s2:#d95926; --box:#242423; }
+  }
+  text { font-family: -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; }
+  .bg { fill: var(--bg); }
+  .t1 { fill: var(--t1); } .t2 { fill: var(--t2); } .t3 { fill: var(--t3); }
+  .s1 { fill: var(--s1); } .s2 { fill: var(--s2); }
+  .ls1 { stroke: var(--s1); } .ls2 { stroke: var(--s2); }
+  .grid { stroke: var(--grid); stroke-width: 1; }
+  .axis { stroke: var(--line); stroke-width: 1; }
+  .box { fill: var(--box); stroke: var(--line); stroke-width: 1; }
+  .accent { fill: var(--box); stroke: var(--s1); stroke-width: 1.5; }
+  .arrow { stroke: var(--t3); stroke-width: 1.5; fill: none; }
+  .ttl { font-size: 20px; font-weight: 600; }
+  .sub { font-size: 13px; }
+  .h { font-size: 14px; font-weight: 600; }
+  .s { font-size: 12px; }
+  .v { font-size: 13px; font-variant-numeric: tabular-nums; }
+  .vb { font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .lg { font-size: 13px; }
+</style>
+<rect class="bg" width="960" height="392" rx="12"/>
+<text class="t1 ttl" x="28" y="42">Multi-hop questions: both passages in the top 10</text>
+<text class="t2 sub" x="28" y="64">Higher is better. HotpotQA 1M, 320 held-out questions, settings frozen on development questions.</text>
+<rect class="s1" x="28" y="86" width="12" height="12" rx="3"/>
+<text class="t2 lg" x="46" y="96">Loci</text>
+<rect class="s2" x="100" y="86" width="12" height="12" rx="3"/>
+<text class="t2 lg" x="118" y="96">Elasticsearch 8.19</text>
+<line class="grid" x1="300" y1="114" x2="300" y2="348"/>
+<text class="t3 s" x="300" y="366" text-anchor="middle">0%</text>
+<line class="grid" x1="440" y1="114" x2="440" y2="348"/>
+<text class="t3 s" x="440" y="366" text-anchor="middle">25%</text>
+<line class="grid" x1="580" y1="114" x2="580" y2="348"/>
+<text class="t3 s" x="580" y="366" text-anchor="middle">50%</text>
+<line class="grid" x1="720" y1="114" x2="720" y2="348"/>
+<text class="t3 s" x="720" y="366" text-anchor="middle">75%</text>
+<line class="grid" x1="860" y1="114" x2="860" y2="348"/>
+<text class="t3 s" x="860" y="366" text-anchor="middle">100%</text>
+<text class="t1 h" x="28" y="146">First round only</text>
+<text class="t3 s" x="28" y="164">shared reranker, no links</text>
+<path class="s2" d="M300 132h368.96a4 4 0 0 1 4 4v14a4 4 0 0 1 -4 4h-368.96z"/>
+<text class="t1 v" x="680.96" y="148">66.6%</text>
+<path class="s1" d="M300 160h370.64a4 4 0 0 1 4 4v14a4 4 0 0 1 -4 4h-370.64z"/>
+<text class="t1 v" x="682.64" y="176">66.9%</text>
+<text class="t1 h" x="28" y="250">With route scoring</text>
+<text class="t3 s" x="28" y="268">top hit plus a linked passage, scored together</text>
+<path class="s2" d="M300 236h465.28a4 4 0 0 1 4 4v14a4 4 0 0 1 -4 4h-465.28z"/>
+<text class="t1 v" x="777.28" y="252">83.8%</text>
+<path class="s1" d="M300 264h466.96a4 4 0 0 1 4 4v14a4 4 0 0 1 -4 4h-466.96z"/>
+<text class="t1 v" x="778.96" y="280">84.1%</text>
+<line class="axis" x1="300" y1="114" x2="300" y2="348"/>
+</svg>

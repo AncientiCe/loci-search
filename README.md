@@ -9,7 +9,7 @@
 
 ![Loci Search: self-hosted hybrid search in Rust. Against Elasticsearch 8.19, retrieval quality is tied, p95 latency is 44% lower on HotpotQA 1M and 75% lower on FiQA, and throughput is 6.6 times higher on FiQA at 16 clients.](docs/images/hero.svg)
 
-Loci Search is a self-hosted search engine and Rust library. It keeps documents in SQLite, searches them with a keyword index and a vector graph, and returns each hit with its document, revision, and source span. On two public retrieval benchmarks it finds the same results as Elasticsearch and answers faster.
+Loci Search is a self-hosted search engine and Rust library. It keeps documents in SQLite, searches them with a keyword index and a vector graph, and returns each hit with its document, revision, and source span. On two public retrieval benchmarks it finds the same results as Elasticsearch and answers faster. Its memory-palace structure adds two more: links between passages answer multi-hop questions that Elasticsearch misses, and regions let a memory scorer skip most of a conversation history at no loss of recall.
 
 [Benchmark results](benchmarks/benchmark.md) · [Benchmark history](benchmarks/benchmark_history.md) · [Running the service](docs/server.md) · [Changelog](CHANGELOG.md) · [MIT License](LICENSE)
 
@@ -29,6 +29,28 @@ Both engines ran on the same Linux machine, answered over HTTP, used identical v
 | FiQA, 57,638 passages, precomputed vectors | 74.00% / 74.21% | 0.424 / 0.425 | 3.9 / 15.7 ms | 2,629 / 396 |
 
 No quality difference is statistically significant. The [benchmark results](benchmarks/benchmark.md) list the setup, paired confidence intervals, every concurrency level, and the commands to reproduce them.
+
+## Where the memory palace pays off
+
+In the method of loci you remember by walking: one place leads to the next. Loci Search uses that structure in two ways, and both were measured on held-out questions with settings frozen beforehand. These runs were in process on Windows, not over HTTP.
+
+**Walking from one passage to the next.** A multi-hop question needs two passages, and the first usually names the second. `loci links-build` stores those title mentions as links, and route scoring scores a top hit together with a passage one link away. On HotpotQA, both supporting passages reached the top 10 for 84.1% of questions, against 66.6% for Elasticsearch with the same reranker, at 0.4 ms extra per query.
+
+![Share of held-out HotpotQA questions with both supporting passages in the top 10. First round only: Elasticsearch 66.6%, Loci hybrid 66.9%. With route scoring: Elasticsearch 83.8%, Loci 84.1%.](docs/images/multihop.svg)
+
+The links do the work, not the search engine underneath: Elasticsearch's results given the same links and routes reach 83.8%. Questions that were already answered lose a little ranking quality (nDCG@10 0.951 to 0.942). Route scoring is in the library as `SearchConfig::hybrid_route` and is not yet in `loci serve`.
+
+**Searching only the nearby rooms.** [Palace](https://github.com/AncientiCe/palace-rs) recalls conversation memory by scoring every stored drawer against the question. With the same scorer, Loci gives it only the drawers in the few regions nearest the question. Scoring every drawer in Loci first reproduced palace-rs's published recall exactly; then the region budget, picked on development questions, matched it on held-out ones.
+
+![Median query time with the same Palace scorer, log scale. LongMemEval M: scoring every drawer 109.5 ms, regions 4.2 ms. BEAM 1M: 85.3 ms and 12.5 ms. LongMemEval M pooled into one 181,034-drawer index: 4.68 s and 19.5 ms.](docs/images/memory.svg)
+
+| Dataset | Gold session in the top 5, every drawer / regions | p50, every drawer / regions |
+| --- | --- | --- |
+| LongMemEval M, 470 questions, about 4,070 drawers each | 432 / 434 | 109.5 / 4.2 ms |
+| BEAM 1M, 625 questions, about 2,880 drawers per conversation | 585 / 584 | 85.3 / 12.5 ms |
+| LongMemEval M pooled, 59 questions over 181,034 drawers | 31 / 32 | 4,676 / 19.5 ms |
+
+Loci's hybrid search gives the scorer an equally good candidate list, and on BEAM and the pooled index it was faster than regions. The [benchmark results](benchmarks/benchmark.md#conversation-memory-palace-scoring-on-loci-regions) include the evidence-turn scores and the held-out splits.
 
 ## How a search runs
 
@@ -54,6 +76,8 @@ Loci started as an experiment in the method of loci, the memory-palace technique
 - **Removing the regional scan made Loci faster.** The keyword search and the vector graph found everything the regions found. Without the regional scan, Loci kept its quality, halved its startup time, nearly halved its memory, and pulled ahead of Elasticsearch.
 
 That configuration became hybrid search in 0.4.0. Profiling it then showed that long questions spent most of their time in the keyword search. Searching only a question's 8 rarest terms widened the HotpotQA p95 lead over Elasticsearch from 25% to 44%, with no loss of recall. Regional search is still available with `"mode": "regional"` and `--strategy regional`.
+
+The memory-palace idea came back in two narrower places. Regions were no help as the main scan over a million passages, but as a candidate filter for a heavier scorer they cut Palace's per-question cost 6.8 to 26 times without losing recall. And the walk the technique is named for, from one remembered place to the next, became links between passages: following them from the top hits was the first change in this project to beat Elasticsearch on quality by a clear margin, by 17.5 points on multi-hop questions.
 
 ## Highlights
 
@@ -137,9 +161,11 @@ The installed binary is named `loci`.
 | `embed` | Encode passages and queries with an installed local model |
 | `search` | Search an index with a query file, regional or hybrid |
 | `graph-build` | Build and save the HNSW graph next to an index |
+| `links-build` | Build and save the passage title-mention links that route scoring follows |
 | `bench` | Compare strategies, and optionally Elasticsearch, on judged queries |
 | `bench-serve` | Serve a frozen benchmark plan over HTTP for server-to-server comparisons |
-| `pruning-dev`, `filter-dev`, `rescue-dev`, `recall-dev`, `profile` | Experiment and tuning tools that run on development queries only |
+| `pruning-dev`, `filter-dev`, `rescue-dev`, `recall-dev`, `walk-dev`, `route-dev`, `profile` | Experiment and tuning tools that run on development queries only |
+| `route-test`, `es-traces`, `support-depth` | Score a frozen route plan once on held-out queries, capture Elasticsearch's first-round lists, and report all-support depth for multi-hop queries |
 
 ## Use your own corpus
 
@@ -158,6 +184,7 @@ cargo run --locked --release -- bench --db runs/example.sqlite --queries runs/ex
 Loci is a single-node research preview, and its formats and APIs may change before 1.0.
 
 - The comparison with Elasticsearch covers two corpora on one machine. It measures retrieval only, not indexing speed or features that Loci does not have.
+- Route scoring was measured on HotpotQA only, where passages are titled Wikipedia paragraphs that mention each other. It needs `loci links-build` and is in the library, not in `loci serve`. The route and conversation-memory timings were taken in process on Windows.
 - Hybrid search recognises identifiers by their shape: at most four words, one of them a code with letters and digits, an underscore name, or a number of three or more digits. A code that does not fit that shape, such as a plain product name inside a long question, is ranked mostly by its embedding. Exact search (`"mode": "exact"`) matches keywords literally.
 - There is no replication or sharding. One process serves one data directory.
 - The CLI `ingest` command replaces a whole retrieval snapshot. The HTTP service applies incremental writes.

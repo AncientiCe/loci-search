@@ -4,6 +4,45 @@ Every recorded comparison, newest first, including the runs where Loci lost or t
 
 The latency columns summarize all recorded warm sequential queries. The [machine-readable history](history.json) includes per-pass timings, dev trials, index preparation, and exact settings. See the [reproduction instructions](reproduce.md) for the corpus and launch steps.
 
+## Palace scoring on Loci candidates: LongMemEval M and BEAM 1M
+
+The Palace scorer (65% cosine, 35% BM25, date, recency, preference, and other bonuses) ranked candidates from each strategy over palace-rs exchange drawers embedded with `minilm-l6-v2-q8`. Every strategy fed the same scorer, so only the candidate set differed. `examples/palace_scale.rs` ran it in process on Windows (Ryzen 7 7800X3D); query embedding, about 2 ms, is excluded. The region budget for each dataset was the cheapest whose development any@5 and all@5 (and, on BEAM, evidence-turn any@5 and all@5) were each within one question of scoring every drawer, a rule fixed before the run.
+
+Scoring every drawer reproduced palace-rs exactly: LongMemEval M any@1/5/10 345/432/446, all@5 343, all@10 381; BEAM 1M any@1/5 394/585, all@5 443, evidence turns any@5 357, all@5 76, any@10 404, all@10 98, over the same 100,833 drawers. Before BEAM could run, the MiniLM sidecar needed the reference tokenizer's 100-character word limit: a 26,427-character hash in one conversation never finished embedding.
+
+**LongMemEval M**, 470 questions, a separate index of about 4,070 drawers each:
+
+| Candidates | Scored | any@1 | any@5 | any@10 | all@5 | all@10 | p50 | p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Every drawer | 4,072 | 345 | 432 | 446 | 343 | 381 | 109.51 ms | 228.89 ms |
+| Hybrid | 185 | 345 | 432 | 445 | 344 | 383 | 6.37 ms | 12.64 ms |
+| Regions, 8 regions / 512 passages (chosen) | 100 | 347 | 434 | 448 | 347 | 382 | 4.19 ms | 9.29 ms |
+
+Held-out (239 questions): regions any@5 221 and all@5 182, against 219 and 178. Of the gold sessions regions missed at @5, 3 were ranked in the top 5 by scoring every drawer.
+
+**BEAM 1M**, 625 scored questions, one index per conversation (35, mean 2,883 drawers, at most 4,621). Evidence turns follow the palace-rs rule: a drawer holds a cited turn when it contains half the turn's word 5-grams (20 suffice), or all its words in order for a turn under five words.
+
+| Candidates | Scored | any@1 | any@5 | all@5 | Turns any@5 | Turns all@5 | Turns any@10 | Turns all@10 | p50 | p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Every drawer | 2,883 | 394 | 585 | 443 | 357 | 76 | 404 | 98 | 85.27 ms | 139.95 ms |
+| Hybrid | 185 | 395 | 583 | 441 | 358 | 76 | 408 | 99 | 6.02 ms | 8.91 ms |
+| Regions, 8 / 512 | 100 | 397 | 581 | 440 | 358 | 77 | 409 | 101 | 3.49 ms | 5.08 ms |
+| Regions, 16 / 1,024 | 200 | 395 | 582 | 440 | 357 | 77 | 406 | 99 | 6.43 ms | 9.25 ms |
+| Regions, 32 / 2,048 (chosen) | 400 | 394 | 584 | 442 | 356 | 76 | 404 | 98 | 12.47 ms | 17.67 ms |
+| Regions, 64 / 4,096 | 800 | 394 | 584 | 442 | 356 | 76 | 403 | 98 | 26.88 ms | 37.32 ms |
+
+Held-out (321 questions): the chosen budget reached any@5 299 and all@5 221, against 300 and 221, and the same 42 questions with every evidence turn in the top 5. The 8-region budget was two development questions behind on all@5 (220 against 222), outside the rule; of its @5 misses, 19 were in the top 5 when every drawer was scored.
+
+**Pooled LongMemEval M**, every 8th scored question (59), asked against one index of all their sessions (181,034 drawers, built in 281 s). Region budgets scaled 16 times.
+
+| Candidates | any@1 | any@5 | any@10 | all@5 | all@10 | p50 | p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Every drawer | 17 | 31 | 38 | 18 | 27 | 4,676 ms | 10,904 ms |
+| Hybrid | 16 | 30 | 38 | 18 | 27 | 13.94 ms | 30.93 ms |
+| Regions, 128 regions / 8,192 passages | 15 | 32 | 38 | 19 | 27 | 19.45 ms | 27.77 ms |
+
+Hybrid matched every drawer within two questions on all three runs and was faster than the chosen regions on BEAM and the pooled index.
+
 ## Multi-hop route scoring (held-out)
 
 A HotpotQA question needs two passages, usually one that names the other. Route scoring takes each of the top 3 hits, finds passages one title link away, and scores each pair as one unit with the shared reranker plus a link-weight bonus (0.2) minus a margin (0.05); the best two routes per hit lift the partner (score max, first hit protected). It runs after the Phase 1 walk over the same stored title links. Every setting was frozen on 250 development queries (`runs/walk/frozen-route.json`, `SearchConfig::hybrid_route`) and run once on the 320 held-out queries, in process on precomputed `bge-small-en-v1.5` vectors over the same one million passages. All-support@k is the share of questions with every required passage in the top k.

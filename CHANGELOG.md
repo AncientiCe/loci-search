@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Searching documents written since the last index build costs far less when thousands of them are waiting for a rebuild. Each overlay passage's terms are numbered when it is added, so a search checks a few numbers per passage instead of looking each query term up in every passage, and only the best `limit` overlay passages become hits. With 9,600 overlay passages, the size `loci serve` reached on a 100,000-document index during sustained writes, a search took 1.5 to 2.7 ms instead of 19.7 ms in a release-mode timing test, with the same hits and scores; the first search after a write took about 10 ms. Run it with `cargo test --release --test overlay -- --ignored --nocapture`.
 - `loci write-bench` times Elasticsearch's query embedding under the same load as Loci's. In the sustained phase each Elasticsearch searcher embeds its query with its own client encoder (`--client-query-threads`, default 2) right before the request, and that time counts in its search latency (`search_client_embed`). Measured this way on a 10,000-document index during writes, Loci's search took 16.8 / 23.8 ms p50 / p95 against Elasticsearch's 19.2 / 29.3 ms.
 
 ## [0.5.0]

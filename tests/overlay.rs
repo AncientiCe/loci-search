@@ -267,3 +267,113 @@ fn extending_an_overlay_equals_building_it_from_all_changes() -> anyhow::Result<
     assert_eq!(a.hits[0].source.revision, "2");
     Ok(())
 }
+
+/// Times an overlay the size `loci serve` reached on a 100,000-document index during
+/// sustained writes: about 9,600 changed passages, 384 dimensions. Run with
+/// `cargo test --release --test overlay -- --ignored --nocapture`.
+#[test]
+#[ignore = "timing; run on demand in release mode"]
+fn time_a_large_overlay() -> anyhow::Result<()> {
+    const DIMS: usize = 384;
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let words = (0..2_000).map(|i| format!("w{i}")).collect::<Vec<_>>();
+    let mut make = |document: String, revision: &str| {
+        let text = (0..50)
+            .map(|_| words[(next() % words.len() as u64) as usize].as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let vector = (0..DIMS)
+            .map(|_| (next() % 2_000) as f32 / 1_000.0 - 1.0)
+            .collect::<Vec<_>>();
+        let mut metadata = BTreeMap::new();
+        metadata.insert("title".to_string(), serde_json::json!(document.clone()));
+        Passage {
+            id: format!("{document}:0"),
+            document,
+            revision: revision.into(),
+            start: 0,
+            end: text.len() as u64,
+            text,
+            metadata,
+            vector,
+        }
+    };
+    let base = (0..5_000)
+        .map(|i| make(format!("doc-{i}"), "1"))
+        .collect::<Vec<_>>();
+    // Half the overlay rewrites indexed documents; the rest are new.
+    let fresh = (0..9_600)
+        .map(|i| {
+            let name = if i < 2_500 {
+                format!("doc-{i}")
+            } else {
+                format!("new-{i}")
+            };
+            make(name, "2")
+        })
+        .collect::<Vec<_>>();
+    let embedding = Embedding {
+        model_revision: "overlay-timing".into(),
+        dimensions: DIMS,
+        normalization: Normalization::L2,
+    };
+    let directory = tempfile::tempdir()?;
+    let db = directory.path().join("timing.sqlite");
+    ingest(&db, base, embedding.clone(), 64)?;
+    let config = SearchConfig::hybrid(10);
+    let mut engine = Engine::open(&db)?;
+    engine.prepare(Strategy::Hybrid, &config)?;
+    let changed = fresh
+        .iter()
+        .map(|p| p.document.clone())
+        .collect::<HashSet<_>>();
+    let hidden_only = Overlay::new(Vec::new(), changed.clone())?;
+    let first_overlay = Overlay::new(fresh.clone(), changed.clone())?;
+    let overlay = Overlay::new(fresh, changed)?;
+    let query = Query {
+        id: "q".into(),
+        text: "w17 w404 w1999 w3 w250".into(),
+        embedding,
+        vector: (0..DIMS).map(|i| (i as f32).sin()).collect(),
+        group: "general".into(),
+        judgments: BTreeMap::new(),
+        required: Vec::new(),
+    };
+    let time =
+        |run: &dyn Fn() -> anyhow::Result<SearchResult>| -> anyhow::Result<(f64, SearchResult)> {
+            let mut result = run()?;
+            let mut samples = Vec::new();
+            for _ in 0..30 {
+                let started = std::time::Instant::now();
+                result = run()?;
+                samples.push(started.elapsed().as_secs_f64() * 1000.0);
+            }
+            samples.sort_by(f64::total_cmp);
+            Ok((samples[samples.len() / 2], result))
+        };
+    let (plain_ms, _) = time(&|| engine.search_prepared(&query, Strategy::Hybrid, &config))?;
+    let started = std::time::Instant::now();
+    engine.search_overlay(&query, Strategy::Hybrid, &config, &hidden_only)?;
+    let rows_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let started = std::time::Instant::now();
+    engine.search_overlay(&query, Strategy::Hybrid, &config, &first_overlay)?;
+    let first_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let (hidden_ms, _) =
+        time(&|| engine.search_overlay(&query, Strategy::Hybrid, &config, &hidden_only))?;
+    let (overlay_ms, result) =
+        time(&|| engine.search_overlay(&query, Strategy::Hybrid, &config, &overlay))?;
+    println!(
+        "p50: plain search {plain_ms:.2} ms; changed documents hidden, no overlay passages \
+         {hidden_ms:.2} ms; with the 9,600 overlay passages {overlay_ms:.2} ms; first search reading the index's document rows {rows_ms:.2} ms, then the first search on a new overlay {first_ms:.2} ms"
+    );
+    for hit in &result.hits {
+        println!("  {} {:.6}", hit.source.id, hit.score);
+    }
+    Ok(())
+}

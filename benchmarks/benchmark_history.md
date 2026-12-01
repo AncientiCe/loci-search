@@ -14,6 +14,8 @@ The latency columns summarize all recorded warm sequential queries. The [machine
 | 7e58c7e | Per-phase timing added; Loci only | 5,776 | 40.5 / 49.6 ms | not run | not run |
 | 3f6e927 | Searches stop waiting on the document encoder | 5,541 | 42.1 / 51.6 ms | 53,731 | 4.1 / 7.0 ms |
 
+At 100,000 documents, Loci at d3fdab0 answered 4,157 searches at 48.6 / 108.7 ms p50 / p95, against Elasticsearch's 37,530 at 5.8 / 10.4 ms. Before the fixes, at 77d19fe, it had answered 232 at 54.7 / 3,646 ms, against Elasticsearch's 37,227 at 5.9 / 10.5 ms. The search step itself took a median 27 ms at 100,000 documents, because it scored a median 9,600 changed passages that the background rebuild had not yet absorbed.
+
 At 7e58c7e, 26.6 ms of Loci's 40.5 ms median was waiting for the single query encoder, 10.0 ms was embedding, and 2.5 ms was the search. At d3fdab0 the wait was gone: embedding took 12.3 ms and the search 2.4 ms, against Elasticsearch's own `took` of 3 ms.
 
 ## Palace scoring on Loci candidates: LongMemEval M and BEAM 1M

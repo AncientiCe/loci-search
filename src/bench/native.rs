@@ -32,12 +32,13 @@ pub struct NativeTuning {
     pub selected: elastic::Options,
 }
 
-/// The fixed grid: summed scores at several kNN boosts, the `rrf` retriever, and the
+/// The grid: summed scores at kNN boosts from 1 to 500 (extended past 50 after the first
+/// HotpotQA dev run selected its largest boost), the `rrf` retriever, and the
 /// `linear` retriever, each at two HNSW candidate counts.
 fn grid(analyzer: elastic::Analyzer, depth: usize) -> Vec<elastic::Options> {
     let window = depth.max(200);
     let mut natives = Vec::new();
-    for knn_boost in [1.0, 5.0, 20.0, 50.0] {
+    for knn_boost in [1.0, 5.0, 20.0, 50.0, 100.0, 200.0, 500.0] {
         natives.push(elastic::Native::Sum { knn_boost });
     }
     for rank_window_size in [window, window * 2] {
@@ -205,13 +206,13 @@ mod tests {
     #[test]
     fn the_grid_covers_every_combination_at_two_candidate_counts() {
         let grid = grid(elastic::Analyzer::English, 200);
-        assert_eq!(grid.len(), 18);
+        assert_eq!(grid.len(), 24);
         assert!(grid.iter().all(|options| options.native.is_some()));
         assert_eq!(
             grid.iter()
                 .filter(|options| options.num_candidates == 512)
                 .count(),
-            9
+            12
         );
     }
 

@@ -6,6 +6,7 @@ pub mod fixture;
 pub mod generation;
 mod graph;
 pub mod index;
+pub mod links;
 pub mod palace;
 pub mod profile;
 pub mod ranking;
@@ -13,6 +14,7 @@ mod regional;
 pub mod remote;
 pub mod store;
 mod topology;
+pub mod walk;
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};

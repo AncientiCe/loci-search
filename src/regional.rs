@@ -299,6 +299,21 @@ impl RegionalIndex {
             .map_or(0, |postings| postings.documents.len())
     }
 
+    /// Posting lists of `weights`' first 64 terms, looked up once per query.
+    pub fn matcher(&self, weights: &BTreeMap<String, f64>) -> TermMatcher<'_> {
+        TermMatcher(
+            weights
+                .keys()
+                .take(64)
+                .map(|term| {
+                    self.postings
+                        .get(term)
+                        .map_or(&[][..], |postings| postings.documents.as_slice())
+                })
+                .collect(),
+        )
+    }
+
     pub fn coverage(&self, id: usize, weights: &BTreeMap<String, f64>) -> f64 {
         let Ok(id) = u32::try_from(id) else {
             return 0.0;
@@ -314,6 +329,27 @@ impl RegionalIndex {
                     .map(|_| weight)
             })
             .sum()
+    }
+}
+
+/// Which of a query's terms a passage contains, from postings resolved once.
+pub(crate) struct TermMatcher<'a>(Vec<&'a [Posting]>);
+
+impl TermMatcher<'_> {
+    /// Bit `n` is set when passage `id` contains the `n`th term.
+    pub fn covered(&self, id: usize) -> u64 {
+        let Ok(id) = u32::try_from(id) else {
+            return 0;
+        };
+        self.0
+            .iter()
+            .enumerate()
+            .filter(|(_, documents)| {
+                documents
+                    .binary_search_by_key(&id, |posting| posting.id)
+                    .is_ok()
+            })
+            .fold(0, |mask, (bit, _)| mask | (1 << bit))
     }
 }
 

@@ -3,7 +3,8 @@
 ## Unreleased
 
 - `SearchConfig.palace_now` sets the instant that Palace scoring resolves time words and recency against; unset keeps the clock.
-- `examples/palace_scale.rs` rebuilds palace-rs exchange drawers from LongMemEval, then compares exhaustive Palace scoring with global, hybrid, and regional candidates under the same scorer, with a miss ledger per gold session. On LongMemEval-M (470 questions, about 4,070 drawers each) exhaustive scoring reproduced palace-rs exactly (345/432/446 any@1/5/10, 343 all@5, 381 all@10).
+- `examples/palace_scale.rs` rebuilds palace-rs exchange drawers from LongMemEval, then compares exhaustive Palace scoring with global, hybrid, and regional candidates under the same scorer, with a miss ledger per gold session. On LongMemEval-M (470 questions, about 4,070 drawers each) exhaustive scoring reproduced palace-rs exactly (345/432/446 any@1/5/10, 343 all@5, 381 all@10). A `.jsonl` file runs canonical BEAM: each conversation is indexed once and answers are also scored on the evidence turns BEAM cites. On BEAM 1M (625 scored questions, 100,833 drawers) exhaustive scoring reproduced palace-rs on every reported count, and regional candidates at the budget the development half picked matched it on held-out questions (any@5 299 against 300, all@5 221 against 221) at 12.6 ms p50 against 85.4 ms.
+- The MiniLM encoder sidecar (`encoder/minilm-rc11`) gives any word over 100 characters a single `[UNK]` token, as the reference BERT tokenizer and palace-rs do. It used to try every substring of such a word, and a 26,427-character hash in BEAM 1M never finished embedding.
 
 ## [0.4.2]
 

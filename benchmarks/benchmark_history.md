@@ -4,6 +4,32 @@ Every recorded comparison, newest first, including the runs where Loci lost or t
 
 The latency columns summarize all recorded warm sequential queries. The [machine-readable history](history.json) includes per-pass timings, dev trials, index preparation, and exact settings. See the [reproduction instructions](reproduce.md) for the corpus and launch steps.
 
+## Multi-hop route scoring (held-out)
+
+A HotpotQA question needs two passages, usually one that names the other. Route scoring takes each of the top 3 hits, finds passages one title link away, and scores each pair as one unit with the shared reranker plus a link-weight bonus (0.2) minus a margin (0.05); the best two routes per hit lift the partner (score max, first hit protected). It runs after the Phase 1 walk over the same stored title links. Every setting was frozen on 250 development queries (`runs/walk/frozen-route.json`, `SearchConfig::hybrid_route`) and run once on the 320 held-out queries, in process on precomputed `bge-small-en-v1.5` vectors over the same one million passages. All-support@k is the share of questions with every required passage in the top k.
+
+| Arm | all@2 | all@5 | all@10 | all@20 | all@100 | nDCG@10 | Recall@100 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Loci hybrid | 0.444 | 0.619 | 0.669 | 0.725 | 0.822 | 0.8219 | 90.78% |
+| Loci hybrid + routes | 0.575 | 0.791 | 0.841 | 0.869 | 0.913 | 0.8801 | 95.31% |
+| Elasticsearch + shared reranker | 0.444 | 0.619 | 0.666 | 0.728 | 0.816 | 0.8225 | 90.63% |
+| Elasticsearch + routes | 0.575 | 0.788 | 0.838 | 0.866 | 0.906 | 0.8801 | 95.16% |
+
+Paired differences with 95% bootstrap intervals. Gained and lost count questions whose all-support@10 changed:
+
+| Comparison | all@10 | Gained / lost | nDCG@10 | all@100 |
+| --- | ---: | ---: | ---: | ---: |
+| Loci + routes vs Loci hybrid | +0.172 (+0.125 to +0.219) | 60 / 5 | +0.0582 (+0.0406 to +0.0760) | +0.091 (+0.063 to +0.122) |
+| Loci + routes vs Elasticsearch + shared reranker | +0.175 (+0.128 to +0.222) | 60 / 4 | +0.0576 (+0.0401 to +0.0750) | +0.097 (+0.066 to +0.131) |
+| Loci + routes vs Elasticsearch + routes | +0.003 (0.000 to +0.009) | 1 / 0 | −0.0001 (−0.0025 to +0.0022) | +0.006 (−0.006 to +0.019) |
+| Loci hybrid vs Elasticsearch + shared reranker | +0.003 (−0.006 to +0.013) | 2 / 1 | −0.0006 (−0.0042 to +0.0025) | +0.006 (−0.009 to +0.022) |
+
+Routes cost something on the questions the first round already answered. On the 214 queries where Loci hybrid already had every support in the top 10, nDCG@10 fell from 0.9510 to 0.9416, and 5 queries lost all-support@10. The development estimate was +0.188 all-support@10; held-out gave +0.172.
+
+The gain comes from the stored link graph and route scoring, not from Loci's first round. Given Elasticsearch's BM25 and kNN lists (English analyzer, 256 kNN candidates, captured from a local 8.19.25 before the run and then stopped), the same reranker, walk and routes reach the same quality: within 0.003 all-support@10 and 0.0001 nDCG@10 of Loci. Against Elasticsearch with only the shared reranker, Loci with routes wins by 0.175 all-support@10.
+
+In-process timings on Windows, interleaved over both arms: hybrid search p50 4.36 ms and p95 10.15 ms, with routes 4.58 ms and 10.45 ms. The walk and routes themselves add 0.19 ms at p50 and 0.41 ms at p95, adding about 30 linked passages to each query's candidates. Elasticsearch latency on this machine is not reliable and is not reported.
+
 ## Raw-text verdict against Elasticsearch
 
 These runs asked whether Loci beats Elasticsearch when both receive query text, not precomputed vectors. Every sample includes encoding the query with `bge-small-en-v1.5`, about 9 ms at p50. Both engines searched the same one million HotpotQA passages and vectors and returned 100 hits for each of the 320 held-out queries, three passes each.

@@ -6,6 +6,7 @@ use crate::{
     profile::{Phases, Timer},
     regional, terms,
     topology::Route,
+    walk::{self, RouteConfig, WalkConfig},
 };
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
@@ -73,6 +74,16 @@ pub struct SearchConfig {
     /// Unset uses the clock. A replayed benchmark passes the question date here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub palace_now: Option<String>,
+    /// Regional or hybrid search: after reranking, walk passage links from the top hits
+    /// (see [`crate::walk`]). Needs `loci links-build`. Unset leaves the ranking unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub walk: Option<WalkConfig>,
+    /// Regional or hybrid search: after reranking (and the walk, when set), re-rank by
+    /// routes, a top hit and a passage one link from it scored as one unit (see
+    /// [`crate::walk::RouteConfig`]). Needs `loci links-build`. Unset leaves the ranking
+    /// unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<RouteConfig>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -131,6 +142,8 @@ impl Default for SearchConfig {
             identifier_rerank: None,
             elastic_rerank: None,
             palace_now: None,
+            walk: None,
+            route: None,
         }
     }
 }
@@ -156,6 +169,54 @@ impl SearchConfig {
             // An exact code or ticket number may embed poorly; let its keyword match lead.
             identifier_rerank: Some(RegionalRerank::default()),
             ..Self::default()
+        }
+    }
+
+    /// [`SearchConfig::hybrid`] plus the palace walk frozen on HotpotQA dev queries
+    /// (`runs/walk/frozen-walk.json`): out-links of the top 5 hits, ambiguous titles resolved
+    /// to the seed's place, the 8 best per seed,
+    /// gated bonus weight 0.1, no protected prefix. Needs `loci links-build`.
+    pub fn hybrid_walk(limit: usize) -> Self {
+        Self {
+            walk: Some(WalkConfig {
+                seeds: 5,
+                per_seed: 8,
+                max_walked: 200,
+                lambda: 0.1,
+                protect: 0,
+                incoming: false,
+                variant: crate::walk::WalkVariant::Disambiguate,
+            }),
+            ..Self::hybrid(limit)
+        }
+    }
+
+    /// [`SearchConfig::hybrid`] plus route scoring frozen on HotpotQA dev queries
+    /// (`runs/walk/frozen-route.json`): the Phase 1 walk over plain links, then routes from
+    /// the top 3 hits, 2 partners each, link weight 0.2, margin 0.05, no residual term,
+    /// score-max merge, first hit protected. Needs `loci links-build`.
+    pub fn hybrid_route(limit: usize) -> Self {
+        Self {
+            walk: Some(WalkConfig {
+                seeds: 5,
+                per_seed: 8,
+                max_walked: 200,
+                lambda: 0.1,
+                protect: 0,
+                incoming: false,
+                variant: crate::walk::WalkVariant::Links,
+            }),
+            route: Some(RouteConfig {
+                seeds: 3,
+                partners: 2,
+                residual: 0.0,
+                link: 0.2,
+                margin: 0.05,
+                protect: 1,
+                merge: crate::walk::RouteMerge::Max,
+                variant: crate::walk::WalkVariant::Links,
+            }),
+            ..Self::hybrid(limit)
         }
     }
 
@@ -214,6 +275,12 @@ impl SearchConfig {
         {
             weights.validate()?;
         }
+        if let Some(walk) = &self.walk {
+            walk.validate()?;
+        }
+        if let Some(route) = &self.route {
+            route.validate()?;
+        }
         Ok(())
     }
 }
@@ -239,6 +306,15 @@ pub struct Work {
     pub routing_comparisons: usize,
     pub global_lexical_returned: usize,
     pub rerank_vector_comparisons: usize,
+    /// Top hits the palace walk started from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub walk_seeds: Option<usize>,
+    /// Links or region members the walk read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub walk_edges_read: Option<usize>,
+    /// Passages the walk added to the reranked list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub walk_added: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -264,6 +340,9 @@ pub struct Hit {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub graph_rank: Option<usize>,
     pub routes: Vec<Route>,
+    /// The hit the palace walk reached this passage from, when it was walked to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub walked_from: Option<String>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -545,7 +624,7 @@ fn search_with(
             fused.push(candidate);
         }
     }
-    let candidate_ids = fused
+    let candidate_ids: Vec<String> = fused
         .iter()
         .map(|(id, _)| engine.ids[*id].clone())
         .collect();
@@ -602,18 +681,7 @@ fn search_with(
         });
     }
     let total_weight = weights.values().sum::<f64>().max(f64::EPSILON);
-    let rerank = match strategy {
-        Strategy::Regional | Strategy::Hybrid => match config.identifier_rerank {
-            Some(weights) if looks_like_identifier(&query.text) => weights,
-            _ => config.regional_rerank.unwrap_or_default(),
-        },
-        // Elasticsearch candidates get the same identifier weights, so both engines share one reranker.
-        Strategy::Elasticsearch => match config.identifier_rerank {
-            Some(weights) if looks_like_identifier(&query.text) => weights,
-            _ => config.elastic_rerank.unwrap_or_default(),
-        },
-        _ => RegionalRerank::default(),
-    };
+    let rerank = rerank_weights(strategy, config, &query.text);
     let timer = Timer::start(&profile, "rerank");
     let mut reranked = Vec::with_capacity(fused.len());
     for (id, candidate) in fused {
@@ -657,6 +725,78 @@ fn search_with(
     }
     reranked
         .sort_unstable_by(|(a_id, _, a, _), (b_id, _, b, _)| b.total_cmp(a).then(a_id.cmp(b_id)));
+    let mut candidate_ids = candidate_ids;
+    let mut walked_from = HashMap::new();
+    if let Some(walk) = config.walk.as_ref().filter(|_| strategy.uses_rescue())
+        && let Some((links, places)) = engine.walk_graph()
+    {
+        let ranked = reranked
+            .iter()
+            .map(|&(id, _, score, _)| (id, score))
+            .collect::<Vec<_>>();
+        let context = walk::Context {
+            engine,
+            index: engine.regional_index(),
+            links,
+            places,
+            query: &query.text,
+            vector,
+            weights: &weights,
+            rerank,
+        };
+        let walked = walk::walk(&context, &ranked, walk, &mut work);
+        for step in &walked {
+            walked_from.insert(step.id, step.seed);
+            candidate_ids.push(engine.ids[step.id].clone());
+        }
+        walk::merge(
+            &mut reranked,
+            walked
+                .into_iter()
+                .map(|step| (step.id, Candidate::default(), step.score, None)),
+            walk.protect,
+            |&(id, _, score, _)| (score, id),
+        );
+    }
+    if let Some(route) = config.route.as_ref().filter(|_| strategy.uses_rescue())
+        && let Some((links, places)) = engine.walk_graph()
+    {
+        let ranked = reranked
+            .iter()
+            .map(|&(id, _, score, _)| (id, score))
+            .collect::<Vec<_>>();
+        let context = walk::Context {
+            engine,
+            index: engine.regional_index(),
+            links,
+            places,
+            query: &query.text,
+            vector,
+            weights: &weights,
+            rerank,
+        };
+        let routed = walk::route(&context, &ranked, route, &mut work);
+        for &id in &routed.added {
+            candidate_ids.push(engine.ids[id].clone());
+        }
+        walked_from.extend(routed.via);
+        let mut entries = reranked
+            .drain(..)
+            .map(|entry| (entry.0, entry))
+            .collect::<HashMap<_, _>>();
+        reranked = routed
+            .order
+            .into_iter()
+            .map(|(id, score)| {
+                let mut entry =
+                    entries
+                        .remove(&id)
+                        .unwrap_or((id, Candidate::default(), score, None));
+                entry.2 = score;
+                entry
+            })
+            .collect();
+    }
     let mut hits = Vec::new();
     for (id, candidate, score, source) in reranked.into_iter().take(config.limit) {
         let global_lexical_rank = if strategy.uses_rescue() {
@@ -675,6 +815,7 @@ fn search_with(
             global_lexical_rank,
             graph_rank: graph_ranks.get(&id).copied(),
             routes: routes.for_hit(engine, id, &expanded),
+            walked_from: walked_from.get(&id).map(|&seed| engine.ids[seed].clone()),
         });
     }
     timer.finish(&mut profile);
@@ -712,6 +853,26 @@ pub fn looks_like_identifier(text: &str) -> bool {
                     && digits >= 3
                     && digits == word.chars().filter(|c| c.is_alphanumeric()).count())
         })
+}
+
+/// Reranker weights `strategy` applies to a query with `text` under `config`.
+pub(crate) fn rerank_weights(
+    strategy: Strategy,
+    config: &SearchConfig,
+    text: &str,
+) -> RegionalRerank {
+    match strategy {
+        Strategy::Regional | Strategy::Hybrid => match config.identifier_rerank {
+            Some(weights) if looks_like_identifier(text) => weights,
+            _ => config.regional_rerank.unwrap_or_default(),
+        },
+        // Elasticsearch candidates get the same identifier weights, so both engines share one reranker.
+        Strategy::Elasticsearch => match config.identifier_rerank {
+            Some(weights) if looks_like_identifier(text) => weights,
+            _ => config.elastic_rerank.unwrap_or_default(),
+        },
+        _ => RegionalRerank::default(),
+    }
 }
 
 /// IDF weight of each query term, used by the reranker's term coverage.
@@ -816,6 +977,7 @@ fn palace_hits(
             global_lexical_rank,
             graph_rank: explain.graph_ranks.get(&id).copied(),
             routes: explain.routes.for_hit(engine, id, explain.expanded),
+            walked_from: None,
         });
     }
     Ok(hits)

@@ -6,7 +6,10 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use serde::Serialize;
-use std::time::Instant;
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    time::Instant,
+};
 
 #[derive(Serialize)]
 pub struct RescueTuning {
@@ -437,4 +440,314 @@ pub fn tune_regional_rerank(
         }
     }
     anyhow::bail!("no regional reranker met the development recall, quality, and latency guards")
+}
+
+/// Seed-set sizes for the reachability audit.
+pub const REACH_SEEDS: [usize; 3] = [5, 10, 20];
+/// Rank cutoffs whose failing queries are audited.
+pub const REACH_CUTOFFS: [usize; 2] = [10, 100];
+/// One-step channels from a seed passage to a candidate.
+const CHANNELS: [&str; 6] = [
+    "out_link",
+    "in_link",
+    "either_link",
+    "hnsw_neighbor",
+    "same_leaf",
+    "region_edge_leaf",
+];
+
+/// Phase 0 palace-walk audit: is the missing support one step from the top hits?
+#[derive(Serialize)]
+pub struct Reachability {
+    strategy: Strategy,
+    queries: usize,
+    all_support_at_10: f64,
+    all_support_at_100: f64,
+    links: LinkGraph,
+    /// A query counts as reached when every missing support passage that is not
+    /// itself a seed lies one step from some seed; `any` relaxes that to one.
+    pub failing: Vec<FailureSet>,
+}
+
+#[derive(Serialize)]
+struct LinkGraph {
+    passages: usize,
+    edges: usize,
+    hubs: Vec<Hub>,
+}
+
+#[derive(Serialize)]
+struct Hub {
+    id: String,
+    title: Option<String>,
+    in_degree: usize,
+}
+
+#[derive(Serialize)]
+pub struct FailureSet {
+    pub cutoff: usize,
+    pub queries: usize,
+    missing_passages: usize,
+    queries_missing_every_support: usize,
+    pub by_seeds: Vec<SeedReach>,
+}
+
+#[derive(Serialize)]
+pub struct SeedReach {
+    pub seeds: usize,
+    /// Queries whose missing support all ranks among the seeds (cutoff 10 only).
+    covered_by_seeds: usize,
+    pub all: BTreeMap<&'static str, Rate>,
+    any: BTreeMap<&'static str, Rate>,
+    /// Distinct non-seed passages one step from the seeds, over failing queries.
+    candidates: BTreeMap<&'static str, Sizes>,
+}
+
+#[derive(Serialize)]
+pub struct Rate {
+    queries: usize,
+    pub fraction: f64,
+}
+
+#[derive(Serialize)]
+struct Sizes {
+    mean: f64,
+    median: usize,
+    p95: usize,
+    max: usize,
+}
+
+impl Sizes {
+    fn summarize(mut sizes: Vec<usize>) -> Self {
+        if sizes.is_empty() {
+            return Self {
+                mean: 0.0,
+                median: 0,
+                p95: 0,
+                max: 0,
+            };
+        }
+        sizes.sort_unstable();
+        let n = sizes.len();
+        Self {
+            mean: sizes.iter().sum::<usize>() as f64 / n as f64,
+            median: sizes[(n - 1) / 2],
+            p95: sizes[((n as f64 * 0.95).ceil() as usize).max(1) - 1],
+            max: sizes[n - 1],
+        }
+    }
+}
+
+/// Run the frozen Loci plan in process and test one-step reachability of missing support.
+pub fn reachability(
+    engine: &mut Engine,
+    queries: &[Query],
+    frozen: &FrozenComparison,
+) -> Result<Reachability> {
+    let config = frozen.regional_config(engine)?.clone();
+    let strategy = frozen.loci_strategy()?;
+    ensure!(config.limit >= 100, "reachability needs a top-100 plan");
+    engine.prepare(strategy, &config)?;
+    engine.prepare_dense_graph()?;
+    engine.prepare_links()?;
+    validate_queries(engine, queries)?;
+    let index = engine
+        .ids
+        .iter()
+        .enumerate()
+        .map(|(n, id)| (id.as_str(), n))
+        .collect::<HashMap<_, _>>();
+    let mut ranked_queries = Vec::new();
+    for query in queries.iter().filter(|query| !query.required.is_empty()) {
+        let result = engine.search_prepared(query, strategy, &config)?;
+        let ranked = result
+            .hits
+            .iter()
+            .take(100)
+            .map(|hit| index[hit.source.id.as_str()])
+            .collect::<Vec<_>>();
+        let required = query
+            .required
+            .iter()
+            .map(|id| {
+                index
+                    .get(id.as_str())
+                    .copied()
+                    .ok_or_else(|| anyhow::anyhow!("required passage {id} is not indexed"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ranked_queries.push((ranked, required));
+    }
+    ensure!(
+        !ranked_queries.is_empty(),
+        "no queries have required passages"
+    );
+    let scored = ranked_queries.len();
+    let rate = |cutoff: usize| {
+        ranked_queries
+            .iter()
+            .filter(|(ranked, required)| missing(ranked, required, cutoff).is_empty())
+            .count() as f64
+            / scored as f64
+    };
+    let failing = REACH_CUTOFFS
+        .map(|cutoff| failure_set(engine, &ranked_queries, cutoff))
+        .into_iter()
+        .collect();
+    let links = engine.links();
+    let hubs = links
+        .hubs(10)
+        .into_iter()
+        .map(|(id, in_degree)| {
+            let source = engine.source(id)?;
+            let title = crate::links::split_title(&source.text, None)
+                .0
+                .map(str::to_owned);
+            Ok(Hub {
+                id: source.id,
+                title,
+                in_degree,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Reachability {
+        strategy,
+        queries: scored,
+        all_support_at_10: rate(10),
+        all_support_at_100: rate(100),
+        links: LinkGraph {
+            passages: links.len(),
+            edges: links.edges(),
+            hubs,
+        },
+        failing,
+    })
+}
+
+/// Required passages absent from the top `cutoff`.
+fn missing(ranked: &[usize], required: &[usize], cutoff: usize) -> Vec<usize> {
+    required
+        .iter()
+        .copied()
+        .filter(|id| !ranked.iter().take(cutoff).any(|hit| hit == id))
+        .collect()
+}
+
+fn failure_set(
+    engine: &Engine,
+    ranked_queries: &[(Vec<usize>, Vec<usize>)],
+    cutoff: usize,
+) -> FailureSet {
+    let topology = &engine.topology;
+    let links = engine.links();
+    let mut leaves_of = vec![Vec::<usize>::new(); engine.ids.len()];
+    for (region, members) in topology.members.iter().enumerate() {
+        if topology.regions[region].children.is_empty() {
+            for &member in members {
+                leaves_of[member].push(region);
+            }
+        }
+    }
+    let failures = ranked_queries
+        .iter()
+        .filter(|(ranked, required)| !missing(ranked, required, cutoff).is_empty())
+        .collect::<Vec<_>>();
+    let mut by_seeds = Vec::new();
+    for seeds in REACH_SEEDS {
+        let mut all = CHANNELS.map(|_| 0_usize);
+        let mut any = CHANNELS.map(|_| 0_usize);
+        let mut sizes = CHANNELS.map(|_| Vec::new());
+        let mut covered = 0;
+        for (ranked, required) in &failures {
+            let seed_ids = ranked.iter().take(seeds).copied().collect::<HashSet<_>>();
+            let targets = missing(ranked, required, cutoff)
+                .into_iter()
+                .filter(|id| !seed_ids.contains(id))
+                .collect::<Vec<_>>();
+            let mut out = HashSet::new();
+            let mut incoming = HashSet::new();
+            let mut hnsw = HashSet::new();
+            let mut seed_leaves = HashSet::new();
+            for &seed in &seed_ids {
+                out.extend(links.outgoing(seed).iter().map(|&id| id as usize));
+                incoming.extend(links.incoming(seed).iter().map(|&id| id as usize));
+                hnsw.extend(engine.dense_neighbors(seed).iter().copied());
+                seed_leaves.extend(leaves_of[seed].iter().copied());
+            }
+            let edge_leaves = seed_leaves
+                .iter()
+                .flat_map(|&leaf| topology.regions[leaf].edges.iter().map(|edge| edge.target))
+                .filter(|leaf| !seed_leaves.contains(leaf))
+                .collect::<HashSet<_>>();
+            let either = out.union(&incoming).copied().collect::<HashSet<_>>();
+            let members = |leaves: &HashSet<usize>| {
+                leaves
+                    .iter()
+                    .flat_map(|&leaf| topology.members[leaf].iter().copied())
+                    .collect::<HashSet<_>>()
+            };
+            let sets = [
+                out,
+                incoming,
+                either,
+                hnsw,
+                members(&seed_leaves),
+                members(&edge_leaves),
+            ];
+            for (channel, set) in sets.iter().enumerate() {
+                sizes[channel].push(set.iter().filter(|id| !seed_ids.contains(id)).count());
+            }
+            if targets.is_empty() {
+                covered += 1;
+                for channel in 0..CHANNELS.len() {
+                    all[channel] += 1;
+                    any[channel] += 1;
+                }
+                continue;
+            }
+            for (channel, set) in sets.iter().enumerate() {
+                let hits = targets.iter().filter(|id| set.contains(id)).count();
+                all[channel] += usize::from(hits == targets.len());
+                any[channel] += usize::from(hits > 0);
+            }
+        }
+        let rates = |counts: [usize; CHANNELS.len()]| {
+            CHANNELS
+                .iter()
+                .zip(counts)
+                .map(|(&name, queries)| {
+                    let fraction = if failures.is_empty() {
+                        0.0
+                    } else {
+                        queries as f64 / failures.len() as f64
+                    };
+                    (name, Rate { queries, fraction })
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        by_seeds.push(SeedReach {
+            seeds,
+            covered_by_seeds: covered,
+            all: rates(all),
+            any: rates(any),
+            candidates: CHANNELS
+                .iter()
+                .zip(sizes)
+                .map(|(&name, sizes)| (name, Sizes::summarize(sizes)))
+                .collect(),
+        });
+    }
+    FailureSet {
+        cutoff,
+        queries: failures.len(),
+        missing_passages: failures
+            .iter()
+            .map(|(ranked, required)| missing(ranked, required, cutoff).len())
+            .sum(),
+        queries_missing_every_support: failures
+            .iter()
+            .filter(|(ranked, required)| missing(ranked, required, cutoff).len() == required.len())
+            .count(),
+        by_seeds,
+    }
 }

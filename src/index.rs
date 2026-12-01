@@ -1,6 +1,7 @@
 use crate::{
     Embedding, Passage, Query, cosine,
     graph::{Graph, Neighbor},
+    links::{LinkStats, Links, split_title, title_tokens},
     normalize,
     ranking::{self, SearchConfig, SearchResult, Strategy},
     regional::RegionalIndex,
@@ -417,6 +418,8 @@ pub struct Engine {
     pub(crate) topology: Topology,
     graph: Option<Graph>,
     dense_graph: Option<Graph>,
+    links: Option<Links>,
+    places: Option<crate::walk::Places>,
     regional: Option<RegionalIndex>,
     pub(crate) palace: Option<PalaceStats>,
     path: PathBuf,
@@ -496,6 +499,8 @@ impl Engine {
             topology: Topology { regions, members },
             graph: None,
             dense_graph: None,
+            links: None,
+            places: None,
             regional: None,
             palace,
             path: path.to_path_buf(),
@@ -549,6 +554,120 @@ impl Engine {
         graph.save(&path, &identity)?;
         self.dense_graph = Some(graph);
         Ok(path)
+    }
+
+    /// Layer-0 neighbours of `id` in the persisted HNSW graph, after [`Engine::prepare`].
+    pub(crate) fn dense_neighbors(&self, id: usize) -> &[usize] {
+        self.dense_graph
+            .as_ref()
+            .expect("prepared dense graph")
+            .neighbors(id)
+    }
+
+    /// Path of the persisted passage mention links for this index.
+    pub fn links_path(&self) -> PathBuf {
+        let mut path = self.path.clone().into_os_string();
+        path.push(".links");
+        path.into()
+    }
+
+    /// Build and save the title-mention link graph, replacing any saved copy.
+    pub fn build_links(&mut self) -> Result<(PathBuf, LinkStats)> {
+        let mut texts = Vec::with_capacity(self.ids.len());
+        let mut titles = Vec::with_capacity(self.ids.len());
+        {
+            let conn = self.conn.get()?;
+            let mut statement =
+                conn.prepare("SELECT rowid, text, metadata FROM artifacts ORDER BY rowid")?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                ensure!(
+                    row.get::<_, usize>(0)? == texts.len(),
+                    "unexpected artifact row ID"
+                );
+                texts.push(row.get::<_, String>(1)?);
+                let metadata: String = row.get(2)?;
+                let title = if metadata.contains("\"title\"") {
+                    serde_json::from_str::<BTreeMap<String, serde_json::Value>>(&metadata)?
+                        .get("title")
+                        .and_then(|title| title.as_str().map(str::to_owned))
+                } else {
+                    None
+                };
+                titles.push(title);
+            }
+        }
+        ensure!(texts.len() == self.ids.len(), "incomplete artifact text");
+        let passages = texts
+            .iter()
+            .zip(&titles)
+            .map(|(text, title)| split_title(text, title.as_deref()))
+            .collect::<Vec<_>>();
+        let mut single = BTreeMap::<String, usize>::new();
+        for (title, _) in &passages {
+            if let Some(title) = title
+                && let [token] = title_tokens(title).as_slice()
+            {
+                single.insert(token.clone(), 0);
+            }
+        }
+        {
+            let conn = self.conn.get()?;
+            let mut statement = conn.prepare("SELECT df FROM term_stats WHERE term = ?")?;
+            for (term, df) in &mut single {
+                *df =
+                    statement
+                        .query_row([term], |row| row.get(0))
+                        .or_else(|error| match error {
+                            rusqlite::Error::QueryReturnedNoRows => Ok(0),
+                            error => Err(error),
+                        })?;
+            }
+        }
+        let (links, stats) = Links::build(&passages, |token| {
+            single.get(token).copied().unwrap_or_default()
+        });
+        let path = self.links_path();
+        links.save(&path, &self.graph_identity()?)?;
+        self.links = Some(links);
+        Ok((path, stats))
+    }
+
+    /// Load the saved link graph; `loci links-build` must have written it for this index.
+    pub(crate) fn prepare_links(&mut self) -> Result<()> {
+        if self.links.is_none() {
+            let path = self.links_path();
+            let links = Links::load(&path, &self.graph_identity()?)?.with_context(|| {
+                format!(
+                    "{} is missing or stale; run `loci links-build`",
+                    path.display()
+                )
+            })?;
+            ensure!(
+                links.len() == self.ids.len(),
+                "link graph size differs from the index"
+            );
+            self.links = Some(links);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn links(&self) -> &Links {
+        self.links.as_ref().expect("prepared links")
+    }
+
+    /// Load the link graph and invert leaf memberships for the palace walk.
+    pub(crate) fn prepare_walk(&mut self) -> Result<()> {
+        self.prepare_links()?;
+        if self.places.is_none() {
+            self.places = Some(crate::walk::Places::build(&self.topology, self.ids.len()));
+        }
+        Ok(())
+    }
+
+    /// Links and leaf places, after [`Engine::prepare_walk`].
+    pub(crate) fn walk_graph(&self) -> Option<(&Links, &crate::walk::Places)> {
+        self.links.as_ref().zip(self.places.as_ref())
     }
 
     /// Saved graphs are tied to these vectors, not only to the passage count.
@@ -630,6 +749,9 @@ impl Engine {
             );
             self.prepare_lexical()?;
             self.prepare_dense_graph()?;
+        }
+        if (config.walk.is_some() || config.route.is_some()) && strategy.uses_rescue() {
+            self.prepare_walk()?;
         }
         Ok(())
     }

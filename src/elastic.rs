@@ -335,6 +335,7 @@ impl Client {
                 global_lexical_rank: None,
                 graph_rank: None,
                 routes: Vec::new(),
+                walked_from: None,
             });
         }
         Ok(SearchResult {
@@ -351,7 +352,7 @@ impl Client {
         })
     }
 
-    fn rankings(
+    pub(crate) fn rankings(
         &self,
         engine: &Engine,
         query: &Query,

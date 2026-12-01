@@ -16,9 +16,19 @@ use std::{
 mod filtered;
 mod pruning;
 mod recall;
+mod route;
+pub mod support;
+mod walk;
 pub use filtered::{FilterReport, build_elastic_buckets, filter_dev};
 pub use pruning::{PruningReport, pruning_dev};
-pub use recall::{diagnose_recall, tune_bounded_rescue, tune_regional_rerank};
+pub use recall::{
+    Reachability, diagnose_recall, reachability, tune_bounded_rescue, tune_regional_rerank,
+};
+pub use route::{
+    EsTrace, RouteHeldOut, RouteTuning, capture_es_traces, freeze_route, route_dev, route_features,
+    route_test,
+};
+pub use walk::{WalkTuning, freeze_walk, walk_dev};
 
 const STRATEGIES: [Strategy; 3] = [Strategy::Bm25, Strategy::Global, Strategy::Regional];
 
@@ -108,6 +118,10 @@ struct Summary {
     recall_at_100: Option<f64>,
     /// Fraction of positive judgments present in the top five hits.
     evidence_at_5: Option<f64>,
+    /// Fraction of queries with every required passage in the top k hits.
+    all_evidence_at_5: Option<f64>,
+    all_evidence_at_10: Option<f64>,
+    all_evidence_at_20: Option<f64>,
     all_evidence_at_100: Option<f64>,
     lexical_rescue_relevant_candidates_mean: f64,
     p50_ms: f64,
@@ -138,6 +152,9 @@ struct Quality {
     ndcg_at_10: Option<f64>,
     recall_at_100: Option<f64>,
     evidence_at_5: Option<f64>,
+    all_evidence_at_5: Option<f64>,
+    all_evidence_at_10: Option<f64>,
+    all_evidence_at_20: Option<f64>,
     all_evidence_at_100: Option<f64>,
     lexical_rescue_relevant_candidates: usize,
 }
@@ -365,7 +382,7 @@ struct PairedEffects {
     recall_at_100: Interval,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize)]
 struct Interval {
     mean: f64,
     lower_95: f64,
@@ -1183,6 +1200,11 @@ fn paired(
         .zip(elastic)
         .filter_map(|(a, b)| Some(field(a.quality)? - field(b.quality)?))
         .collect::<Vec<_>>();
+    bootstrap(&differences)
+}
+
+/// Mean of paired per-query differences with a 95% bootstrap interval (2,000 resamples).
+fn bootstrap(differences: &[f64]) -> Option<Interval> {
     if differences.is_empty() {
         return None;
     }
@@ -1256,10 +1278,20 @@ fn quality(query: &Query, ranked: &[&str], result: &SearchResult) -> Quality {
         ndcg_at_10: (count > 0).then(|| dcg(&returned) / dcg(&ideal)),
         recall_at_100: recall(&top),
         evidence_at_5: recall(&ranked.iter().take(5).copied().collect::<BTreeSet<_>>()),
-        all_evidence_at_100: (!query.required.is_empty())
-            .then(|| f64::from(query.required.iter().all(|id| top.contains(id.as_str())))),
+        all_evidence_at_5: all_evidence(query, ranked, 5),
+        all_evidence_at_10: all_evidence(query, ranked, 10),
+        all_evidence_at_20: all_evidence(query, ranked, 20),
+        all_evidence_at_100: all_evidence(query, ranked, 100),
         lexical_rescue_relevant_candidates: rescue,
     }
+}
+
+/// 1.0 when every required passage is in the top `k`, `None` without required passages.
+fn all_evidence(query: &Query, ranked: &[&str], k: usize) -> Option<f64> {
+    (!query.required.is_empty()).then(|| {
+        let top = &ranked[..k.min(ranked.len())];
+        f64::from(query.required.iter().all(|id| top.contains(&id.as_str())))
+    })
 }
 
 fn summarize(strategy: Strategy, group: &str, samples: &[Sample]) -> Summary {
@@ -1288,6 +1320,9 @@ fn summarize(strategy: Strategy, group: &str, samples: &[Sample]) -> Summary {
         ndcg_at_10: quality_mean(|q| q.ndcg_at_10),
         recall_at_100: quality_mean(|q| q.recall_at_100),
         evidence_at_5: quality_mean(|q| q.evidence_at_5),
+        all_evidence_at_5: quality_mean(|q| q.all_evidence_at_5),
+        all_evidence_at_10: quality_mean(|q| q.all_evidence_at_10),
+        all_evidence_at_20: quality_mean(|q| q.all_evidence_at_20),
         all_evidence_at_100: quality_mean(|q| q.all_evidence_at_100),
         lexical_rescue_relevant_candidates_mean: mean(|s| {
             s.quality.lexical_rescue_relevant_candidates

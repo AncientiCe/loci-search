@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `loci write-bench` times Elasticsearch's query embedding under the same load as Loci's. In the sustained phase each Elasticsearch searcher embeds its query with its own client encoder (`--client-query-threads`, default 2) right before the request, and that time counts in its search latency (`search_client_embed`). Measured this way on a 10,000-document index during writes, Loci's search took 16.8 / 23.8 ms p50 / p95 against Elasticsearch's 19.2 / 29.3 ms.
+
 ## [0.5.0]
 
 `loci serve` keeps search current while documents are written. A write is searchable as soon as it is acknowledged, without rebuilding the index: on a 10,000-document index, within 15 to 66 ms, against 354 to 955 ms for Elasticsearch on its default refresh. Concurrent searches no longer queue, and while writes stream in the median search takes 16.4 ms, down from 40.5 ms. Hybrid searches can follow title links between documents for multi-hop questions, and `loci write-bench` measures writes against Elasticsearch over HTTP. `SearchConfig` has a new public field, `palace_now`, so code that builds it field by field needs to set it.

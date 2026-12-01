@@ -6,10 +6,12 @@ The latency columns summarize all recorded warm sequential queries. The [machine
 
 ## Search during sustained writes, 10,000 documents
 
-`loci write-bench` over HTTP against Elasticsearch 8.19 on the same Linux machine: one writer sending batches of 100 documents and four searchers for 60 seconds, on a 10,000-document index. Loci embeds queries and documents on the server; Elasticsearch's client embeds them beforehand, and that time is not in its search latency or write acknowledgement.
+`loci write-bench` over HTTP against Elasticsearch 8.19 on the same Linux machine: one writer sending batches of 100 documents and four searchers for 60 seconds, on a 10,000-document index. Loci embeds queries and documents on the server; Elasticsearch's client embeds documents beforehand, outside its write acknowledgement. Before 2f01e2b the client also embedded every query beforehand, outside its search latency; from 2f01e2b each Elasticsearch searcher embeds its query under load, inside its search latency.
 
 | Loci commit | Change | Loci searches | Loci p50 / p95 | Elasticsearch searches | Elasticsearch p50 / p95 |
 | --- | --- | --- | --- | --- | --- |
+| 2f01e2b | Elasticsearch's client embeds each query under load, inside its search latency; 2 threads per query encoder on both | 13,680 | 16.8 / 23.8 ms | 11,827 | 19.2 / 29.3 ms |
+| 2f01e2b | The same at 1 thread per query encoder | 12,905 | 17.6 / 26.8 ms | 11,307 | 20.1 / 31.4 ms |
 | d3fdab0 | A pool of query encoders, so concurrent searches stop waiting for one | 13,979 | 16.4 / 23.2 ms | 59,581 | 3.7 / 6.2 ms |
 | 7e58c7e | Per-phase timing added; Loci only | 5,776 | 40.5 / 49.6 ms | not run | not run |
 | 3f6e927 | Searches stop waiting on the document encoder | 5,541 | 42.1 / 51.6 ms | 53,731 | 4.1 / 7.0 ms |

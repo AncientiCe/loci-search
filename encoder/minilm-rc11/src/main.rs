@@ -266,6 +266,10 @@ fn basic_tokenize(text: &str) -> Vec<String> {
     tokens
 }
 
+/// Longest word WordPiece splits into pieces, as in the reference BERT
+/// tokenizer (`max_input_chars_per_word`) and palace-rs `bdd92a5`.
+const MAX_WORD_CHARS: usize = 100;
+
 fn wordpiece_tokenize(token: &str, vocab: &HashMap<String, i64>, unk_id: i64, output: &mut Vec<i64>) {
     if token.is_empty() {
         return;
@@ -275,6 +279,12 @@ fn wordpiece_tokenize(token: &str, vocab: &HashMap<String, i64>, unk_id: i64, ou
         return;
     }
     let chars: Vec<char> = token.chars().collect();
+    // A longer word is one [UNK]. Trying every substring of a hash or base64
+    // blob (BEAM 1M holds a 26,427-character one) would take hours.
+    if chars.len() > MAX_WORD_CHARS {
+        output.push(unk_id);
+        return;
+    }
     let mut start = 0;
     let mut is_bad = false;
     while start < chars.len() {
@@ -304,5 +314,35 @@ fn wordpiece_tokenize(token: &str, vocab: &HashMap<String, i64>, unk_id: i64, ou
     if is_bad {
         output.truncate(output.len().saturating_sub(chars.len()));
         output.push(unk_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn tiny_vocab() -> HashMap<String, i64> {
+        [("a", 1), ("b", 2), ("##a", 3), ("##b", 4)]
+            .into_iter()
+            .map(|(token, id)| (token.to_string(), id))
+            .collect()
+    }
+
+    #[test]
+    fn an_overlong_word_is_one_unknown_quickly() {
+        let word = "ab".repeat(13_000);
+        let started = Instant::now();
+        let mut out = vec![7];
+        wordpiece_tokenize(&word, &tiny_vocab(), 0, &mut out);
+        assert_eq!(out, vec![7, 0], "earlier pieces kept, one [UNK] added");
+        assert!(started.elapsed() < Duration::from_millis(50), "took {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_word_of_exactly_one_hundred_characters_is_still_split() {
+        let mut out = Vec::new();
+        wordpiece_tokenize(&"a".repeat(100), &tiny_vocab(), 0, &mut out);
+        assert_eq!(out.len(), 100);
     }
 }

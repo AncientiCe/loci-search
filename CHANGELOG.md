@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The MiniLM encoder sidecar (`encoder/minilm-rc11`) gives any word over 100 characters a single `[UNK]` token, as the reference BERT tokenizer and palace-rs do. It used to try every substring of such a word, and a 26,427-character hash in BEAM 1M never finished embedding.
+
 ## [0.4.2]
 
 Hybrid search answers long questions as fast as short ones. Its keyword search now reads only the 8 rarest terms of a question, which was where long questions spent most of their time. Against Elasticsearch 8.19 on Linux, with both engines over HTTP and the same reranker, quality stayed a statistical tie and the p95 lead grew to 44% on HotpotQA 1M with raw text, 66% with precomputed vectors, and 75% on FiQA. See the [benchmark results](https://github.com/AncientiCe/loci-search/blob/main/benchmarks/benchmark.md).

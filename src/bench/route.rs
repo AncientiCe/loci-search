@@ -48,12 +48,13 @@ const SELECTION: &str = "maximise dev all-support@10, then nDCG@10, subject to m
     one sha256(query id) half, with the all-support@100 floor set to the Phase 1 walk on that \
     half, scored on the other half.";
 
-/// Per query: all-support at 2, 5, 10 and 100, nDCG@10 and Recall@100.
+/// Per query: all-support at 2, 5, 10, 20 and 100, nDCG@10 and Recall@100.
 #[derive(Clone, Copy, Default)]
 struct Scores {
     at_2: f64,
     at_5: f64,
     at_10: f64,
+    at_20: f64,
     at_100: f64,
     ndcg: f64,
     recall: f64,
@@ -64,6 +65,7 @@ pub struct Metrics {
     all_support_at_2: f64,
     all_support_at_5: f64,
     all_support_at_10: f64,
+    all_support_at_20: f64,
     all_support_at_100: f64,
     ndcg_at_10: f64,
     recall_at_100: f64,
@@ -641,6 +643,7 @@ fn score(engine: &Engine, base: &Base<'_>, ids: &[usize]) -> Scores {
         at_2: all(2),
         at_5: all(5),
         at_10: all(10),
+        at_20: all(20),
         at_100: all(100),
         ndcg: quality.ndcg_at_10.unwrap_or(0.0),
         recall: quality.recall_at_100.unwrap_or(0.0),
@@ -661,6 +664,7 @@ fn metrics(scores: &[Scores], supported: &[bool], mask: &[bool]) -> Metrics {
         all_support_at_2: field(|s| s.at_2),
         all_support_at_5: field(|s| s.at_5),
         all_support_at_10: field(|s| s.at_10),
+        all_support_at_20: field(|s| s.at_20),
         all_support_at_100: field(|s| s.at_100),
         ndcg_at_10: field(|s| s.ndcg),
         recall_at_100: field(|s| s.recall),
@@ -772,15 +776,7 @@ fn arm(
             base.query.id
         );
     }
-    eprintln!(
-        "{label}: all-support@2 {:.4} @5 {:.4} @10 {:.4} @100 {:.4} nDCG@10 {:.4} R@100 {:.4}",
-        trial.metrics.all_support_at_2,
-        trial.metrics.all_support_at_5,
-        trial.metrics.all_support_at_10,
-        trial.metrics.all_support_at_100,
-        trial.metrics.ndcg_at_10,
-        trial.metrics.recall_at_100
-    );
+    log(label, &trial.metrics);
     Ok(Arm {
         label: label.to_owned(),
         trial,
@@ -847,6 +843,64 @@ fn es_arms(
     route: Option<&RouteConfig>,
     supported: &[bool],
 ) -> Result<Vec<Arm>> {
+    let bases = es_bases(engine, frozen, loci, traces)?;
+    let all = vec![true; bases.len()];
+    // Deltas against the Loci baseline, so every row reads against one reference.
+    let loci_baseline = run(engine, loci, None, None)?;
+    let mut arms = Vec::new();
+    let mut add = |label: &str, walk: Option<&WalkConfig>, route: Option<&RouteConfig>| {
+        let outcome = run(engine, &bases, walk, route)?;
+        let trial = trial(
+            walk.copied(),
+            route.copied(),
+            &outcome,
+            &loci_baseline,
+            supported,
+            &all,
+        );
+        log(label, &trial.metrics);
+        arms.push(Arm {
+            label: label.to_owned(),
+            trial,
+            search_p50_ms: None,
+            search_p95_ms: None,
+        });
+        anyhow::Ok(())
+    };
+    add("Elasticsearch + shared reranker", None, None)?;
+    add("Elasticsearch + Phase 1 walk", Some(walk_config), None)?;
+    if let Some(route) = route {
+        add(
+            "Elasticsearch + walk + routes",
+            Some(walk_config),
+            Some(route),
+        )?;
+        add("Elasticsearch + routes, no walk", None, Some(route))?;
+    }
+    Ok(arms)
+}
+
+fn log(label: &str, metrics: &Metrics) {
+    eprintln!(
+        "{label}: all-support@2 {:.4} @5 {:.4} @10 {:.4} @20 {:.4} @100 {:.4} nDCG@10 {:.4} R@100 {:.4}",
+        metrics.all_support_at_2,
+        metrics.all_support_at_5,
+        metrics.all_support_at_10,
+        metrics.all_support_at_20,
+        metrics.all_support_at_100,
+        metrics.ndcg_at_10,
+        metrics.recall_at_100
+    );
+}
+
+/// Elasticsearch's traced first round for every Loci base, reranked in process by Loci's
+/// shared reranker (the frozen Elasticsearch plan).
+fn es_bases<'a>(
+    engine: &Engine,
+    frozen: &FrozenComparison,
+    loci: &[Base<'a>],
+    traces: &[EsTrace],
+) -> Result<Vec<Base<'a>>> {
     let (config, _) = elastic_plan(frozen)?;
     let full = SearchConfig {
         limit: config.depth,
@@ -887,46 +941,232 @@ fn es_arms(
             rerank: rerank_weights(Strategy::Elasticsearch, &config, &base.query.text),
         });
     }
-    let all = vec![true; bases.len()];
-    // Deltas against the Loci baseline, so every row reads against one reference.
-    let loci_baseline = run(engine, loci, None, None)?;
-    let mut arms = Vec::new();
-    let mut add = |label: &str, walk: Option<&WalkConfig>, route: Option<&RouteConfig>| {
-        let outcome = run(engine, &bases, walk, route)?;
-        let trial = trial(
-            walk.copied(),
-            route.copied(),
-            &outcome,
-            &loci_baseline,
-            supported,
-            &all,
-        );
-        eprintln!(
-            "{label}: all-support@2 {:.4} @5 {:.4} @10 {:.4} @100 {:.4} nDCG@10 {:.4} R@100 {:.4}",
-            trial.metrics.all_support_at_2,
-            trial.metrics.all_support_at_5,
-            trial.metrics.all_support_at_10,
-            trial.metrics.all_support_at_100,
-            trial.metrics.ndcg_at_10,
-            trial.metrics.recall_at_100
-        );
-        arms.push(Arm {
-            label: label.to_owned(),
-            trial,
-            search_p50_ms: None,
-            search_p95_ms: None,
-        });
-        anyhow::Ok(())
+    Ok(bases)
+}
+
+/// One arm minus another, paired per query.
+#[derive(Serialize)]
+pub struct Paired {
+    label: String,
+    all_support_at_2: Interval,
+    all_support_at_5: Interval,
+    all_support_at_10: Interval,
+    all_support_at_20: Interval,
+    all_support_at_100: Interval,
+    ndcg_at_10: Interval,
+    recall_at_100: Interval,
+    /// Queries where the first arm has every support passage in the top 10 and the second
+    /// does not (gained), and the reverse (lost); likewise at 100.
+    gained_at_10: usize,
+    lost_at_10: usize,
+    gained_at_100: usize,
+    lost_at_100: usize,
+}
+
+/// The frozen route plan on held-out queries: no grid, no selection.
+#[derive(Serialize)]
+pub struct RouteHeldOut {
+    queries: usize,
+    /// Queries skipped because they list no required passages.
+    skipped_without_required: usize,
+    walk: WalkConfig,
+    route: RouteConfig,
+    /// Loci arms, verified through the full search and timed in process (interleaved).
+    loci: Vec<Arm>,
+    elasticsearch: Option<Vec<Arm>>,
+    elasticsearch_counterpart: String,
+    paired: Vec<Paired>,
+}
+
+fn paired(label: &str, a: &Outcome, b: &Outcome) -> Paired {
+    let all = vec![true; a.scores.len()];
+    let interval = |get: fn(&Scores) -> f64| delta(&a.scores, &b.scores, &all, get);
+    let count = |get: fn(&Scores) -> f64| {
+        a.scores
+            .iter()
+            .zip(&b.scores)
+            .fold((0, 0), |(up, down), (a, b)| {
+                match get(a).total_cmp(&get(b)) {
+                    std::cmp::Ordering::Greater => (up + 1, down),
+                    std::cmp::Ordering::Less => (up, down + 1),
+                    std::cmp::Ordering::Equal => (up, down),
+                }
+            })
     };
-    add("Elasticsearch + shared reranker", None, None)?;
-    add("Elasticsearch + Phase 1 walk", Some(walk_config), None)?;
-    if let Some(route) = route {
-        add(
-            "Elasticsearch + walk + routes",
-            Some(walk_config),
-            Some(route),
-        )?;
-        add("Elasticsearch + routes, no walk", None, Some(route))?;
+    let (gained_at_10, lost_at_10) = count(|s| s.at_10);
+    let (gained_at_100, lost_at_100) = count(|s| s.at_100);
+    let paired = Paired {
+        label: label.to_owned(),
+        all_support_at_2: interval(|s| s.at_2),
+        all_support_at_5: interval(|s| s.at_5),
+        all_support_at_10: interval(|s| s.at_10),
+        all_support_at_20: interval(|s| s.at_20),
+        all_support_at_100: interval(|s| s.at_100),
+        ndcg_at_10: interval(|s| s.ndcg),
+        recall_at_100: interval(|s| s.recall),
+        gained_at_10,
+        lost_at_10,
+        gained_at_100,
+        lost_at_100,
+    };
+    eprintln!(
+        "{label}: all-support@10 {:+.4} [{:+.4}, {:+.4}] gained {} lost {}; nDCG@10 {:+.4} [{:+.4}, {:+.4}]",
+        paired.all_support_at_10.mean,
+        paired.all_support_at_10.lower_95,
+        paired.all_support_at_10.upper_95,
+        gained_at_10,
+        lost_at_10,
+        paired.ndcg_at_10.mean,
+        paired.ndcg_at_10.lower_95,
+        paired.ndcg_at_10.upper_95,
+    );
+    paired
+}
+
+/// Score a frozen route plan (a comparison report whose Loci plan carries a walk and routes,
+/// written by `route-dev --freeze`) on held-out queries. The baseline is the same plan without
+/// the walk and routes; with Elasticsearch traces for the same queries, Elasticsearch's first
+/// round gets the shared reranker, then the frozen walk and routes. Nothing is tuned.
+pub fn route_test(
+    engine: &mut Engine,
+    queries: &[Query],
+    frozen: &FrozenComparison,
+    traces: Option<&[EsTrace]>,
+) -> Result<RouteHeldOut> {
+    let routed_config = frozen.regional_config(engine)?.clone();
+    let strategy = frozen.loci_strategy()?;
+    let (Some(walk_config), Some(route)) = (routed_config.walk, routed_config.route) else {
+        anyhow::bail!("the frozen plan has no walk or no routes");
+    };
+    ensure!(
+        routed_config.limit == CUTOFF,
+        "the frozen plan must rank the top {CUTOFF}"
+    );
+    let config = SearchConfig {
+        walk: None,
+        route: None,
+        ..routed_config.clone()
+    };
+    engine.prepare(strategy, &config)?;
+    engine.prepare_walk()?;
+    validate_queries(engine, queries)?;
+    let kept = queries
+        .iter()
+        .filter(|query| !query.required.is_empty())
+        .collect::<Vec<_>>();
+    ensure!(!kept.is_empty(), "no queries have required passages");
+    let bases = bases(engine, &kept, strategy, &config)?;
+    let all = vec![true; bases.len()];
+    let baseline = run(engine, &bases, None, None)?;
+    let routed = run(engine, &bases, Some(&walk_config), Some(&route))?;
+    let supported = baseline
+        .scores
+        .iter()
+        .map(|scores| scores.at_10 == 1.0)
+        .collect::<Vec<_>>();
+    let baseline_trial = trial(None, None, &baseline, &baseline, &supported, &all);
+    let routed_trial = trial(
+        Some(walk_config),
+        Some(route),
+        &routed,
+        &baseline,
+        &supported,
+        &all,
+    );
+    eprintln!("Checking both arms through the full search");
+    let mut loci = vec![
+        arm(
+            engine,
+            &bases,
+            &config,
+            strategy,
+            "baseline (hybrid)",
+            baseline_trial,
+            &baseline.rankings,
+        )?,
+        arm(
+            engine,
+            &bases,
+            &config,
+            strategy,
+            "frozen walk + routes",
+            routed_trial,
+            &routed.rankings,
+        )?,
+    ];
+    eprintln!("Timing both arms, interleaved");
+    let configs = [config.clone(), routed_config];
+    for (arm, (p50, p95)) in loci
+        .iter_mut()
+        .zip(latency(engine, &bases, strategy, &configs)?)
+    {
+        arm.search_p50_ms = Some(p50);
+        arm.search_p95_ms = Some(p95);
     }
-    Ok(arms)
+    let mut pairs = vec![paired("Loci routes - Loci baseline", &routed, &baseline)];
+    let (elasticsearch, elasticsearch_counterpart) = match traces {
+        None => (None, "skipped: no Elasticsearch traces given".to_owned()),
+        Some(traces) => {
+            let es = es_bases(engine, frozen, &bases, traces)?;
+            let reranked = run(engine, &es, None, None)?;
+            let es_routed = run(engine, &es, Some(&walk_config), Some(&route))?;
+            let mut arms = Vec::new();
+            for (label, walk, route, outcome) in [
+                ("Elasticsearch + shared reranker", None, None, &reranked),
+                (
+                    "Elasticsearch + frozen walk + routes",
+                    Some(walk_config),
+                    Some(route),
+                    &es_routed,
+                ),
+            ] {
+                let trial = trial(walk, route, outcome, &baseline, &supported, &all);
+                log(label, &trial.metrics);
+                arms.push(Arm {
+                    label: label.to_owned(),
+                    trial,
+                    search_p50_ms: None,
+                    search_p95_ms: None,
+                });
+            }
+            pairs.push(paired(
+                "Loci routes - Elasticsearch + shared reranker",
+                &routed,
+                &reranked,
+            ));
+            pairs.push(paired(
+                "Loci routes - Elasticsearch + routes",
+                &routed,
+                &es_routed,
+            ));
+            pairs.push(paired(
+                "Elasticsearch + routes - Elasticsearch + shared reranker",
+                &es_routed,
+                &reranked,
+            ));
+            pairs.push(paired(
+                "Loci baseline - Elasticsearch + shared reranker",
+                &baseline,
+                &reranked,
+            ));
+            (
+                Some(arms),
+                "Elasticsearch BM25 + kNN lists (frozen plan) captured for the same queries, \
+                 reranked in process by Loci's shared reranker; the frozen walk and routes run \
+                 from Elasticsearch's reranked list over the same Loci link graph. Arm deltas \
+                 are against the Loci baseline; see `paired` for the other comparisons."
+                    .to_owned(),
+            )
+        }
+    };
+    Ok(RouteHeldOut {
+        queries: bases.len(),
+        skipped_without_required: queries.len() - kept.len(),
+        walk: walk_config,
+        route,
+        loci,
+        elasticsearch,
+        elasticsearch_counterpart,
+        paired: pairs,
+    })
 }

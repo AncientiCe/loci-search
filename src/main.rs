@@ -221,6 +221,23 @@ enum Command {
         #[arg(long)]
         features_only: bool,
     },
+    /// Score a frozen route plan (`route-dev --freeze`) on held-out queries: the plan without
+    /// and with its walk and routes, and with `--es-traces` Elasticsearch's first round with
+    /// the shared reranker and with the same walk and routes. Nothing is tuned.
+    RouteTest {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long)]
+        queries: PathBuf,
+        /// A frozen comparison whose Loci plan has a walk and routes.
+        #[arg(long)]
+        frozen_report: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        /// JSONL from `loci es-traces` for the same queries.
+        #[arg(long)]
+        es_traces: Option<PathBuf>,
+    },
     /// Capture the frozen Elasticsearch plan's BM25 and kNN lists for queries as JSONL.
     EsTraces {
         #[arg(long)]
@@ -724,6 +741,22 @@ fn main() -> Result<()> {
                 (Some(_), None) => eprintln!("No route beat the baseline; nothing frozen"),
                 _ => {}
             }
+        }
+        Command::RouteTest {
+            db,
+            queries,
+            frozen_report,
+            out,
+            es_traces,
+        } => {
+            let mut engine = Engine::open(&db)?;
+            let queries = jsonl::<Query>(&queries)?;
+            let frozen = json::<bench::FrozenComparison>(&frozen_report)?;
+            let traces = es_traces
+                .map(|path| jsonl::<bench::EsTrace>(&path))
+                .transpose()?;
+            let report = bench::route_test(&mut engine, &queries, &frozen, traces.as_deref())?;
+            write_json(&out, &report)?;
         }
         Command::EsTraces {
             db,

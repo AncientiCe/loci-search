@@ -456,8 +456,14 @@ async fn search(
                 None if obj.contains_key("budget") => Strategy::Regional,
                 None => Strategy::Hybrid,
             };
-            s.semantic
-                .search(&name, &snap, &settings, body, &principals, strategy)?
+            s.semantic.search(
+                &name,
+                &snap,
+                body,
+                &principals,
+                strategy,
+                generation.is_some(),
+            )?
         } else {
             ensure!(
                 mode.is_none() || mode.as_deref() == Some("exact"),

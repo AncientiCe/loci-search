@@ -148,7 +148,10 @@ impl Projection {
 pub(super) struct RegionalService {
     models: PathBuf,
     catalog: Catalog,
+    /// Document encoders, used by writes and index builds.
     encoders: Mutex<BTreeMap<String, Arc<Mutex<LocalEncoder>>>>,
+    /// Separate query encoders, so a search never waits behind a write's document batch.
+    query_encoders: Mutex<BTreeMap<String, Arc<Mutex<LocalEncoder>>>>,
     recent: Mutex<VecDeque<(Vec<u8>, Arc<Slot>)>>,
 }
 
@@ -219,12 +222,25 @@ impl RegionalService {
             models: models.to_owned(),
             catalog,
             encoders: Mutex::default(),
+            query_encoders: Mutex::default(),
             recent: Mutex::default(),
         })
     }
 
     fn encoder(&self, pack: ModelPack) -> Result<Arc<Mutex<LocalEncoder>>> {
-        let mut models = lock(&self.encoders)?;
+        self.open_encoder(&self.encoders, pack)
+    }
+
+    fn query_encoder(&self, pack: ModelPack) -> Result<Arc<Mutex<LocalEncoder>>> {
+        self.open_encoder(&self.query_encoders, pack)
+    }
+
+    fn open_encoder(
+        &self,
+        encoders: &Mutex<BTreeMap<String, Arc<Mutex<LocalEncoder>>>>,
+        pack: ModelPack,
+    ) -> Result<Arc<Mutex<LocalEncoder>>> {
+        let mut models = lock(encoders)?;
         if let Some(encoder) = models.get(pack.id()) {
             return Ok(encoder.clone());
         }
@@ -313,11 +329,12 @@ impl RegionalService {
         &self,
         name: &str,
         snapshot: &Snapshot,
-        settings: &Value,
         body: Value,
         principals: &[String],
         strategy: Strategy,
+        pinned: bool,
     ) -> Result<Value> {
+        let settings = snapshot.settings()?;
         let req: Request = serde_json::from_value(body)?;
         ensure!(
             strategy == Strategy::Regional || req.budget.is_none(),
@@ -360,6 +377,18 @@ impl RegionalService {
         // overlays, so the key leaves out the generation.
         let key = serde_json::to_vec(&(name, model, profile, principals, &req.filter))?;
         let slot = self.slot(Sha256::digest(key).to_vec())?;
+        let cached = lock(&slot.projection)?.clone();
+        // A background rebuild may finish after this request took its snapshot. Unless the
+        // request asked for that generation, search from a fresh snapshot rather than
+        // rebuilding for the older one.
+        let fresh;
+        let snapshot = match &cached {
+            Some(projection) if projection.generation > snapshot.generation && !pinned => {
+                fresh = self.catalog.snapshot(name)?;
+                &fresh
+            }
+            _ => snapshot,
+        };
         let encoder = self.encoder(pack)?;
         let manifest = pack.manifest();
         let palace = profile == "palace";
@@ -368,7 +397,6 @@ impl RegionalService {
             project(snapshot, filter, principals, &manifest, &encoder, palace)
         };
         let empty = || json!({"generation":snapshot.generation,"strategy":"regional","hits":[],"expanded":[],"work":{},"stop_reason":"empty_eligible_set"});
-        let cached = lock(&slot.projection)?.clone();
         let mut overlay = None;
         let projection = match cached {
             // A request pinned to an older generation than the build gets a one-off build.
@@ -413,7 +441,7 @@ impl RegionalService {
             id: "http".into(),
             text: req.text.clone(),
             embedding: manifest.clone(),
-            vector: lock(&encoder)?.embed_query(&req.text)?,
+            vector: lock(&*self.query_encoder(pack)?)?.embed_query(&req.text)?,
             group: "general".into(),
             judgments: BTreeMap::new(),
             required: vec![],

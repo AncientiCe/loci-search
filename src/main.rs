@@ -399,6 +399,7 @@ impl From<Settings> for SearchConfig {
             regional_rerank: None,
             identifier_rerank: None,
             elastic_rerank: None,
+            palace_now: None,
         }
     }
 }

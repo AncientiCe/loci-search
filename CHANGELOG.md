@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `SearchConfig.palace_now` sets the instant that Palace scoring resolves time words and recency against; unset keeps the clock.
+- `examples/palace_scale.rs` rebuilds palace-rs exchange drawers from LongMemEval, then compares exhaustive Palace scoring with global, hybrid, and regional candidates under the same scorer, with a miss ledger per gold session. On LongMemEval-M (470 questions, about 4,070 drawers each) exhaustive scoring reproduced palace-rs exactly (345/432/446 any@1/5/10, 343 all@5, 381 all@10).
+
 ## [0.4.2]
 
 Hybrid search answers long questions as fast as short ones. Its keyword search now reads only the 8 rarest terms of a question, which was where long questions spent most of their time. Against Elasticsearch 8.19 on Linux, with both engines over HTTP and the same reranker, quality stayed a statistical tie and the p95 lead grew to 44% on HotpotQA 1M with raw text, 66% with precomputed vectors, and 75% on FiQA. See the [benchmark results](https://github.com/AncientiCe/loci-search/blob/main/benchmarks/benchmark.md).

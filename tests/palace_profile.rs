@@ -209,6 +209,33 @@ fn absent_profile_keeps_todays_ranker_and_palace_scores_candidates() -> anyhow::
 }
 
 #[test]
+fn palace_now_replaces_the_clock_and_must_parse() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("palace.sqlite");
+    ingest_with_profile(
+        &db,
+        passages(),
+        embedding(),
+        2,
+        Some(RetrievalProfile::Palace),
+    )?;
+    let mut palace = Engine::open(&db)?;
+    let question = query("zeolite catalyst", [1.0, 0.0, 0.0, 0.0]);
+    let dated = SearchConfig {
+        palace_now: Some("2023-05-30T23:40:00Z".into()),
+        ..config(4, 4)
+    };
+    let hits = palace.search(&question, Strategy::Exact, &dated)?;
+    assert_eq!(hits.hits[0].source.document, "gold-source");
+    let broken = SearchConfig {
+        palace_now: Some("last tuesday".into()),
+        ..config(4, 4)
+    };
+    assert!(palace.search(&question, Strategy::Exact, &broken).is_err());
+    Ok(())
+}
+
+#[test]
 fn development_half_is_even_sha256() {
     use sha2::{Digest, Sha256};
     let id = "e47becba";

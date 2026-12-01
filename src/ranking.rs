@@ -69,6 +69,10 @@ pub struct SearchConfig {
     /// so a control can give Elasticsearch the same reranker as regional search.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elastic_rerank: Option<RegionalRerank>,
+    /// Instant (RFC 3339) that Palace scoring resolves time words and recency against.
+    /// Unset uses the clock. A replayed benchmark passes the question date here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub palace_now: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -126,6 +130,7 @@ impl Default for SearchConfig {
             regional_rerank: None,
             identifier_rerank: None,
             elastic_rerank: None,
+            palace_now: None,
         }
     }
 }
@@ -192,6 +197,12 @@ impl SearchConfig {
         ensure!(
             self.graph_candidates.is_none_or(|count| count > 0),
             "graph candidates must be positive"
+        );
+        ensure!(
+            self.palace_now
+                .as_deref()
+                .is_none_or(|now| crate::palace::parse_timestamp(now).is_some()),
+            "palace_now must be an RFC 3339 timestamp"
         );
         for weights in [
             self.regional_rerank,
@@ -763,6 +774,11 @@ fn palace_hits(
         })
         .collect();
     work.rerank_vector_comparisons += views.len();
+    let now = config
+        .palace_now
+        .as_deref()
+        .and_then(crate::palace::parse_timestamp)
+        .unwrap_or_else(jiff::Timestamp::now);
     let corpus = crate::palace::Corpus {
         documents: stats.documents,
         average_length: stats.average_length,
@@ -772,7 +788,7 @@ fn palace_hits(
         &query.text,
         &views,
         &corpus,
-        jiff::Timestamp::now(),
+        now,
         &crate::palace::Weights::default(),
         &HashSet::new(),
     );

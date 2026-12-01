@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
@@ -115,27 +115,47 @@ impl Projection {
         encoder: &Mutex<LocalEncoder>,
     ) -> Result<Option<Arc<Overlay>>> {
         let mut cached = lock(&self.overlay)?;
-        if let Some((generation, overlay)) = cached.as_ref()
-            && *generation == snapshot.generation
-        {
-            return Ok(Some(overlay.clone()));
+        let reader = |changed: &BTreeSet<String>| -> Result<Vec<Passage>> {
+            let documents = snapshot.eligible_among(changed, filter, principals)?;
+            let (mut passages, missing) = snapshot.encoded_passages(&documents, manifest)?;
+            let mut guard = lock(encoder)?;
+            passages.extend(encode(
+                missing.into_iter().map(|i| &documents[i]),
+                &mut guard,
+            )?);
+            Ok(passages)
+        };
+        match cached.as_ref() {
+            Some((generation, overlay)) if *generation == snapshot.generation => {
+                return Ok(Some(overlay.clone()));
+            }
+            // Extend the newest overlay by the generations written since, so each write
+            // costs what it changed.
+            Some((generation, overlay)) if *generation < snapshot.generation => {
+                if let Some(changed) = snapshot.changes_since(*generation)? {
+                    let passages = reader(&changed)?;
+                    let next = Arc::new(overlay.extend(passages, changed.into_iter().collect())?);
+                    *cached = Some((snapshot.generation, next.clone()));
+                    return Ok(Some(next));
+                }
+            }
+            _ => {}
         }
         let Some(changed) = snapshot.changes_since(self.generation)? else {
             return Ok(None);
         };
-        let documents = snapshot.eligible_among(&changed, filter, principals)?;
-        let (mut passages, missing) = snapshot.encoded_passages(&documents, manifest)?;
-        let mut guard = lock(encoder)?;
-        passages.extend(encode(
-            missing.into_iter().map(|i| &documents[i]),
-            &mut guard,
-        )?);
-        drop(guard);
+        let passages = reader(&changed)?;
         let overlay = Arc::new(Overlay::new(
             passages,
             changed.into_iter().collect::<HashSet<_>>(),
         )?);
-        *cached = Some((snapshot.generation, overlay.clone()));
+        // A request older than the newest overlay gets its own without replacing it.
+        if cached
+            .as_ref()
+            .is_none_or(|(generation, _)| *generation < snapshot.generation)
+        {
+            *cached = Some((snapshot.generation, overlay.clone()));
+        }
         Ok(Some(overlay))
     }
 

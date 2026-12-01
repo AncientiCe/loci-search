@@ -34,7 +34,7 @@ pub enum Normalization {
     L2,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Passage {
     pub id: String,
     pub document: String,

@@ -13,16 +13,40 @@ use crate::{
     terms,
 };
 use anyhow::{Context, Result, ensure};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::sync::OnceLock;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
+
+/// The indexed passages of each document, read once per index and shared by its overlays.
+type DocumentRows = Arc<OnceLock<HashMap<String, Vec<usize>>>>;
 
 pub struct Overlay {
     passages: Vec<Passage>,
     frequencies: Vec<BTreeMap<String, usize>>,
     removed: HashSet<String>,
+    rows: DocumentRows,
     /// Which indexed passages stay visible, computed on first use. One overlay serves one
     /// index, so the mask is shared by every search through it.
     visible: OnceLock<Vec<bool>>,
+}
+
+/// Normalize `passages`, check each belongs to a document in `changed`, and count terms.
+fn prepare(
+    passages: &mut [Passage],
+    changed: &HashSet<String>,
+) -> Result<Vec<BTreeMap<String, usize>>> {
+    for passage in passages.iter_mut() {
+        ensure!(
+            changed.contains(&passage.document),
+            "overlay passage {} belongs to a document not marked as changed",
+            passage.id
+        );
+        passage.vector = normalize(&passage.vector, passage.vector.len())
+            .with_context(|| format!("overlay passage {}", passage.id))?;
+    }
+    Ok(passages
+        .iter()
+        .map(|passage| frequencies(&passage.text))
+        .collect())
 }
 
 impl Overlay {
@@ -30,23 +54,38 @@ impl Overlay {
     /// `removed` names every changed document, deleted or rewritten, whose indexed copy must
     /// no longer be returned. Vectors are normalized here.
     pub fn new(mut passages: Vec<Passage>, removed: HashSet<String>) -> Result<Self> {
-        for passage in &mut passages {
-            ensure!(
-                removed.contains(&passage.document),
-                "overlay passage {} belongs to a document not marked as changed",
-                passage.id
-            );
-            passage.vector = normalize(&passage.vector, passage.vector.len())
-                .with_context(|| format!("overlay passage {}", passage.id))?;
-        }
-        let frequencies = passages
-            .iter()
-            .map(|passage| frequencies(&passage.text))
-            .collect();
+        let frequencies = prepare(&mut passages, &removed)?;
         Ok(Self {
             passages,
             frequencies,
             removed,
+            rows: DocumentRows::default(),
+            visible: OnceLock::new(),
+        })
+    }
+
+    /// This overlay plus later changes: `changed` names the documents written since, and
+    /// `passages` their current versions the reader may see. Earlier versions of those
+    /// documents leave the overlay. Only the new passages are prepared, so a write costs
+    /// what it changed, not everything changed since the index was built.
+    pub fn extend(&self, mut passages: Vec<Passage>, changed: HashSet<String>) -> Result<Self> {
+        let fresh = prepare(&mut passages, &changed)?;
+        let (mut kept, mut counts): (Vec<Passage>, Vec<BTreeMap<String, usize>>) = self
+            .passages
+            .iter()
+            .zip(&self.frequencies)
+            .filter(|(passage, _)| !changed.contains(&passage.document))
+            .map(|(passage, counts)| (passage.clone(), counts.clone()))
+            .unzip();
+        kept.extend(passages);
+        counts.extend(fresh);
+        let mut removed = self.removed.clone();
+        removed.extend(changed);
+        Ok(Self {
+            passages: kept,
+            frequencies: counts,
+            removed,
+            rows: self.rows.clone(),
             visible: OnceLock::new(),
         })
     }
@@ -65,12 +104,22 @@ impl Overlay {
         }
         let mut mask = vec![true; engine.ids.len()];
         if !self.removed.is_empty() {
-            let conn = engine.conn.get()?;
-            let mut statement = conn.prepare("SELECT rowid, document FROM artifacts")?;
-            let mut rows = statement.query([])?;
-            while let Some(row) = rows.next()? {
-                if self.removed.contains(&row.get::<_, String>(1)?) {
-                    mask[row.get::<_, usize>(0)?] = false;
+            let rows = match self.rows.get() {
+                Some(rows) => rows,
+                None => {
+                    let mut rows = HashMap::<String, Vec<usize>>::new();
+                    let conn = engine.conn.get()?;
+                    let mut statement = conn.prepare("SELECT rowid, document FROM artifacts")?;
+                    let mut cursor = statement.query([])?;
+                    while let Some(row) = cursor.next()? {
+                        rows.entry(row.get(1)?).or_default().push(row.get(0)?);
+                    }
+                    self.rows.get_or_init(|| rows)
+                }
+            };
+            for document in &self.removed {
+                for &row in rows.get(document).into_iter().flatten() {
+                    mask[row] = false;
                 }
             }
         }

@@ -196,3 +196,74 @@ fn an_overlay_passage_must_belong_to_a_changed_document() {
     .expect("rejected");
     assert!(error.to_string().contains("not marked as changed"));
 }
+
+#[test]
+fn extending_an_overlay_equals_building_it_from_all_changes() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let engine = open(directory.path(), "base.sqlite", base())?;
+    let set = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<HashSet<_>>();
+    // First write: add "fresh", rewrite "stale". Second write: rewrite "fresh", delete "gone".
+    let first = Overlay::new(
+        vec![
+            passage(
+                "fresh",
+                "1",
+                "an early draft about the lighthouse",
+                axis(0, 0.4),
+            ),
+            passage(
+                "stale",
+                "2",
+                "a corrected note on the lighthouse keeper",
+                axis(0, 0.05),
+            ),
+        ],
+        set(&["fresh", "stale"]),
+    )?;
+    // Search once so the first overlay computes its mask before it is extended.
+    engine.search_overlay(&question(), Strategy::Hybrid, &config(), &first)?;
+    let extended = first.extend(
+        vec![passage(
+            "fresh",
+            "2",
+            "the lighthouse keeper was Marlowe",
+            axis(0, 0.0),
+        )],
+        set(&["fresh", "gone"]),
+    )?;
+    let whole = Overlay::new(
+        vec![
+            passage(
+                "stale",
+                "2",
+                "a corrected note on the lighthouse keeper",
+                axis(0, 0.05),
+            ),
+            passage(
+                "fresh",
+                "2",
+                "the lighthouse keeper was Marlowe",
+                axis(0, 0.0),
+            ),
+        ],
+        set(&["fresh", "stale", "gone"]),
+    )?;
+    assert_eq!(extended.passages(), 2);
+    assert_eq!(extended.removed(), 3);
+    let a = engine.search_overlay(&question(), Strategy::Hybrid, &config(), &extended)?;
+    let b = engine.search_overlay(&question(), Strategy::Hybrid, &config(), &whole)?;
+    assert_eq!(ids(&a), ids(&b));
+    assert_eq!(
+        a.hits
+            .iter()
+            .map(|hit| (hit.score, hit.source.revision.clone()))
+            .collect::<Vec<_>>(),
+        b.hits
+            .iter()
+            .map(|hit| (hit.score, hit.source.revision.clone()))
+            .collect::<Vec<_>>()
+    );
+    assert!(a.hits.iter().all(|hit| hit.source.document != "gone"));
+    assert_eq!(a.hits[0].source.revision, "2");
+    Ok(())
+}

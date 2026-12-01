@@ -16,7 +16,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard,
+        Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard,
         atomic::{AtomicBool, Ordering},
     },
     time::Instant,
@@ -205,13 +205,76 @@ impl Projection {
     }
 }
 
+/// ONNX threads per query encoder. A short query gains little from more, and the pool runs
+/// several encoders side by side.
+const QUERY_ENCODER_THREADS: usize = 2;
+
+/// Query encoders for one model, opened as concurrent searches need them, up to `cap`. One
+/// shared encoder made every concurrent search wait for the others' embeddings.
+struct QueryEncoders {
+    pack: ModelPack,
+    models: PathBuf,
+    cap: usize,
+    /// Idle encoders and how many are open in all.
+    state: Mutex<(Vec<LocalEncoder>, usize)>,
+    returned: Condvar,
+}
+
+impl QueryEncoders {
+    fn new(pack: ModelPack, models: &Path) -> Self {
+        let cpus = std::thread::available_parallelism().map_or(4, usize::from);
+        Self {
+            pack,
+            models: models.to_owned(),
+            cap: (cpus / 4).clamp(1, 4),
+            state: Mutex::default(),
+            returned: Condvar::new(),
+        }
+    }
+
+    /// Embed `text` with an idle encoder, opening one while fewer than `cap` are open and
+    /// waiting for one otherwise. Returns the milliseconds spent getting an encoder too.
+    fn embed(&self, text: &str) -> Result<(f64, Vec<f32>)> {
+        let started = Instant::now();
+        let mut encoder = {
+            let mut state = lock(&self.state)?;
+            loop {
+                if let Some(encoder) = state.0.pop() {
+                    break encoder;
+                }
+                if state.1 < self.cap {
+                    state.1 += 1;
+                    drop(state);
+                    match self.pack.open_threads(&self.models, QUERY_ENCODER_THREADS) {
+                        Ok(encoder) => break encoder,
+                        Err(error) => {
+                            lock(&self.state)?.1 -= 1;
+                            self.returned.notify_one();
+                            return Err(error);
+                        }
+                    }
+                }
+                state = self
+                    .returned
+                    .wait(state)
+                    .map_err(|_| anyhow::anyhow!("query encoder pool unavailable"))?;
+            }
+        };
+        let waited = started.elapsed().as_secs_f64() * 1000.0;
+        let vector = encoder.embed_query(text);
+        lock(&self.state)?.0.push(encoder);
+        self.returned.notify_one();
+        Ok((waited, vector?))
+    }
+}
+
 pub(super) struct RegionalService {
     models: PathBuf,
     catalog: Catalog,
     /// Document encoders, used by writes and index builds.
     encoders: Mutex<BTreeMap<String, Arc<Mutex<LocalEncoder>>>>,
     /// Separate query encoders, so a search never waits behind a write's document batch.
-    query_encoders: Mutex<BTreeMap<String, Arc<Mutex<LocalEncoder>>>>,
+    query_encoders: Mutex<BTreeMap<String, Arc<QueryEncoders>>>,
     recent: Mutex<VecDeque<(Vec<u8>, Arc<Slot>)>>,
 }
 
@@ -291,8 +354,11 @@ impl RegionalService {
         self.open_encoder(&self.encoders, pack)
     }
 
-    fn query_encoder(&self, pack: ModelPack) -> Result<Arc<Mutex<LocalEncoder>>> {
-        self.open_encoder(&self.query_encoders, pack)
+    fn query_encoders(&self, pack: ModelPack) -> Result<Arc<QueryEncoders>> {
+        Ok(lock(&self.query_encoders)?
+            .entry(pack.id().to_string())
+            .or_insert_with(|| Arc::new(QueryEncoders::new(pack, &self.models)))
+            .clone())
     }
 
     fn open_encoder(
@@ -503,12 +569,8 @@ impl RegionalService {
             }
         };
         let projection_ms = lap(&mut clock);
-        let query_encoder = self.query_encoder(pack)?;
-        let mut query_encoder = lock(&query_encoder)?;
-        let embed_wait_ms = lap(&mut clock);
-        let vector = query_encoder.embed_query(&req.text)?;
-        drop(query_encoder);
-        let embed_ms = lap(&mut clock);
+        let (embed_wait_ms, vector) = self.query_encoders(pack)?.embed(&req.text)?;
+        let embed_ms = lap(&mut clock) - embed_wait_ms;
         let query = Query {
             id: "http".into(),
             text: req.text.clone(),

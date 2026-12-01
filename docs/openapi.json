@@ -180,6 +180,11 @@
           "boosts": {
             "type": "object"
           },
+          "routes": {
+            "description": "Hybrid search only. Re-rank with route scoring: each of the top 3 hits is scored together with passages from documents whose `title` field its text mentions. The first routed search on a generation builds those links.",
+            "type": "boolean",
+            "default": false
+          },
           "budget": {
             "description": "Regional work budget. Only regional search accepts it.",
             "type": "object",

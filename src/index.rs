@@ -573,6 +573,13 @@ impl Engine {
 
     /// Build and save the title-mention link graph, replacing any saved copy.
     pub fn build_links(&mut self) -> Result<(PathBuf, LinkStats)> {
+        self.build_links_with(true)
+    }
+
+    /// [`Engine::build_links`], where `first_line_titles` false takes titles only from the
+    /// `title` metadata. Use it when passages are spans of longer documents, whose first
+    /// lines are not titles.
+    pub fn build_links_with(&mut self, first_line_titles: bool) -> Result<(PathBuf, LinkStats)> {
         let mut texts = Vec::with_capacity(self.ids.len());
         let mut titles = Vec::with_capacity(self.ids.len());
         {
@@ -601,7 +608,12 @@ impl Engine {
         let passages = texts
             .iter()
             .zip(&titles)
-            .map(|(text, title)| split_title(text, title.as_deref()))
+            .map(
+                |(text, title)| match title.as_deref().filter(|title| !title.trim().is_empty()) {
+                    None if !first_line_titles => (None, text.as_str()),
+                    title => split_title(text, title),
+                },
+            )
             .collect::<Vec<_>>();
         let mut single = BTreeMap::<String, usize>::new();
         for (title, _) in &passages {

@@ -439,9 +439,12 @@ async fn search(
                     .and_then(Value::as_str)
                     .is_some_and(|m| m != "lexical")
                 && obj.contains_key("text")
-                && obj
-                    .keys()
-                    .all(|k| matches!(k.as_str(), "text" | "limit" | "filter" | "budget")));
+                && obj.keys().all(|k| {
+                    matches!(
+                        k.as_str(),
+                        "text" | "limit" | "filter" | "budget" | "routes"
+                    )
+                }));
         let result = if semantic {
             // Hybrid is the default; a request that sends a regional `budget` keeps regional search.
             let strategy = match mode.as_deref() {
@@ -745,6 +748,134 @@ mod tests {
         assert_eq!(
             code(search(
                 json!({"text": "router", "mode": "hybrid", "budget": {"regions": 4}})
+            )),
+            400
+        );
+    }
+
+    #[test]
+    fn routed_hybrid_search_follows_title_links() {
+        // Opt-in like the hybrid test: LOCI_MODEL_CACHE holds bge-small-en-v1.5.
+        let Ok(models) = std::env::var("LOCI_MODEL_CACHE") else {
+            eprintln!("skipped: set LOCI_MODEL_CACHE to a models directory with bge-small-en-v1.5");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().to_path_buf();
+        copy_dir(FsPath::new(&models), &data.join("models"));
+        let (sender, receiver) = mpsc::channel();
+        let data_for_server = data.clone();
+        std::thread::spawn(move || {
+            listen(
+                "127.0.0.1:0".parse().unwrap(),
+                &data_for_server,
+                None,
+                Some(sender),
+            )
+            .unwrap();
+        });
+        let addr = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+        let base = format!("http://{addr}");
+        let agent = ureq::Agent::new_with_defaults();
+        assert_eq!(
+            code(
+                agent
+                    .put(format!("{base}/v1/indexes/albums"))
+                    .send_json(json!({"model": "bge-small-en-v1.5"}))
+            ),
+            200
+        );
+        let documents = [
+            (
+                "thriller",
+                "Thriller",
+                "Thriller is the sixth studio album by the American singer Michael Jackson. It was produced by Quincy Jones and released in 1982.",
+            ),
+            (
+                "quincy",
+                "Quincy Jones",
+                "Quincy Delight Jones Jr. grew up on Chicago's South Side and arranged for Count Basie.",
+            ),
+            (
+                "bad",
+                "Bad (album)",
+                "Bad is the seventh studio album by Michael Jackson, released by Epic Records in 1987.",
+            ),
+            (
+                "dangerous",
+                "Dangerous (album)",
+                "Dangerous is the eighth studio album by Michael Jackson, released in 1991.",
+            ),
+            (
+                "offthewall",
+                "Off the Wall",
+                "Off the Wall is the fifth studio album by Michael Jackson, released in 1979.",
+            ),
+            (
+                "router",
+                "Router",
+                "Reset the router by holding the recessed button for ten seconds.",
+            ),
+        ];
+        let operations = documents
+            .iter()
+            .map(|(id, title, text)| json!({"op":"upsert","document":{"id":id,"revision":"1","text":text,"fields":{"title":title}}}))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            code(
+                agent
+                    .post(format!("{base}/v1/indexes/albums/bulk"))
+                    .send_json(json!({ "operations": operations }))
+            ),
+            200
+        );
+        let search = |body: Value| {
+            agent
+                .post(format!("{base}/v1/indexes/albums/search"))
+                .send_json(body)
+        };
+        let question = "In which city did the producer of the album Thriller grow up?";
+        let plain: Value = search(json!({"text": question, "limit": 3}))
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap();
+        assert!(
+            plain["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|hit| hit["document"] != "quincy"),
+            "without routes the producer is outside the top 3: {}",
+            plain["hits"]
+        );
+        let routed: Value = search(json!({"text": question, "limit": 3, "routes": true}))
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap();
+        assert_eq!(routed["strategy"], "hybrid");
+        let documents = routed["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| hit["document"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert!(
+            documents.starts_with(&["thriller", "quincy"]),
+            "route partner follows its seed: {documents:?}"
+        );
+        assert_eq!(routed["hits"][1]["walked_from"], routed["hits"][0]["id"]);
+        // The links are built once per snapshot; a second routed search reuses them.
+        let again: Value = search(json!({"text": question, "limit": 3, "routes": true}))
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap();
+        assert_eq!(again["hits"], routed["hits"]);
+        assert_eq!(
+            code(search(
+                json!({"text": question, "mode": "regional", "routes": true})
             )),
             400
         );

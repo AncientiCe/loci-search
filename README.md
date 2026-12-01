@@ -38,7 +38,7 @@ In the method of loci you remember by walking: one place leads to the next. Loci
 
 ![Share of held-out HotpotQA questions with both supporting passages in the top 10. First round only: Elasticsearch 66.6%, Loci hybrid 66.9%. With route scoring: Elasticsearch 83.8%, Loci 84.1%.](docs/images/multihop.svg)
 
-The links do the work, not the search engine underneath: Elasticsearch's results given the same links and routes reach 83.8%. Questions that were already answered lose a little ranking quality (nDCG@10 0.951 to 0.942). Route scoring is in the library as `SearchConfig::hybrid_route` and is not yet in `loci serve`.
+The links do the work, not the search engine underneath: Elasticsearch's results given the same links and routes reach 83.8%. Questions that were already answered lose a little ranking quality (nDCG@10 0.951 to 0.942). `loci serve` runs it when a hybrid search sends `"routes": true`, linking documents through their `title` field; the library exposes it as `SearchConfig::hybrid_route`.
 
 **Searching only the nearby rooms.** [Palace](https://github.com/AncientiCe/palace-rs) recalls conversation memory by scoring every stored drawer against the question. With the same scorer, Loci gives it only the drawers in the few regions nearest the question. Scoring every drawer in Loci first reproduced palace-rs's published recall exactly; then the region budget, picked on development questions, matched it on held-out ones.
 
@@ -184,7 +184,7 @@ cargo run --locked --release -- bench --db runs/example.sqlite --queries runs/ex
 Loci is a single-node research preview, and its formats and APIs may change before 1.0.
 
 - The comparison with Elasticsearch covers two corpora on one machine. It measures retrieval only, not indexing speed or features that Loci does not have.
-- Route scoring was measured on HotpotQA only, where passages are titled Wikipedia paragraphs that mention each other. It needs `loci links-build` and is in the library, not in `loci serve`. The route and conversation-memory timings were taken in process on Windows.
+- Route scoring was measured on HotpotQA only, where passages are titled Wikipedia paragraphs that mention each other. In `loci serve` it is opt-in per request and links documents only through their `title` field. The route and conversation-memory timings were taken in process on Windows.
 - Hybrid search recognises identifiers by their shape: at most four words, one of them a code with letters and digits, an underscore name, or a number of three or more digits. A code that does not fit that shape, such as a plain product name inside a long question, is ranked mostly by its embedding. Exact search (`"mode": "exact"`) matches keywords literally.
 - There is no replication or sharding. One process serves one data directory.
 - The CLI `ingest` command replaces a whole retrieval snapshot. The HTTP service applies incremental writes.

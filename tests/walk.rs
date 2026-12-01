@@ -348,3 +348,24 @@ fn invalid_routes_are_rejected_and_routes_compose_with_the_walk() -> anyhow::Res
     assert!(preset.route.is_some() && preset.walk.is_some());
     Ok(())
 }
+
+#[test]
+fn metadata_only_titles_ignore_first_lines_and_keep_title_fields() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let db = directory.path().join("titles.sqlite");
+    let mut passages = corpus();
+    passages[1]
+        .metadata
+        .insert("title".into(), serde_json::json!("Beta Records"));
+    ingest(&db, passages, embedding(), 16)?;
+    let mut engine = Engine::open(&db)?;
+    let (_, every) = engine.build_links()?;
+    let (_, metadata) = engine.build_links_with(false)?;
+    assert_eq!(
+        every.titled, every.passages,
+        "every first line reads as a title"
+    );
+    assert_eq!(metadata.titled, 1, "only the title field counts");
+    assert!(metadata.edges >= 1, "alpha still links to Beta Records");
+    Ok(())
+}

@@ -73,7 +73,7 @@ Loci minus Elasticsearch, paired by query: nDCG@10 −0.0011 (95% interval −0.
 
 ## Multi-hop questions: route scoring
 
-A HotpotQA question usually needs two passages, one of which names the other. `loci links-build` stores a link from each passage to the passages whose titles it mentions. Route scoring then takes each of the top 3 hits, pairs it with passages one link away, and scores each pair as one unit with the shared reranker, plus 0.2 for the link and minus a 0.05 margin. The best two pairs per hit lift the linked passage, and the first hit keeps its place. These settings are `SearchConfig::hybrid_route` in the library; `loci serve` does not use them yet.
+A HotpotQA question usually needs two passages, one of which names the other. `loci links-build` stores a link from each passage to the passages whose titles it mentions. Route scoring then takes each of the top 3 hits, pairs it with passages one link away, and scores each pair as one unit with the shared reranker, plus 0.2 for the link and minus a 0.05 margin. The best two pairs per hit lift the linked passage, and the first hit keeps its place. These settings are `SearchConfig::hybrid_route` in the library, and `loci serve` uses them when a hybrid search sends `"routes": true`.
 
 ![Share of held-out HotpotQA questions with both supporting passages in the top 10. First round only: Elasticsearch with the shared reranker 66.6%, Loci hybrid 66.9%. With route scoring: Elasticsearch 83.8%, Loci 84.1%.](../docs/images/multihop.svg)
 
@@ -138,7 +138,7 @@ On the HotpotQA index, the hybrid benchmark server held 2.6 GiB on Linux. On Win
 - The raw-text track includes about 9.5 ms of query encoding on both sides, which narrows the relative difference.
 - Elasticsearch's throughput at 16 clients varies between runs. Across the recorded HTTP runs it ranged from 258 to 276 raw-text queries per second and 407 to 565 vector queries per second on HotpotQA, and 396 to 473 on FiQA. Loci led at every concurrency in every run.
 - The comparison covers retrieval only. It does not cover indexing speed, aggregations, or Elasticsearch features that Loci does not have.
-- Route scoring was measured on HotpotQA only, whose passages are Wikipedia paragraphs with titles that other paragraphs mention. Collections without such links give it nothing to follow. It is in the library, not in `loci serve`, and its timings are in process on Windows.
+- Route scoring was measured on HotpotQA only, whose passages are Wikipedia paragraphs with titles that other paragraphs mention. Collections without such links give it nothing to follow. `loci serve` runs it only when a request asks, and its timings are in process on Windows, not over HTTP.
 - The conversation-memory results compare candidate sets under one scorer on one Windows machine, in process. They do not compare Loci with another memory system, and their recall is the scorer's, not an answer accuracy.
 
 ## Reproduce

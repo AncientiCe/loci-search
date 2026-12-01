@@ -35,6 +35,10 @@ struct Request {
     filter: Option<Filter>,
     #[serde(default)]
     budget: Option<Budget>,
+    /// Hybrid search only: re-rank with route scoring over title links
+    /// ([`SearchConfig::hybrid_route`]).
+    #[serde(default)]
+    routes: bool,
 }
 fn default_limit() -> usize {
     10
@@ -78,6 +82,9 @@ struct Projection {
     _workspace: TempDir,
     db: PathBuf,
     readers: Mutex<Vec<Engine>>,
+    /// Whether the title links that route scoring follows are saved beside `db`. The first
+    /// routed search builds them; they cover only this projection's eligible passages.
+    links: Mutex<bool>,
 }
 
 pub(super) struct RegionalService {
@@ -196,6 +203,10 @@ impl RegionalService {
             strategy == Strategy::Regional || req.budget.is_none(),
             "budget applies to regional search; send \"mode\": \"regional\" with it"
         );
+        ensure!(
+            strategy == Strategy::Hybrid || !req.routes,
+            "routes apply to hybrid search"
+        );
         let budget = req.budget.unwrap_or_default();
         ensure!(
             !req.text.trim().is_empty() && req.text.len() <= 16_384,
@@ -278,9 +289,19 @@ impl RegionalService {
                 rescue_max_scored: Some(rescue),
                 ..Default::default()
             }
+        } else if req.routes {
+            SearchConfig::hybrid_route(req.limit)
         } else {
             SearchConfig::hybrid(req.limit)
         };
+        if req.routes {
+            let mut built = lock(&projection.links)?;
+            if !*built {
+                // Spans of one document share its `title` field; their first lines are not titles.
+                Engine::open(&projection.db)?.build_links_with(false)?;
+                *built = true;
+            }
+        }
         let idle = lock(&projection.readers)?.pop();
         let mut engine = match idle {
             Some(e) => e,
@@ -344,6 +365,7 @@ fn build<'a>(
         _workspace: workspace,
         db,
         readers: Mutex::default(),
+        links: Mutex::default(),
     })
 }
 

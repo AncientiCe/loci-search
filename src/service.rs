@@ -191,7 +191,10 @@ fn listen(
     fs::create_dir_all(&data)?;
     let state = App(Arc::new(Inner {
         catalog: Catalog::open(data.join("catalog.sqlite"))?,
-        semantic: semantic::RegionalService::new(&data.join("models"))?,
+        semantic: semantic::RegionalService::new(
+            &data.join("models"),
+            Catalog::open(data.join("catalog.sqlite"))?,
+        )?,
         data,
         credentials,
         workers: Arc::new(Semaphore::new(
@@ -878,6 +881,132 @@ mod tests {
                 json!({"text": question, "mode": "regional", "routes": true})
             )),
             400
+        );
+    }
+
+    #[test]
+    fn writes_are_searchable_at_once_without_rebuilding_the_index() {
+        // Opt-in like the hybrid test: LOCI_MODEL_CACHE holds bge-small-en-v1.5.
+        let Ok(models) = std::env::var("LOCI_MODEL_CACHE") else {
+            eprintln!("skipped: set LOCI_MODEL_CACHE to a models directory with bge-small-en-v1.5");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().to_path_buf();
+        copy_dir(FsPath::new(&models), &data.join("models"));
+        let (sender, receiver) = mpsc::channel();
+        let data_for_server = data.clone();
+        std::thread::spawn(move || {
+            listen(
+                "127.0.0.1:0".parse().unwrap(),
+                &data_for_server,
+                None,
+                Some(sender),
+            )
+            .unwrap();
+        });
+        let addr = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+        let base = format!("http://{addr}");
+        let agent = ureq::Agent::new_with_defaults();
+        assert_eq!(
+            code(
+                agent
+                    .put(format!("{base}/v1/indexes/notes"))
+                    .send_json(json!({"model": "bge-small-en-v1.5"}))
+            ),
+            200
+        );
+        let write = |operations: Vec<Value>| {
+            let page: Value = agent
+                .post(format!("{base}/v1/indexes/notes/bulk"))
+                .send_json(json!({ "operations": operations }))
+                .unwrap()
+                .body_mut()
+                .read_json()
+                .unwrap();
+            page["generation"].as_u64().unwrap()
+        };
+        let upsert = |id: &str, revision: &str, text: &str, readers: &[&str]| json!({"op":"upsert","document":{"id":id,"revision":revision,"text":text,"fields":{},"readers":readers}});
+        write(
+            (0..40)
+                .map(|n| {
+                    upsert(
+                        &format!("note-{n}"),
+                        "1",
+                        &format!("Routine maintenance note {n} about the boiler and the pumps."),
+                        &[],
+                    )
+                })
+                .chain([upsert(
+                    "vault",
+                    "1",
+                    "The encrypted vault rotates its master key every ninety days.",
+                    &[],
+                )])
+                .collect(),
+        );
+        let search = |text: &str| -> Value {
+            agent
+                .post(format!("{base}/v1/indexes/notes/search"))
+                .send_json(json!({"text": text, "limit": 3}))
+                .unwrap()
+                .body_mut()
+                .read_json()
+                .unwrap()
+        };
+        let documents = |page: &Value| -> Vec<String> {
+            page["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|hit| hit["document"].as_str().unwrap().to_string())
+                .collect()
+        };
+        // The first search builds the index for this reader.
+        assert_eq!(
+            documents(&search("how often does the vault rotate its key"))[0],
+            "vault"
+        );
+        // New, rewritten, deleted, and private documents change the next search at once.
+        let generation = write(vec![
+            upsert(
+                "lighthouse",
+                "1",
+                "Marlowe Quillfeather kept the Varnholm lighthouse and counted migrating terns.",
+                &[],
+            ),
+            upsert(
+                "vault",
+                "2",
+                "The vault key now rotates every thirty days after the audit.",
+                &[],
+            ),
+            upsert(
+                "secret",
+                "1",
+                "Marlowe Quillfeather's private diary about the lighthouse and the terns.",
+                &["alice"],
+            ),
+        ]);
+        let page = search("who kept the Varnholm lighthouse");
+        assert_eq!(page["generation"].as_u64(), Some(generation));
+        assert_eq!(documents(&page)[0], "lighthouse");
+        assert!(
+            !documents(&page).contains(&"secret".to_string()),
+            "a reader without access never sees it"
+        );
+        let vault = search("how often does the vault rotate its key");
+        assert_eq!(documents(&vault)[0], "vault");
+        assert!(
+            vault["hits"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("thirty days")
+        );
+        write(vec![json!({"op":"delete","id":"lighthouse"})]);
+        assert!(
+            !documents(&search("who kept the Varnholm lighthouse"))
+                .contains(&"lighthouse".to_string())
         );
     }
 

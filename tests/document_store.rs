@@ -992,3 +992,80 @@ fn one_document_update_replaces_its_vector_and_leaves_the_other() -> Result<()> 
     assert_eq!(passages[0].vector, vec![0.0, 1.0]);
     Ok(())
 }
+
+#[test]
+fn changes_since_lists_written_documents_until_a_generation_left_no_record() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let catalog = Catalog::open(dir.path().join("catalog.sqlite"))?;
+    catalog.create_index_with_settings("docs", &json!({"model":"lexical"}))?;
+    catalog.bulk(
+        "docs",
+        &[
+            doc("a", "1", "text", json!({}), &[]),
+            doc("b", "1", "more", json!({}), &["alice"]),
+        ],
+    )?;
+    let base = catalog.snapshot("docs")?.generation;
+    catalog.bulk("docs", &[doc("c", "1", "fresh", json!({}), &[])])?;
+    catalog.bulk(
+        "docs",
+        &[
+            doc("b", "2", "rewritten", json!({}), &["alice"]),
+            Mutation::Delete { id: "a".into() },
+        ],
+    )?;
+    // An identical upsert changes nothing and leaves the generation alone.
+    catalog.bulk("docs", &[doc("c", "1", "fresh", json!({}), &[])])?;
+    let snapshot = catalog.snapshot("docs")?;
+    assert_eq!(snapshot.generation, base + 2);
+    let changed = snapshot
+        .changes_since(base)?
+        .expect("every generation recorded");
+    assert_eq!(
+        changed.iter().map(String::as_str).collect::<Vec<_>>(),
+        ["a", "b", "c"]
+    );
+    assert!(
+        snapshot
+            .changes_since(snapshot.generation)?
+            .unwrap()
+            .is_empty()
+    );
+    // Deleted documents drop out, and readers see only what they may read.
+    let visible = |principals: &[&str]| -> Result<Vec<String>> {
+        let principals = principals.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        Ok(snapshot
+            .eligible_among(&changed, None, &principals)?
+            .into_iter()
+            .map(|document| format!("{}@{}", document.id, document.revision))
+            .collect())
+    };
+    assert_eq!(visible(&[])?, ["c@1"]);
+    assert_eq!(visible(&["alice"])?, ["b@2", "c@1"]);
+    drop(snapshot);
+    // A model upgrade bumps the generation without listing documents.
+    let generation = catalog.snapshot("docs")?.generation;
+    let codec = Embedding {
+        model_revision: "codec-1".into(),
+        dimensions: 2,
+        normalization: Normalization::L2,
+    };
+    let prepared = [("b", "2", 9), ("c", "1", 5)]
+        .into_iter()
+        .map(|(id, revision, end)| PreparedDocument {
+            id: id.into(),
+            revision: revision.into(),
+            passages: vec![EncodedPassage {
+                start: 0,
+                end,
+                vector: vec![1.0, 0.0],
+            }],
+        })
+        .collect::<Vec<_>>();
+    catalog.publish_model("docs", generation, "bge-small-en-v1.5", &codec, &prepared)?;
+    let upgraded = catalog.snapshot("docs")?;
+    assert!(upgraded.generation > generation);
+    assert!(upgraded.changes_since(base)?.is_none());
+    assert!(upgraded.changes_since(generation)?.is_none());
+    Ok(())
+}

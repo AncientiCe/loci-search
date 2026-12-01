@@ -5,16 +5,20 @@ use loci_search::{
     embedding::{LocalEncoder, ModelPack},
     generation,
     index::Engine,
+    overlay::Overlay,
     ranking::{SearchConfig, Strategy},
-    store::{Document, EncodedPassage, Filter, Mutation, PreparedDocument, Snapshot},
+    store::{Catalog, Document, EncodedPassage, Filter, Mutation, PreparedDocument, Snapshot},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tempfile::TempDir;
 
@@ -77,20 +81,75 @@ pub(super) fn validate_settings(settings: &Value) -> Result<()> {
     Ok(())
 }
 
-type Slot = Arc<Mutex<Option<Arc<Projection>>>>;
+/// One reader's view of an index: the last full build and, while one runs, a rebuild flag.
+#[derive(Default)]
+struct Slot {
+    projection: Mutex<Option<Arc<Projection>>>,
+    rebuilding: AtomicBool,
+}
+
+/// A full build of the passages one reader may search, at one catalog generation. Documents
+/// written after it are searched through an [`Overlay`] until a rebuild replaces it.
 struct Projection {
     _workspace: TempDir,
     db: PathBuf,
+    generation: u64,
+    passages: usize,
     readers: Mutex<Vec<Engine>>,
     /// Whether the title links that route scoring follows are saved beside `db`. The first
     /// routed search builds them; they cover only this projection's eligible passages.
     links: Mutex<bool>,
+    /// The overlay for the newest generation searched so far.
+    overlay: Mutex<Option<(u64, Arc<Overlay>)>>,
+}
+
+impl Projection {
+    /// Changed documents since this build, as `snapshot` and its reader see them, or `None`
+    /// when the catalog cannot list every change (then only a full build is correct).
+    fn overlay(
+        &self,
+        snapshot: &Snapshot,
+        filter: Option<&Filter>,
+        principals: &[String],
+        manifest: &Embedding,
+        encoder: &Mutex<LocalEncoder>,
+    ) -> Result<Option<Arc<Overlay>>> {
+        let mut cached = lock(&self.overlay)?;
+        if let Some((generation, overlay)) = cached.as_ref()
+            && *generation == snapshot.generation
+        {
+            return Ok(Some(overlay.clone()));
+        }
+        let Some(changed) = snapshot.changes_since(self.generation)? else {
+            return Ok(None);
+        };
+        let documents = snapshot.eligible_among(&changed, filter, principals)?;
+        let (mut passages, missing) = snapshot.encoded_passages(&documents, manifest)?;
+        let mut guard = lock(encoder)?;
+        passages.extend(encode(
+            missing.into_iter().map(|i| &documents[i]),
+            &mut guard,
+        )?);
+        drop(guard);
+        let overlay = Arc::new(Overlay::new(
+            passages,
+            changed.into_iter().collect::<HashSet<_>>(),
+        )?);
+        *cached = Some((snapshot.generation, overlay.clone()));
+        Ok(Some(overlay))
+    }
+
+    /// A rebuild pays off once fresh passages pass 1,000 or 5% of the build.
+    fn outgrown_by(&self, overlay: &Overlay) -> bool {
+        overlay.passages().max(overlay.removed()) > (self.passages / 20).max(1_000)
+    }
 }
 
 pub(super) struct RegionalService {
     models: PathBuf,
+    catalog: Catalog,
     encoders: Mutex<BTreeMap<String, Arc<Mutex<LocalEncoder>>>>,
-    recent: Mutex<VecDeque<(Vec<u8>, Slot)>>,
+    recent: Mutex<VecDeque<(Vec<u8>, Arc<Slot>)>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
@@ -155,9 +214,10 @@ impl RegionalService {
             })
             .collect()
     }
-    pub(super) fn new(models: &Path) -> Result<Self> {
+    pub(super) fn new(models: &Path, catalog: Catalog) -> Result<Self> {
         Ok(Self {
             models: models.to_owned(),
+            catalog,
             encoders: Mutex::default(),
             recent: Mutex::default(),
         })
@@ -173,7 +233,7 @@ impl RegionalService {
         Ok(encoder)
     }
 
-    fn slot(&self, key: Vec<u8>) -> Result<Slot> {
+    fn slot(&self, key: Vec<u8>) -> Result<Arc<Slot>> {
         let mut recent = lock(&self.recent)?;
         if let Some(i) = recent.iter().position(|(k, _)| *k == key) {
             let entry = recent
@@ -183,10 +243,70 @@ impl RegionalService {
             recent.push_front(entry);
             return Ok(slot);
         }
-        let slot = Arc::new(Mutex::new(None));
+        let slot = Arc::new(Slot::default());
         recent.push_front((key, slot.clone()));
         recent.truncate(4);
         Ok(slot)
+    }
+
+    /// Rebuild `slot`'s projection from a fresh snapshot on another thread, unless one is
+    /// already running, and swap it in when it is ready. Searches keep using the old build and
+    /// its overlay meanwhile. The new build's hybrid graph is prepared before the swap.
+    #[allow(clippy::too_many_arguments)]
+    fn rebuild_in_background(
+        &self,
+        name: &str,
+        slot: &Arc<Slot>,
+        filter: Option<&Filter>,
+        principals: &[String],
+        manifest: &Embedding,
+        encoder: &Arc<Mutex<LocalEncoder>>,
+        palace: bool,
+    ) {
+        if slot.rebuilding.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let catalog = self.catalog.clone();
+        let (name, slot, filter, principals, manifest, encoder) = (
+            name.to_owned(),
+            slot.clone(),
+            filter.cloned(),
+            principals.to_vec(),
+            manifest.clone(),
+            encoder.clone(),
+        );
+        std::thread::spawn(move || {
+            let outcome = (|| -> Result<()> {
+                let snapshot = catalog.snapshot(&name)?;
+                let Some(built) = project(
+                    &snapshot,
+                    filter.as_ref(),
+                    &principals,
+                    &manifest,
+                    &encoder,
+                    palace,
+                )?
+                else {
+                    return Ok(());
+                };
+                drop(snapshot);
+                let mut engine = Engine::open(&built.db)?;
+                engine.prepare(Strategy::Hybrid, &SearchConfig::hybrid(10))?;
+                lock(&built.readers)?.push(engine);
+                let mut entry = lock(&slot.projection)?;
+                if entry
+                    .as_ref()
+                    .is_none_or(|current| current.generation < built.generation)
+                {
+                    *entry = Some(Arc::new(built));
+                }
+                Ok(())
+            })();
+            if let Err(error) = outcome {
+                eprintln!("background rebuild of {name} failed: {error:#}");
+            }
+            slot.rebuilding.store(false, Ordering::Release);
+        });
     }
 
     pub(super) fn search(
@@ -236,42 +356,63 @@ impl RegionalService {
             .get("retrieval_profile")
             .and_then(|value| value.as_str())
             .unwrap_or("");
-        let key = serde_json::to_vec(&(
-            name,
-            snapshot.generation,
-            model,
-            profile,
-            principals,
-            &req.filter,
-        ))?;
+        // A projection is built once per reader and filter and then kept current through
+        // overlays, so the key leaves out the generation.
+        let key = serde_json::to_vec(&(name, model, profile, principals, &req.filter))?;
         let slot = self.slot(Sha256::digest(key).to_vec())?;
         let encoder = self.encoder(pack)?;
         let manifest = pack.manifest();
-        let projection = {
-            let mut entry = lock(&slot)?;
-            if entry.is_none() {
-                let documents = snapshot.eligible(req.filter.as_ref(), principals)?;
-                if documents.iter().all(|d| d.text.trim().is_empty()) {
-                    return Ok(
-                        json!({"generation":snapshot.generation,"strategy":"regional","hits":[],"expanded":[],"work":{},"stop_reason":"empty_eligible_set"}),
-                    );
+        let palace = profile == "palace";
+        let filter = req.filter.as_ref();
+        let full = |snapshot: &Snapshot| -> Result<Option<Projection>> {
+            project(snapshot, filter, principals, &manifest, &encoder, palace)
+        };
+        let empty = || json!({"generation":snapshot.generation,"strategy":"regional","hits":[],"expanded":[],"work":{},"stop_reason":"empty_eligible_set"});
+        let cached = lock(&slot.projection)?.clone();
+        let mut overlay = None;
+        let projection = match cached {
+            // A request pinned to an older generation than the build gets a one-off build.
+            Some(projection) if projection.generation > snapshot.generation => {
+                match full(snapshot)? {
+                    Some(projection) => Arc::new(projection),
+                    None => return Ok(empty()),
                 }
-                let (persisted, missing) = snapshot.encoded_passages(&documents, &manifest)?;
-                let mut enc = lock(&encoder)?;
-                *entry = Some(Arc::new(build(
-                    missing.into_iter().map(|i| &documents[i]),
-                    persisted,
-                    &manifest,
-                    &mut enc,
-                    profile == "palace",
-                )?));
             }
-            entry.as_ref().context("missing search projection")?.clone()
+            Some(projection) => {
+                if projection.generation < snapshot.generation {
+                    overlay =
+                        projection.overlay(snapshot, filter, principals, &manifest, &encoder)?;
+                }
+                if projection.generation < snapshot.generation && overlay.is_none() {
+                    // The catalog could not list every change since the build.
+                    let Some(rebuilt) = full(snapshot)? else {
+                        return Ok(empty());
+                    };
+                    let rebuilt = Arc::new(rebuilt);
+                    *lock(&slot.projection)? = Some(rebuilt.clone());
+                    rebuilt
+                } else {
+                    if overlay.as_ref().is_some_and(|o| projection.outgrown_by(o)) {
+                        self.rebuild_in_background(
+                            name, &slot, filter, principals, &manifest, &encoder, palace,
+                        );
+                    }
+                    projection
+                }
+            }
+            None => {
+                let Some(built) = full(snapshot)? else {
+                    return Ok(empty());
+                };
+                let built = Arc::new(built);
+                *lock(&slot.projection)? = Some(built.clone());
+                built
+            }
         };
         let query = Query {
             id: "http".into(),
             text: req.text.clone(),
-            embedding: manifest,
+            embedding: manifest.clone(),
             vector: lock(&encoder)?.embed_query(&req.text)?,
             group: "general".into(),
             judgments: BTreeMap::new(),
@@ -307,7 +448,14 @@ impl RegionalService {
             Some(e) => e,
             None => Engine::open(&projection.db)?,
         };
-        let mut response = serde_json::to_value(engine.search(&query, strategy, &config)?)?;
+        let result = match &overlay {
+            Some(overlay) => {
+                engine.prepare(strategy, &config)?;
+                engine.search_overlay(&query, strategy, &config, overlay)?
+            }
+            None => engine.search(&query, strategy, &config)?,
+        };
+        let mut response = serde_json::to_value(result)?;
         let mut pool = lock(&projection.readers)?;
         if pool.len() < 2 {
             pool.push(engine);
@@ -317,15 +465,11 @@ impl RegionalService {
     }
 }
 
-fn build<'a>(
+/// Embed the passages of `documents` that have no stored vectors.
+fn encode<'a>(
     documents: impl Iterator<Item = &'a Document>,
-    mut persisted: Vec<Passage>,
-    embedding: &Embedding,
     encoder: &mut LocalEncoder,
-    palace: bool,
-) -> Result<Projection> {
-    let workspace = tempfile::tempdir()?;
-    let db = workspace.path().join("regional.sqlite");
+) -> Result<Vec<Passage>> {
     let mut passages = Vec::new();
     for d in documents {
         for (start, end) in spans(&d.text) {
@@ -352,21 +496,45 @@ fn build<'a>(
             passage.vector = vector;
         }
     }
-    persisted.extend(passages);
+    Ok(passages)
+}
+
+/// Build a projection of every passage `principals` may read at `snapshot`, or `None` when
+/// none has text. Only embedding holds the encoder lock, so searches keep embedding queries
+/// while the index and graph build.
+fn project(
+    snapshot: &Snapshot,
+    filter: Option<&Filter>,
+    principals: &[String],
+    embedding: &Embedding,
+    encoder: &Mutex<LocalEncoder>,
+    palace: bool,
+) -> Result<Option<Projection>> {
+    let documents = snapshot.eligible(filter, principals)?;
+    if documents.iter().all(|d| d.text.trim().is_empty()) {
+        return Ok(None);
+    }
+    let (mut passages, missing) = snapshot.encoded_passages(&documents, embedding)?;
+    let mut guard = lock(encoder)?;
+    passages.extend(encode(
+        missing.into_iter().map(|i| &documents[i]),
+        &mut guard,
+    )?);
+    drop(guard);
+    let count = passages.len();
+    let workspace = tempfile::tempdir()?;
+    let db = workspace.path().join("regional.sqlite");
     let profile = palace.then_some(loci_search::index::RetrievalProfile::Palace);
-    loci_search::index::ingest_compact_with_profile(
-        &db,
-        persisted,
-        embedding.clone(),
-        64,
-        profile,
-    )?;
-    Ok(Projection {
+    loci_search::index::ingest_compact_with_profile(&db, passages, embedding.clone(), 64, profile)?;
+    Ok(Some(Projection {
         _workspace: workspace,
         db,
+        generation: snapshot.generation,
+        passages: count,
         readers: Mutex::default(),
         links: Mutex::default(),
-    })
+        overlay: Mutex::default(),
+    }))
 }
 
 fn spans(text: &str) -> Vec<(usize, usize)> {

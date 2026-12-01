@@ -110,6 +110,9 @@ impl Catalog {
             }
         }
         let db = connect(&self.path)?;
+        for name in self.list_indexes()? {
+            super::changes::prune(&db, &name)?;
+        }
         db.execute("DELETE FROM loci_cursor_results WHERE expires<=?1", [now])?;
         db.execute(
             "INSERT INTO loci_fts(loci_fts, rank) VALUES('merge', 32)",

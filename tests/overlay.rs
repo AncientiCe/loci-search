@@ -1,0 +1,198 @@
+use loci_search::{
+    Embedding, Normalization, Passage, Query,
+    index::{Engine, ingest},
+    overlay::Overlay,
+    ranking::{SearchConfig, SearchResult, Strategy},
+};
+use std::collections::{BTreeMap, HashSet};
+
+const DIMENSIONS: usize = 8;
+
+fn embedding() -> Embedding {
+    Embedding {
+        model_revision: "overlay-v1".into(),
+        dimensions: DIMENSIONS,
+        normalization: Normalization::L2,
+    }
+}
+
+fn axis(hot: usize, tilt: f32) -> Vec<f32> {
+    let mut vector = vec![0.0; DIMENSIONS];
+    vector[hot] = 1.0;
+    vector[(hot + 1) % DIMENSIONS] = tilt;
+    vector
+}
+
+fn passage(document: &str, revision: &str, text: &str, vector: Vec<f32>) -> Passage {
+    Passage {
+        id: format!("{document}:0"),
+        document: document.into(),
+        revision: revision.into(),
+        start: 0,
+        end: text.len() as u64,
+        text: text.into(),
+        metadata: BTreeMap::new(),
+        vector,
+    }
+}
+
+/// Forty filler passages around the other axes, plus a few near the query.
+fn base() -> Vec<Passage> {
+    let mut passages = vec![
+        passage(
+            "keep",
+            "1",
+            "a lighthouse keeper on the northern island",
+            axis(0, 0.3),
+        ),
+        passage(
+            "stale",
+            "1",
+            "an outdated note about the lighthouse",
+            axis(0, 0.2),
+        ),
+        passage("gone", "1", "the lighthouse closed long ago", axis(0, 0.1)),
+    ];
+    for index in 0..40 {
+        passages.push(passage(
+            &format!("filler-{index}"),
+            "1",
+            &format!("unrelated filler text number {index}"),
+            axis(1 + index % 7, 0.05 * index as f32),
+        ));
+    }
+    passages
+}
+
+fn question() -> Query {
+    Query {
+        id: "q".into(),
+        text: "who kept the lighthouse".into(),
+        embedding: embedding(),
+        vector: axis(0, 0.0),
+        group: "general".into(),
+        judgments: BTreeMap::new(),
+        required: Vec::new(),
+    }
+}
+
+fn config() -> SearchConfig {
+    SearchConfig {
+        limit: 5,
+        depth: 10,
+        rescue: 3,
+        graph_candidates: Some(6),
+        ..SearchConfig::hybrid(5)
+    }
+}
+
+fn ids(result: &SearchResult) -> Vec<&str> {
+    result
+        .hits
+        .iter()
+        .map(|hit| hit.source.id.as_str())
+        .collect()
+}
+
+fn open(directory: &std::path::Path, name: &str, passages: Vec<Passage>) -> anyhow::Result<Engine> {
+    let db = directory.join(name);
+    ingest(&db, passages, embedding(), 16)?;
+    let mut engine = Engine::open(&db)?;
+    engine.prepare(Strategy::Hybrid, &config())?;
+    Ok(engine)
+}
+
+#[test]
+fn an_empty_overlay_returns_the_plain_search() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let engine = open(directory.path(), "base.sqlite", base())?;
+    let plain = engine.search_prepared(&question(), Strategy::Hybrid, &config())?;
+    let overlay = Overlay::new(Vec::new(), HashSet::new())?;
+    let overlaid = engine.search_overlay(&question(), Strategy::Hybrid, &config(), &overlay)?;
+    assert_eq!(ids(&overlaid), ids(&plain));
+    assert_eq!(
+        overlaid
+            .hits
+            .iter()
+            .map(|hit| hit.score)
+            .collect::<Vec<_>>(),
+        plain.hits.iter().map(|hit| hit.score).collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+#[test]
+fn an_overlay_matches_a_full_rebuild_with_the_same_changes() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let engine = open(directory.path(), "base.sqlite", base())?;
+    // Add a document, rewrite one, delete one.
+    let fresh = passage(
+        "fresh",
+        "1",
+        "the lighthouse keeper was Marlowe",
+        axis(0, 0.0),
+    );
+    let rewritten = passage(
+        "stale",
+        "2",
+        "a corrected note on the lighthouse keeper",
+        axis(0, 0.05),
+    );
+    let changed = ["fresh", "stale", "gone"]
+        .into_iter()
+        .map(String::from)
+        .collect::<HashSet<_>>();
+    let overlay = Overlay::new(
+        vec![
+            passage("fresh", "1", &fresh.text, fresh.vector.clone()),
+            passage("stale", "2", &rewritten.text, rewritten.vector.clone()),
+        ],
+        changed,
+    )?;
+    let overlaid = engine.search_overlay(&question(), Strategy::Hybrid, &config(), &overlay)?;
+
+    let mut rebuilt_passages = base()
+        .into_iter()
+        .filter(|passage| !matches!(passage.document.as_str(), "stale" | "gone"))
+        .collect::<Vec<_>>();
+    rebuilt_passages.push(fresh);
+    rebuilt_passages.push(rewritten);
+    let rebuilt = open(directory.path(), "rebuilt.sqlite", rebuilt_passages)?;
+    let full = rebuilt.search_prepared(&question(), Strategy::Hybrid, &config())?;
+
+    assert_eq!(ids(&overlaid), ids(&full));
+    assert_eq!(overlaid.hits[0].source.document, "fresh");
+    let stale = overlaid
+        .hits
+        .iter()
+        .find(|hit| hit.source.document == "stale")
+        .expect("the rewritten document is found");
+    assert_eq!(stale.source.revision, "2");
+    assert!(
+        overlaid
+            .hits
+            .iter()
+            .all(|hit| hit.source.document != "gone")
+    );
+    // Scores differ only through term statistics, which the overlay takes from the old build.
+    for (a, b) in overlaid.hits.iter().zip(&full.hits) {
+        assert!(
+            (a.score - b.score).abs() < 0.02,
+            "{a:?} vs {b:?}",
+            a = a.score,
+            b = b.score
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn an_overlay_passage_must_belong_to_a_changed_document() {
+    let error = Overlay::new(
+        vec![passage("fresh", "1", "text", axis(0, 0.0))],
+        HashSet::new(),
+    )
+    .err()
+    .expect("rejected");
+    assert!(error.to_string().contains("not marked as changed"));
+}

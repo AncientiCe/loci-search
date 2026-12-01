@@ -1,5 +1,6 @@
 //! Durable named indexes, atomic document batches and permission-scoped snapshots.
 
+mod changes;
 mod cursor;
 mod encoded;
 mod query;
@@ -57,7 +58,7 @@ pub struct WriteResult {
     pub changed: usize,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Catalog {
     path: PathBuf,
 }
@@ -130,6 +131,7 @@ impl Catalog {
              );
              COMMIT;",
         )?;
+        changes::initialize(&db)?;
         cursor::initialize(&db)?;
         encoded::initialize(&db)?;
         stream::initialize(&db)?;
@@ -283,7 +285,17 @@ impl Catalog {
                 "UPDATE loci_indexes SET generation=generation+1 WHERE name=?1",
                 [index],
             )?;
-            generation(&tx, index)?
+            let next = generation(&tx, index)?;
+            changes::record(
+                &tx,
+                index,
+                next,
+                mutations.iter().map(|mutation| match mutation {
+                    Mutation::Upsert { document } => document.id.as_str(),
+                    Mutation::Delete { id } => id.as_str(),
+                }),
+            )?;
+            next
         } else {
             initial
         };

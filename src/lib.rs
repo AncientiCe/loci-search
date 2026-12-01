@@ -7,6 +7,7 @@ pub mod generation;
 mod graph;
 pub mod index;
 pub mod links;
+pub mod overlay;
 pub mod palace;
 pub mod profile;
 pub mod ranking;

@@ -599,6 +599,26 @@ impl Snapshot {
         Ok(documents)
     }
 
+    /// The documents among `ids` that still exist, that `principals` may read, and that
+    /// match `filter`, in ID order.
+    pub fn eligible_among(
+        &self,
+        ids: &BTreeSet<String>,
+        filter: Option<&Filter>,
+        principals: &[String],
+    ) -> Result<Vec<Document>> {
+        let settings = self.settings()?;
+        let mut documents = Vec::new();
+        for id in ids {
+            if let Some(document) = self.document(id, principals)?
+                && filter.is_none_or(|f| f.matches(&document, &settings))
+            {
+                documents.push(document);
+            }
+        }
+        Ok(documents)
+    }
+
     pub fn search(&self, request: &SearchRequest, principals: &[String]) -> Result<SearchPage> {
         ensure!(
             request.cursor.is_none(),

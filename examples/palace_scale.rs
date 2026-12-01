@@ -14,6 +14,11 @@
 //! `run --pooled --every K --limit N` puts every distinct haystack session of
 //! N scored questions (every Kth) into one index and asks each of them against
 //! the whole pool.
+//!
+//! A `.jsonl` questions file is read as canonical BEAM (palace-rs
+//! `tools/beam-convert` output). Every question of a BEAM conversation shares
+//! one haystack, indexed once, and each answer is also scored on the evidence
+//! turns BEAM cites, as palace-rs `evidence::score_turns` does.
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
@@ -41,6 +46,21 @@ const BASELINE: [(&str, usize); 5] = [
     ("all@5", 343),
     ("all@10", 381),
 ];
+/// Palace-rs BEAM 1M exchange baseline (2026-11-29, 625 scored questions):
+/// sessions, then evidence turns among the top 5 and 10 drawers.
+const BEAM_BASELINE: [(&str, usize); 7] = [
+    ("any@1", 394),
+    ("any@5", 585),
+    ("all@5", 443),
+    ("turn any@5", 357),
+    ("turn all@5", 76),
+    ("turn any@10", 404),
+    ("turn all@10", 98),
+];
+/// BEAM questions carry no date. palace-rs asks them at the wall clock and
+/// files drawers at ingest time; one fixed instant gives the same uniform
+/// recency and keeps runs repeatable.
+const BEAM_NOW: &str = "2026-12-01T00:00:00Z";
 const HITS: usize = 100;
 const LEAF_SIZE: usize = 64;
 
@@ -126,6 +146,117 @@ struct Question {
     haystack_dates: Vec<String>,
     #[serde(default)]
     haystack_sessions: Vec<Vec<Turn>>,
+    /// BEAM: the conversation whose sessions every question of it shares.
+    #[serde(default)]
+    conversation_id: Option<String>,
+    /// BEAM: the room palace-rs files the shared haystack under, the type of
+    /// the conversation's first question, because it ingests once per conversation.
+    #[serde(default)]
+    room: Option<String>,
+    /// BEAM: the turns cited as evidence, as (session id, text).
+    #[serde(default)]
+    evidence: Vec<(String, String)>,
+}
+
+/// One canonical BEAM line, as palace-rs `tools/beam-convert` writes it.
+#[derive(Deserialize)]
+struct BeamRow {
+    question_id: String,
+    question_type: String,
+    question: String,
+    conversation_id: String,
+    sessions: Vec<BeamText>,
+    answer_session_ids: Vec<String>,
+    #[serde(default)]
+    answer_turns: Vec<BeamText>,
+}
+
+#[derive(Deserialize)]
+struct BeamText {
+    session_id: String,
+    content: String,
+}
+
+/// palace-rs `turns_from_content`: "user: " and "assistant: " lines start
+/// turns, other lines continue the turn before them.
+fn turns_from_content(content: &str) -> Option<Vec<Turn>> {
+    let mut turns: Vec<Turn> = Vec::new();
+    for line in content.lines() {
+        let start = ["user", "assistant"].into_iter().find_map(|role| {
+            line.strip_prefix(role)
+                .and_then(|rest| rest.strip_prefix(": "))
+                .map(|rest| (role, rest))
+        });
+        match (start, turns.last_mut()) {
+            (Some((role, rest)), _) => turns.push(Turn {
+                content: rest.to_string(),
+                role: role.to_string(),
+            }),
+            (None, Some(turn)) => {
+                turn.content.push('\n');
+                turn.content.push_str(line);
+            }
+            (None, None) => return None,
+        }
+    }
+    (!turns.is_empty()).then_some(turns)
+}
+
+fn beam_question(row: BeamRow, room: String) -> Result<Question> {
+    let mut ids = Vec::new();
+    let mut sessions = Vec::new();
+    for session in row.sessions {
+        let turns = turns_from_content(&session.content).with_context(|| {
+            format!(
+                "{} {} does not start with a role line",
+                row.question_id, session.session_id
+            )
+        })?;
+        ids.push(session.session_id);
+        sessions.push(turns);
+    }
+    Ok(Question {
+        question_id: row.question_id,
+        question_type: row.question_type,
+        question: row.question,
+        question_date: String::new(),
+        answer_session_ids: row.answer_session_ids,
+        haystack_session_ids: ids,
+        haystack_dates: Vec::new(),
+        haystack_sessions: sessions,
+        conversation_id: Some(row.conversation_id),
+        room: Some(room),
+        evidence: row
+            .answer_turns
+            .into_iter()
+            .map(|turn| (turn.session_id, turn.content))
+            .collect(),
+    })
+}
+
+/// palace-rs `evidence::turn_held`: a turn under five words must appear in
+/// order; a longer one needs half its five-word runs (at most 20) in the drawer.
+fn turn_held(turn: &str, drawer: &str) -> bool {
+    let words = |text: &str| {
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(str::to_lowercase)
+            .collect::<Vec<_>>()
+    };
+    let turn_words = words(turn);
+    let drawer_words = words(drawer);
+    if turn_words.is_empty() {
+        return false;
+    }
+    if turn_words.len() < 5 {
+        return drawer_words
+            .windows(turn_words.len())
+            .any(|window| window == turn_words.as_slice());
+    }
+    let wanted = turn_words.windows(5).collect::<HashSet<_>>();
+    let have = drawer_words.windows(5).collect::<HashSet<_>>();
+    let need = wanted.len().div_ceil(2).min(20);
+    wanted.iter().filter(|gram| have.contains(*gram)).count() >= need
 }
 
 /// Field order matters: palace-rs serializes `content` before `role`.
@@ -189,7 +320,20 @@ impl Question {
         sessions
     }
 
+    /// The room palace-rs files this question's drawers under.
+    fn room(&self) -> &str {
+        self.room.as_deref().unwrap_or(&self.question_type)
+    }
+
+    /// What names the haystack: one per BEAM conversation, one per LongMemEval question.
+    fn haystack(&self) -> &str {
+        self.conversation_id.as_deref().unwrap_or(&self.question_id)
+    }
+
     fn now(&self) -> Result<String> {
+        if self.question_date.is_empty() && self.conversation_id.is_some() {
+            return Ok(BEAM_NOW.to_string());
+        }
         palace::parse_dataset_timestamp(&self.question_date)
             .map(|stamp| stamp.to_string())
             .with_context(|| format!("unparsed question date {}", self.question_date))
@@ -264,6 +408,27 @@ fn escape_turn_markers(text: &str) -> String {
 }
 
 fn for_each_question(path: &Path, mut visit: impl FnMut(Question) -> Result<bool>) -> Result<()> {
+    if path
+        .extension()
+        .is_some_and(|extension| extension == "jsonl")
+    {
+        let reader = BufReader::with_capacity(1 << 22, File::open(path)?);
+        let mut first_type: Option<(String, String)> = None;
+        for line in reader.lines() {
+            let row: BeamRow = serde_json::from_str(&line?)?;
+            if first_type
+                .as_ref()
+                .is_none_or(|(conversation, _)| *conversation != row.conversation_id)
+            {
+                first_type = Some((row.conversation_id.clone(), row.question_type.clone()));
+            }
+            let room = first_type.as_ref().map(|(_, room)| room.clone());
+            if !visit(beam_question(row, room.unwrap_or_default())?)? {
+                break;
+            }
+        }
+        return Ok(());
+    }
     struct Each<'a, F>(&'a mut F);
     impl<'de, F: FnMut(Question) -> Result<bool>> Visitor<'de> for Each<'_, F> {
         type Value = ();
@@ -635,6 +800,8 @@ fn ranked_sessions(result: &SearchResult) -> Vec<String> {
 
 struct Outcome {
     sessions: Vec<String>,
+    /// The first ten drawers as (session, text), best first, for evidence turns.
+    top: Vec<(String, String)>,
     candidates: HashSet<String>,
     ms: f64,
     scored: usize,
@@ -662,6 +829,12 @@ fn answer(engine: &Engine, query: &Query, plan: &Plan, now: &str) -> Result<Outc
             .candidates
             .iter()
             .map(|id| session_of(id).to_string())
+            .collect(),
+        top: warm
+            .hits
+            .iter()
+            .take(10)
+            .map(|hit| (hit.source.document.clone(), hit.source.text.clone()))
             .collect(),
         sessions,
         ms,
@@ -729,19 +902,43 @@ fn evaluate(
             gold.iter()
                 .all(|id| outcome.sessions.iter().take(k).any(|s| s == id))
         };
-        results.insert(
-            plan.name.into(),
-            json!({
-                "sessions": outcome.sessions,
-                "any1": any(1), "any5": any(5), "any10": any(10),
-                "all5": all(5), "all10": all(10),
-                "ms": outcome.ms,
-                "scored": outcome.scored,
-                "visited": outcome.visited,
-                "ledger5": ledger(5),
-                "ledger10": ledger(10),
-            }),
-        );
+        let mut record = json!({
+            "sessions": outcome.sessions,
+            "any1": any(1), "any5": any(5), "any10": any(10),
+            "all5": all(5), "all10": all(10),
+            "ms": outcome.ms,
+            "scored": outcome.scored,
+            "visited": outcome.visited,
+            "ledger5": ledger(5),
+            "ledger10": ledger(10),
+        });
+        if !question.evidence.is_empty() {
+            // Each cited turn's best rank among the drawers of its own session.
+            let ranks = question
+                .evidence
+                .iter()
+                .map(|(session, turn)| {
+                    outcome
+                        .top
+                        .iter()
+                        .position(|(document, text)| document == session && turn_held(turn, text))
+                })
+                .collect::<Vec<_>>();
+            let found = |k: usize| {
+                ranks
+                    .iter()
+                    .filter(|rank| rank.is_some_and(|rank| rank < k))
+                    .count()
+            };
+            record["turns"] = json!({
+                "n": ranks.len(),
+                "found5": found(5),
+                "found10": found(10),
+                "any5": found(5) > 0, "all5": found(5) == ranks.len(),
+                "any10": found(10) > 0, "all10": found(10) == ranks.len(),
+            });
+        }
+        results.insert(plan.name.into(), record);
     }
     Ok(json!({
         "question_id": question.question_id,
@@ -868,6 +1065,8 @@ fn run(
         }
     } else {
         let db = out.join("question.sqlite");
+        // (haystack, engine, drawers, index ms): BEAM questions of one conversation share it.
+        let mut current: Option<(String, Engine, usize, f64)> = None;
         for_each_question(questions, |question| {
             if !sampled(&question) {
                 return Ok(true);
@@ -876,29 +1075,37 @@ fn run(
             if done.contains(&question.question_id) {
                 return Ok(asked.len() < limit);
             }
-            let started = Instant::now();
-            let sessions = question.sessions();
-            let passages = passages(&sessions, &cache, &question.question_type, &question.now()?)?;
-            let drawers = passages.len();
-            remove_index(&db);
-            ingest_compact_with_profile(
-                &db,
-                passages,
-                embedding(),
-                LEAF_SIZE,
-                Some(RetrievalProfile::Palace),
-            )?;
-            let mut engine = Engine::open(&db)?;
-            prepare(&mut engine, &plans)?;
-            let index_ms = started.elapsed().as_secs_f64() * 1000.0;
+            if current
+                .as_ref()
+                .is_none_or(|(haystack, ..)| haystack != question.haystack())
+            {
+                current = None;
+                let started = Instant::now();
+                let sessions = question.sessions();
+                let passages = passages(&sessions, &cache, question.room(), &question.now()?)?;
+                let drawers = passages.len();
+                remove_index(&db);
+                ingest_compact_with_profile(
+                    &db,
+                    passages,
+                    embedding(),
+                    LEAF_SIZE,
+                    Some(RetrievalProfile::Palace),
+                )?;
+                let mut engine = Engine::open(&db)?;
+                prepare(&mut engine, &plans)?;
+                let index_ms = started.elapsed().as_secs_f64() * 1000.0;
+                current = Some((question.haystack().to_string(), engine, drawers, index_ms));
+            }
+            let (_, engine, drawers, index_ms) = current.as_ref().expect("built above");
             let vector = cache.get(&question.question)?;
-            let record = evaluate(&engine, &plans, &question, vector, drawers, index_ms)?;
-            drop(engine);
+            let record = evaluate(engine, &plans, &question, vector, *drawers, *index_ms)?;
             writeln!(results, "{record}")?;
             results.flush()?;
             progress(&record, asked.len());
             Ok(asked.len() < limit)
         })?;
+        drop(current);
         remove_index(&db);
     }
     let embed_ms = time_query_embedding(&asked)?;
@@ -959,6 +1166,16 @@ struct Tally {
     ledger: BTreeMap<(String, bool), usize>,
     /// Questions whose any@5 differs from exhaustive: (wins, losses).
     versus: (usize, usize),
+    /// BEAM evidence turns: questions that cite turns, then any/all at 5 and 10 drawers.
+    turn_questions: usize,
+    turn_any5: usize,
+    turn_all5: usize,
+    turn_any10: usize,
+    turn_all10: usize,
+    /// Sum over questions of the share of cited turns in the top 5 drawers.
+    turn_share5: f64,
+    /// Questions whose turn all@5 differs from exhaustive: (wins, losses).
+    turn_versus: (usize, usize),
 }
 
 fn summarize(results: &Path) -> Result<()> {
@@ -1033,6 +1250,22 @@ fn summarize(results: &Path) -> Result<()> {
                     (false, true) => tally.versus.1 += 1,
                     _ => {}
                 }
+                let turns = &plan["turns"];
+                if let Some(n) = turns["n"].as_u64() {
+                    let flag = |key: &str| usize::from(turns[key] == true);
+                    tally.turn_questions += 1;
+                    tally.turn_any5 += flag("any5");
+                    tally.turn_all5 += flag("all5");
+                    tally.turn_any10 += flag("any10");
+                    tally.turn_all10 += flag("all10");
+                    tally.turn_share5 +=
+                        turns["found5"].as_u64().unwrap_or(0) as f64 / n.max(1) as f64;
+                    match (turns["all5"] == true, reference["turns"]["all5"] == true) {
+                        (true, false) => tally.turn_versus.0 += 1,
+                        (false, true) => tally.turn_versus.1 += 1,
+                        _ => {}
+                    }
+                }
                 for miss in plan["ledger5"].as_array().into_iter().flatten() {
                     let reason = miss["reason"].as_str().unwrap_or("?").to_string();
                     let scorer_miss = miss["exhaustive_hit"] != true;
@@ -1058,6 +1291,27 @@ fn summarize(results: &Path) -> Result<()> {
             );
             tallies.insert((subset, name.clone()), tally);
         }
+        if tallies[&(subset, "exhaustive".to_string())].turn_questions > 0 {
+            println!("\nEvidence turns among the top drawers (BEAM):\n");
+            println!(
+                "| plan | n | turn any@5 | turn all@5 | turn any@10 | turn all@10 | mean share@5 | +/- turn all@5 vs exhaustive |"
+            );
+            println!("|---|---|---|---|---|---|---|---|");
+            for name in &order {
+                let tally = &tallies[&(subset, name.clone())];
+                println!(
+                    "| {name} | {} | {} | {} | {} | {} | {:.3} | +{}/-{} |",
+                    tally.turn_questions,
+                    tally.turn_any5,
+                    tally.turn_all5,
+                    tally.turn_any10,
+                    tally.turn_all10,
+                    tally.turn_share5 / tally.turn_questions.max(1) as f64,
+                    tally.turn_versus.0,
+                    tally.turn_versus.1,
+                );
+            }
+        }
     }
     let all = |name: &str| &tallies[&("all", name.to_string())];
     let exhaustive = all("exhaustive");
@@ -1072,6 +1326,26 @@ fn summarize(results: &Path) -> Result<()> {
                 "any@10" => exhaustive.any10,
                 "all@5" => exhaustive.all5,
                 _ => exhaustive.all10,
+            };
+            println!(
+                "| {metric} | {baseline} | {ours} | {:+} |",
+                ours as i64 - baseline as i64
+            );
+        }
+    }
+    if exhaustive.turn_questions > 0 && exhaustive.questions == 625 {
+        println!("\n## exhaustive vs palace-rs BEAM 1M baseline (625 questions)\n");
+        println!("| metric | palace-rs | loci exhaustive | diff |");
+        println!("|---|---|---|---|");
+        for (metric, baseline) in BEAM_BASELINE {
+            let ours = match metric {
+                "any@1" => exhaustive.any1,
+                "any@5" => exhaustive.any5,
+                "all@5" => exhaustive.all5,
+                "turn any@5" => exhaustive.turn_any5,
+                "turn all@5" => exhaustive.turn_all5,
+                "turn any@10" => exhaustive.turn_any10,
+                _ => exhaustive.turn_all10,
             };
             println!(
                 "| {metric} | {baseline} | {ours} | {:+} |",
@@ -1109,6 +1383,8 @@ fn summarize(results: &Path) -> Result<()> {
     }
     // Budget choice, fixed before reading held-out rows: the cheapest regional
     // budget whose development any@5 and all@5 are each within one question of exhaustive.
+    // BEAM has ten sessions per conversation, so session @5 is easy there; its
+    // rule also holds evidence-turn any@5 and all@5 within one question.
     let development = |name: &str| &tallies[&("development", name.to_string())];
     let reference = development("exhaustive");
     let chosen = order
@@ -1116,7 +1392,10 @@ fn summarize(results: &Path) -> Result<()> {
         .filter(|name| name.starts_with("regional"))
         .find(|name| {
             let tally = development(name);
-            tally.any5 + 1 >= reference.any5 && tally.all5 + 1 >= reference.all5
+            tally.any5 + 1 >= reference.any5
+                && tally.all5 + 1 >= reference.all5
+                && tally.turn_any5 + 1 >= reference.turn_any5
+                && tally.turn_all5 + 1 >= reference.turn_all5
         });
     match chosen {
         Some(name) => {

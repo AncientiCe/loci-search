@@ -13,6 +13,30 @@ use ureq::{Agent, http::Uri};
 pub struct Options {
     pub analyzer: Analyzer,
     pub num_candidates: usize,
+    /// Let Elasticsearch combine BM25 and kNN itself and return its own order, instead of
+    /// handing both lists to Loci's fusion and reranker. Unset keeps the shared reranker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<Native>,
+}
+
+/// How Elasticsearch combines its BM25 and kNN results when it ranks on its own.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "combine")]
+pub enum Native {
+    /// One request with a `match` query and a `knn` section; Elasticsearch adds the BM25
+    /// score and the kNN score multiplied by `knn_boost`.
+    Sum { knn_boost: f64 },
+    /// The `rrf` retriever over a `match` retriever and a `knn` retriever.
+    Rrf {
+        rank_constant: usize,
+        rank_window_size: usize,
+    },
+    /// The `linear` retriever with min-max normalized BM25 and kNN scores, weighting kNN
+    /// by `knn_weight` and BM25 by `1 - knn_weight`.
+    Linear {
+        knn_weight: f64,
+        rank_window_size: usize,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -255,8 +279,12 @@ impl Client {
         options: Options,
     ) -> Result<SearchResult> {
         let vector = engine.query_vector(query)?;
+        if let Some(native) = options.native {
+            return self.native_hybrid(engine, query, &vector, config, options, native);
+        }
         if engine.manifest.retrieval_profile == Some(RetrievalProfile::Palace) {
-            return self.native_hybrid(engine, query, &vector, config, options);
+            let sum = Native::Sum { knn_boost: 1.0 };
+            return self.native_hybrid(engine, query, &vector, config, options, sum);
         }
         let values = self.rankings(engine, query, &vector, config.depth, options, None)?;
         ranking::search_external(engine, query, &vector, config, values)
@@ -285,23 +313,9 @@ impl Client {
         vector: &[f32],
         config: &SearchConfig,
         options: Options,
+        native: Native,
     ) -> Result<SearchResult> {
-        let field = match options.analyzer {
-            Analyzer::Standard => "text",
-            Analyzer::English => "text.english",
-        };
-        let body = json!({
-            "size": config.depth,
-            "track_total_hits": false,
-            "_source": false,
-            "query": {"match": {field: &query.text}},
-            "knn": {
-                "field": "embedding",
-                "query_vector": vector,
-                "k": config.depth,
-                "num_candidates": options.num_candidates
-            }
-        });
+        let body = native_body(&query.text, vector, config.depth, options, native);
         let mut response = self
             .agent
             .post(format!("{}/{}/_search", self.base, self.index))
@@ -425,5 +439,118 @@ impl Client {
             vector: ids(vector)?,
             took_ms: result.took,
         })
+    }
+}
+
+/// The `_search` body for Elasticsearch ranking BM25 and kNN by itself.
+fn native_body(
+    text: &str,
+    vector: &[f32],
+    depth: usize,
+    options: Options,
+    native: Native,
+) -> Value {
+    let field = match options.analyzer {
+        Analyzer::Standard => "text",
+        Analyzer::English => "text.english",
+    };
+    let matched = json!({"match": {field: text}});
+    let mut knn = json!({
+        "field": "embedding",
+        "query_vector": vector,
+        "k": depth,
+        "num_candidates": options.num_candidates
+    });
+    match native {
+        Native::Sum { knn_boost } => {
+            if knn_boost != 1.0 {
+                knn["boost"] = json!(knn_boost);
+            }
+            json!({
+                "size": depth,
+                "track_total_hits": false,
+                "_source": false,
+                "query": matched,
+                "knn": knn
+            })
+        }
+        Native::Rrf {
+            rank_constant,
+            rank_window_size,
+        } => json!({
+            "size": depth,
+            "track_total_hits": false,
+            "_source": false,
+            "retriever": {"rrf": {
+                "retrievers": [{"standard": {"query": matched}}, {"knn": knn}],
+                "rank_constant": rank_constant,
+                "rank_window_size": rank_window_size
+            }}
+        }),
+        Native::Linear {
+            knn_weight,
+            rank_window_size,
+        } => json!({
+            "size": depth,
+            "track_total_hits": false,
+            "_source": false,
+            "retriever": {"linear": {
+                "retrievers": [
+                    {"retriever": {"standard": {"query": matched}},
+                     "weight": 1.0 - knn_weight, "normalizer": "minmax"},
+                    {"retriever": {"knn": knn}, "weight": knn_weight, "normalizer": "minmax"}
+                ],
+                "rank_window_size": rank_window_size
+            }}
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options(native: Native) -> Options {
+        Options {
+            analyzer: Analyzer::English,
+            num_candidates: 256,
+            native: Some(native),
+        }
+    }
+
+    #[test]
+    fn a_unit_knn_boost_keeps_the_original_palace_body() {
+        let sum = Native::Sum { knn_boost: 1.0 };
+        let body = native_body("red fox", &[0.5, 0.5], 100, options(sum), sum);
+        assert_eq!(body["query"], json!({"match": {"text.english": "red fox"}}));
+        assert_eq!(body["knn"]["num_candidates"], 256);
+        assert!(body["knn"].get("boost").is_none());
+        let boosted = Native::Sum { knn_boost: 20.0 };
+        let body = native_body("red fox", &[0.5, 0.5], 100, options(boosted), boosted);
+        assert_eq!(body["knn"]["boost"], 20.0);
+    }
+
+    #[test]
+    fn retrievers_wrap_the_same_match_and_knn() {
+        let rrf = Native::Rrf {
+            rank_constant: 60,
+            rank_window_size: 200,
+        };
+        let body = native_body("red fox", &[1.0], 100, options(rrf), rrf);
+        let retrievers = &body["retriever"]["rrf"]["retrievers"];
+        assert_eq!(
+            retrievers[0]["standard"]["query"]["match"]["text.english"],
+            "red fox"
+        );
+        assert_eq!(retrievers[1]["knn"]["k"], 100);
+        assert_eq!(body["retriever"]["rrf"]["rank_window_size"], 200);
+        let linear = Native::Linear {
+            knn_weight: 0.75,
+            rank_window_size: 200,
+        };
+        let body = native_body("red fox", &[1.0], 100, options(linear), linear);
+        let retrievers = &body["retriever"]["linear"]["retrievers"];
+        assert_eq!(retrievers[0]["weight"], 0.25);
+        assert_eq!(retrievers[1]["normalizer"], "minmax");
     }
 }

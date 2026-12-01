@@ -14,12 +14,14 @@ use std::{
 };
 
 mod filtered;
+mod native;
 mod pruning;
 mod recall;
 mod route;
 pub mod support;
 mod walk;
 pub use filtered::{FilterReport, build_elastic_buckets, filter_dev};
+pub use native::{NativeTuning, freeze_native, native_dev};
 pub use pruning::{PruningReport, pruning_dev};
 pub use recall::{
     Reachability, diagnose_recall, reachability, tune_bounded_rescue, tune_regional_rerank,
@@ -1118,6 +1120,7 @@ fn tune(
                 elastic: Some(elastic::Options {
                     analyzer,
                     num_candidates: config.depth + extra,
+                    native: None,
                 }),
             })
         })

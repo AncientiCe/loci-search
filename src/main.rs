@@ -238,6 +238,27 @@ enum Command {
         #[arg(long)]
         es_traces: Option<PathBuf>,
     },
+    /// Tune Elasticsearch ranking BM25 and kNN by itself (summed scores, `rrf`, or `linear`
+    /// retriever) on development queries only, and freeze the choice into a comparison.
+    EsNativeDev {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long)]
+        dev: PathBuf,
+        /// A frozen comparison whose Elasticsearch plan sets the analyzer and depth.
+        #[arg(long)]
+        frozen_report: PathBuf,
+        #[arg(long)]
+        elastic_url: String,
+        #[arg(long)]
+        elastic_index: String,
+        /// Every trial and the selection.
+        #[arg(long)]
+        out: PathBuf,
+        /// Write the frozen report with the selected native ranking on its Elasticsearch plan.
+        #[arg(long)]
+        freeze: PathBuf,
+    },
     /// Capture the frozen Elasticsearch plan's BM25 and kNN lists for queries as JSONL.
     EsTraces {
         #[arg(long)]
@@ -758,6 +779,24 @@ fn main() -> Result<()> {
                 .transpose()?;
             let report = bench::route_test(&mut engine, &queries, &frozen, traces.as_deref())?;
             write_json(&out, &report)?;
+        }
+        Command::EsNativeDev {
+            db,
+            dev,
+            frozen_report,
+            elastic_url,
+            elastic_index,
+            out,
+            freeze,
+        } => {
+            let mut engine = Engine::open(&db)?;
+            let queries = jsonl::<Query>(&dev)?;
+            let frozen = json::<bench::FrozenComparison>(&frozen_report)?;
+            let client = elastic::Client::new(&elastic_url, &elastic_index)?;
+            let tuning = bench::native_dev(&mut engine, &queries, &frozen, &client)?;
+            write_json(&out, &tuning)?;
+            let raw = json::<serde_json::Value>(&frozen_report)?;
+            write_json(&freeze, &bench::freeze_native(&raw, tuning.selected)?)?;
         }
         Command::EsTraces {
             db,

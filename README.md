@@ -28,7 +28,20 @@ Both engines ran on the same Linux machine, answered over HTTP, used identical v
 | HotpotQA, 1M passages, raw text | 91.09% / 90.63% | 0.824 / 0.823 | 19.2 / 34.3 ms | 429 / 276 |
 | FiQA, 57,638 passages, precomputed vectors | 74.00% / 74.21% | 0.424 / 0.425 | 3.9 / 15.7 ms | 2,629 / 396 |
 
-No quality difference is statistically significant. The [benchmark results](benchmarks/benchmark.md) list the setup, paired confidence intervals, every concurrency level, and the commands to reproduce them.
+No quality difference is statistically significant. Against Elasticsearch's own hybrid ranking (BM25 plus a tuned kNN boost, without the shared reranker), Loci leads on HotpotQA quality too: 0.824 against 0.806 nDCG@10 and 91.1% against 88.1% Recall@100, both outside their 95% intervals, at 20.3 ms against 35.0 ms p95. FiQA is a tie.
+
+Beyond search, each engine wins somewhere:
+
+| | Loci | Elasticsearch |
+| --- | --- | --- |
+| 1M-passage index searchable after | 387 s | 169 s (862 s with a force merge) |
+| Index size on disk | 2.69 GB | 3.62 GB |
+| Restart to first answer, cold cache | 33.8 s | 16.7 s |
+| Memory while serving | 3.0 GiB | 5.0 GiB |
+| A new write is searchable after, median (10k index, batches of 1 to 1,000) | 15 to 66 ms | 354 to 955 ms |
+| Search p95 while writes stream in (10k index) | 52 ms | 7 ms |
+
+The [benchmark results](benchmarks/benchmark.md) list the setup, paired confidence intervals, every concurrency level, and the commands to reproduce them.
 
 ## Where the memory palace pays off
 
@@ -184,7 +197,7 @@ cargo run --locked --release -- bench --db runs/example.sqlite --queries runs/ex
 
 Loci is a single-node research preview, and its formats and APIs may change before 1.0.
 
-- The comparison with Elasticsearch covers two corpora on one machine. It measures retrieval only, not indexing speed or features that Loci does not have.
+- The comparison with Elasticsearch covers two corpora on one machine. It measures retrieval, indexing, restart, and writes, not aggregations or other features that Loci does not have. While writes stream in, Loci's searches are about 10 times slower than Elasticsearch's, and a background rebuild can delay a large batch's visibility by seconds.
 - Route scoring was measured on HotpotQA only, where passages are titled Wikipedia paragraphs that mention each other. In `loci serve` it is opt-in per request and links documents only through their `title` field. The route and conversation-memory timings were taken in process on Windows.
 - Hybrid search recognises identifiers by their shape: at most four words, one of them a code with letters and digits, an underscore name, or a number of three or more digits. A code that does not fit that shape, such as a plain product name inside a long question, is ranked mostly by its embedding. Exact search (`"mode": "exact"`) matches keywords literally.
 - There is no replication or sharding. One process serves one data directory.

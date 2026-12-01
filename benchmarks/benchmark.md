@@ -4,6 +4,8 @@ Loci Search returns the same retrieval quality as Elasticsearch 8.19 and answers
 
 Two further results use the memory-palace structure directly. On multi-hop HotpotQA questions, following stored links from the top hits put both supporting passages in the top 10 for 84.1% of held-out questions, against 66.6% for Elasticsearch ([multi-hop questions](#multi-hop-questions-route-scoring)). On conversation memory, Palace scoring over Loci's regions matched scoring every drawer on LongMemEval M and BEAM 1M, 6.8 to 240 times faster ([conversation memory](#conversation-memory-palace-scoring-on-loci-regions)). Both were measured in process on Windows, not over HTTP.
 
+Against Elasticsearch's own hybrid ranking, without the shared reranker, Loci is ahead on quality as well: +0.018 nDCG@10 and +3.0 points Recall@100 on HotpotQA, both outside their 95% intervals ([Elasticsearch's own ranking](#against-elasticsearchs-own-ranking)). Elasticsearch is faster to make a bulk load searchable, restarts faster, and answers searches about 10 times faster while writes stream in; Loci makes each new write searchable 5 to 60 times sooner and uses less memory and disk ([indexing, restart, and writes](#indexing-restart-and-writes)).
+
 This page lists only the current results. The Elasticsearch comparison uses the hybrid search settings that `loci serve` uses. Earlier configurations, including the runs where Loci lost or tied, are in the [benchmark history](benchmark_history.md).
 
 ![p95 latency at equal quality. HotpotQA 1M raw text: Loci 19.2 ms, Elasticsearch 34.3 ms. HotpotQA 1M precomputed vectors: Loci 6.9 ms, Elasticsearch 20.4 ms. FiQA: Loci 3.9 ms, Elasticsearch 15.7 ms.](../docs/images/latency.svg)
@@ -71,6 +73,19 @@ Loci minus Elasticsearch, paired by query: nDCG@10 −0.0011 (95% interval −0.
 | 8 | 2,134.5 | 397.4 |
 | 16 | 2,629.3 | 396.1 |
 
+## Against Elasticsearch's own ranking
+
+The tables above give both engines the same reranker, so they compare candidate generation. This run compares each engine as it ships: Loci with its hybrid search, and Elasticsearch with its own hybrid query, which adds the BM25 match score and the kNN score times a boost. Elasticsearch's other ways to combine them, reciprocal rank fusion and the linear retriever, need a paid license and were not run. The boost and the number of kNN candidates were tuned on development queries only, over boosts of 1 to 5,000 and 256 or 512 candidates. The grid was widened twice because the best setting sat at its edge. Both corpora chose a boost of 500 with 512 candidates, which was then frozen and run once on the held-out queries, three passes each, on the same machine and over HTTP.
+
+| Corpus | Engine | Recall@100 | nDCG@10 | p95, raw text | p95, vectors | Queries per second at 16 clients |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| HotpotQA 1M | Loci | 91.1% | 0.824 | 20.3 ms | 7.4 ms | 411 raw, 2,006 vectors |
+| HotpotQA 1M | Elasticsearch, own ranking | 88.1% | 0.806 | 35.0 ms | 19.9 ms | 312 raw, 698 vectors |
+| FiQA | Loci | 74.0% | 0.424 | | 4.3 ms | 3,253 |
+| FiQA | Elasticsearch, own ranking | 73.9% | 0.422 | | 18.3 ms | 668 |
+
+On HotpotQA, Loci minus Elasticsearch, paired by query: nDCG@10 +0.018 (95% interval +0.002 to +0.035), Recall@100 +3.0 points (+1.4 to +4.5). On FiQA the difference is a tie. In the same session, Elasticsearch with the shared reranker tied Loci again on HotpotQA (0.823 nDCG@10, 90.6% Recall@100) at 35.1 ms p95 raw text and 246 queries per second.
+
 ## Multi-hop questions: route scoring
 
 A HotpotQA question usually needs two passages, one of which names the other. `loci links-build` stores a link from each passage to the passages whose titles it mentions. Route scoring then takes each of the top 3 hits, pairs it with passages one link away, and scores each pair as one unit with the shared reranker, plus 0.2 for the link and minus a 0.05 margin. The best two pairs per hit lift the linked passage, and the first hit keeps its place. These settings are `SearchConfig::hybrid_route` in the library, and `loci serve` uses them when a hybrid search sends `"routes": true`.
@@ -91,6 +106,7 @@ Loci with routes minus Elasticsearch with the shared reranker, paired by query: 
 - **The gain comes from the links, not from Loci's first round.** Given Elasticsearch's BM25 and kNN lists, the same links and route scoring reach 0.838 all-support@10, within 0.003 of Loci. Any engine with the link graph could do this.
 - **Questions that were already answered lose a little.** On the 214 questions where Loci hybrid already had every supporting passage in the top 10, nDCG@10 fell from 0.951 to 0.942, and 5 of them dropped a passage out of the top 10.
 - **Cost.** Links and routes add 0.19 ms at p50 and 0.41 ms at p95 to an in-process hybrid search (4.58 ms p50 with routes on Windows). The links file for one million passages is 78 MB and builds in 4.6 seconds. Elasticsearch latency on that machine was not reliable and is not reported.
+- **Over HTTP on Linux.** With the `loci serve` settings plus routes, on the Linux machine above, the held-out run reached 84.4% all-support@10, 0.882 nDCG@10, and 95.6% Recall@100, at 8.29 ms p95 with precomputed vectors and 20.66 ms with raw text: about 1.2 ms more than hybrid without routes. On that machine the links built in 8 seconds.
 
 ## Conversation memory: Palace scoring on Loci regions
 
@@ -126,9 +142,34 @@ On the 321 held-out questions, the chosen 32-region budget reached any@5 299 and
 - Regions beat scoring every drawer by a wide margin, but not Loci hybrid. Hybrid was as accurate within two questions everywhere, faster on BEAM and on the pooled index, and slower only on LongMemEval M per question.
 - The pooled sample is small, and pooling mixes different simulated users, so its recall is low for every method.
 
-## Memory and startup
+## Indexing, restart, and writes
 
-On the HotpotQA index, the hybrid benchmark server held 2.6 GiB on Linux. On Windows, a hybrid server was ready to answer in 12.1 seconds with a 2.49 GB working set, against 24.8 seconds and 4.51 GB for regional search on the same index. Elasticsearch ran with a fixed 4 GiB heap.
+These runs used the same Linux machine and the same one million HotpotQA passages and vectors.
+
+| Measure | Loci | Elasticsearch |
+| --- | --- | --- |
+| Build the 1M index from the same passages and vectors | 387 s (ingest 188 s, graph 199 s), plus 8 s for route links | Searchable after 169 s (bulk 166 s, refresh 3 s); 862 s with a force merge to one segment |
+| Index size on disk | 2.69 GB (2.55 GB SQLite, 140 MB graph), plus 78 MB of links | 3.62 GB |
+| Restart with an empty page cache until the first answer | 33.8 s | 16.7 s |
+| Memory after serving the benchmark | 3.0 GiB | 5.0 GiB (4 GiB fixed heap) |
+
+Loci's build includes the HNSW graph that its searches use. Elasticsearch builds its graphs while it indexes, and its searches before the force merge read many segments.
+
+The write test, `loci write-bench`, sends the same documents to a running `loci serve` and to Elasticsearch over HTTP. Loci embeds each document on the server. The client embeds documents for Elasticsearch with the same `bge-small-en-v1.5` model, and that time is not counted in Elasticsearch's write acknowledgement. Elasticsearch keeps its default 1 s refresh. Visibility is the time from a write's acknowledgement until a search finds it, polled every 50 ms, over 5 rounds per batch size. The sustained phase runs one writer, sending batches of 100, against four searchers for 60 seconds.
+
+| 10,000-document index | Loci | Elasticsearch |
+| --- | --- | --- |
+| Load 10,000 documents, including embedding | 205 s | 208 s |
+| A write is searchable after, median, batches of 1 / 100 / 1,000 | 15 / 21 / 66 ms | 955 / 755 / 354 ms |
+| Searches in 60 s of sustained writes | 5,541 | 53,731 |
+| Search latency during sustained writes, p50 / p95 | 42 / 52 ms | 4 / 7 ms |
+| Write acknowledgement for 100 documents, p50 | 2.4 s, with embedding | 43 ms, embedding excluded |
+
+At 100,000 documents, Loci loaded in 1,844 s and Elasticsearch in 1,954 s. A write was searchable after a median of 28 / 38 / 110 ms in Loci, against 953 / 352 / 102 ms in Elasticsearch. One Loci round with a 1,000-document batch took 18.9 s, when a background rebuild finished during it. The sustained-write phase at 100,000 documents was last measured before the fix that stopped searches from waiting on the document encoder: Loci then answered 232 searches at 3.6 s p95, against Elasticsearch's 37,227 at 11 ms. It has not been rerun since.
+
+New writes are searchable at once because `loci serve` keeps a small overlay of changed documents on top of the last full build and scores them with the same reranker. A full rebuild runs in the background once changes pass 1,000 passages or 5% of the index. Search latency during writes is still about 10 times Elasticsearch's, partly because Loci embeds the query on the server.
+
+On Windows, a hybrid server for the HotpotQA index was ready to answer in 12.1 seconds with a 2.49 GB working set. Regional search on the same index took 24.8 seconds and 4.51 GB.
 
 ## What these results do not show
 
@@ -137,7 +178,8 @@ On the HotpotQA index, the hybrid benchmark server held 2.6 GiB on Linux. On Win
 - Loci's keyword search reads only the 8 rarest terms of a long question, while Elasticsearch's BM25 reads all of them. On these corpora that cost no measurable quality; on queries whose meaning sits in common words it could.
 - The raw-text track includes about 9.5 ms of query encoding on both sides, which narrows the relative difference.
 - Elasticsearch's throughput at 16 clients varies between runs. Across the recorded HTTP runs it ranged from 258 to 276 raw-text queries per second and 407 to 565 vector queries per second on HotpotQA, and 396 to 473 on FiQA. Loci led at every concurrency in every run.
-- The comparison covers retrieval only. It does not cover indexing speed, aggregations, or Elasticsearch features that Loci does not have.
+- The comparison covers retrieval, indexing, restart, and writes. It does not cover aggregations, replication, or Elasticsearch features that Loci does not have. Elasticsearch's own ranking ran without reciprocal rank fusion or the linear retriever, which its basic license does not include.
+- The write tests ran once per size. The 100,000-document sustained-write numbers predate the last fix.
 - Route scoring was measured on HotpotQA only, whose passages are Wikipedia paragraphs with titles that other paragraphs mention. Collections without such links give it nothing to follow. `loci serve` runs it only when a request asks, and its timings are in process on Windows, not over HTTP.
 - The conversation-memory results compare candidate sets under one scorer on one Windows machine, in process. They do not compare Loci with another memory system, and their recall is the scorer's, not an answer accuracy.
 
@@ -154,6 +196,16 @@ loci bench --db /data/loci.sqlite --queries /data/test.jsonl --frozen-report /da
 ```
 
 The frozen plan's hybrid settings are those of `SearchConfig::hybrid`: `graph_candidates` 150, `graph_width` 128, `rescue` 60, `rescue_max_terms` 8, `regional_rerank`, and `identifier_rerank`, which the Elasticsearch plan also sets. Leave out `--embed-model` and `--model-cache` for the precomputed-vector track. Each report records its settings, the index and Elasticsearch statistics it was checked against, paired confidence intervals, and throughput rows.
+
+For Elasticsearch's own ranking, `loci es-native-dev` tunes the boost and candidates on development queries and writes a frozen plan; `loci bench` with that plan then runs the held-out queries once. `loci elastic-build` times an Elasticsearch build, and `loci write-bench` runs the write tests against a running `loci serve`:
+
+```sh
+loci es-native-dev --db /data/loci.sqlite --dev /data/dev.jsonl --frozen-report /data/frozen-serve8.json \
+  --elastic-url http://127.0.0.1:9200 --elastic-index loci-hotpotqa-bge --out /data/out/native-dev.json --freeze /data/frozen-native.json
+loci elastic-build --db /data/loci.sqlite --elastic-url http://127.0.0.1:9200 --index cmp-build
+loci write-bench --docs docs.jsonl --queries queries.jsonl --model-cache models --loci-url http://127.0.0.1:7707 \
+  --elastic-url http://127.0.0.1:9200 --index cmpv --base 10000,100000 --batches 1,100,1000 --rounds 5 --sustain-seconds 60 --out out
+```
 
 The multi-hop run builds the links once, captures Elasticsearch's first-round lists, and scores the frozen route plan on the held-out queries:
 

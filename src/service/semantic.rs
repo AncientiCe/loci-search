@@ -16,7 +16,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard,
         atomic::{AtomicBool, Ordering},
     },
     time::Instant,
@@ -104,7 +104,9 @@ struct Projection {
     db: PathBuf,
     generation: u64,
     passages: usize,
-    readers: Mutex<Vec<Engine>>,
+    /// One engine shared by every search of this build. It loads the vectors, graphs and
+    /// lexical index once; preparing a strategy takes it mutably, searching does not.
+    engine: RwLock<Option<Engine>>,
     /// Whether the title links that route scoring follows are saved beside `db`. The first
     /// routed search builds them; they cover only this projection's eligible passages.
     links: Mutex<bool>,
@@ -162,6 +164,39 @@ impl Projection {
             *cached = Some((snapshot.generation, overlay.clone()));
         }
         Ok(Some(overlay))
+    }
+
+    /// The shared engine, prepared for `strategy` under `config`. Only the first search that
+    /// needs a structure opens or prepares; the rest search side by side.
+    fn engine(
+        &self,
+        strategy: Strategy,
+        config: &SearchConfig,
+    ) -> Result<RwLockReadGuard<'_, Option<Engine>>> {
+        let read = || {
+            self.engine
+                .read()
+                .map_err(|_| anyhow::anyhow!("search engine lock unavailable"))
+        };
+        {
+            let engine = read()?;
+            if engine.as_ref().is_some_and(|e| e.ready(strategy, config)) {
+                return Ok(engine);
+            }
+        }
+        {
+            let mut engine = self
+                .engine
+                .write()
+                .map_err(|_| anyhow::anyhow!("search engine lock unavailable"))?;
+            if engine.is_none() {
+                *engine = Some(Engine::open(&self.db)?);
+            }
+            if let Some(engine) = engine.as_mut() {
+                engine.prepare(strategy, config)?;
+            }
+        }
+        read()
     }
 
     /// A rebuild pays off once fresh passages pass 1,000 or 5% of the build.
@@ -333,7 +368,11 @@ impl RegionalService {
                 drop(snapshot);
                 let mut engine = Engine::open(&built.db)?;
                 engine.prepare(Strategy::Hybrid, &SearchConfig::hybrid(10))?;
-                lock(&built.readers)?.push(engine);
+                *built
+                    .engine
+                    .write()
+                    .map_err(|_| anyhow::anyhow!("search engine lock unavailable"))? =
+                    Some(engine);
                 let mut entry = lock(&slot.projection)?;
                 if entry
                     .as_ref()
@@ -504,12 +543,8 @@ impl RegionalService {
                 *built = true;
             }
         }
-        let idle = lock(&projection.readers)?.pop();
-        let mut engine = match idle {
-            Some(e) => e,
-            None => Engine::open(&projection.db)?,
-        };
-        engine.prepare(strategy, &config)?;
+        let engine = projection.engine(strategy, &config)?;
+        let engine = engine.as_ref().context("search engine missing after prepare")?;
         let engine_ms = lap(&mut clock);
         let result = match &overlay {
             Some(overlay) => engine.search_overlay(&query, strategy, &config, overlay)?,
@@ -517,10 +552,6 @@ impl RegionalService {
         };
         let search_ms = lap(&mut clock);
         let mut response = serde_json::to_value(result)?;
-        let mut pool = lock(&projection.readers)?;
-        if pool.len() < 2 {
-            pool.push(engine);
-        }
         response["generation"] = json!(snapshot.generation);
         // Server time per phase: projection (cache lookup, overlay or build), waiting for and
         // running the query encoder, taking a reader (open + prepare), and the search itself.
@@ -620,7 +651,7 @@ fn project(
         db,
         generation: snapshot.generation,
         passages: count,
-        readers: Mutex::default(),
+        engine: RwLock::default(),
         links: Mutex::default(),
         overlay: Mutex::default(),
     }))

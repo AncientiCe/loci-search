@@ -768,15 +768,10 @@ impl Engine {
         Ok(())
     }
 
-    /// Search through a shared engine after [`Engine::prepare`] ran for this strategy and config.
-    pub fn search_prepared(
-        &self,
-        query: &Query,
-        strategy: Strategy,
-        config: &SearchConfig,
-    ) -> Result<SearchResult> {
-        config.validate()?;
-        let ready = match strategy {
+    /// Whether [`Engine::prepare`] already loaded what `strategy` needs under `config`, so a
+    /// shared engine can search without taking it mutably.
+    pub fn ready(&self, strategy: Strategy, config: &SearchConfig) -> bool {
+        let structures = match strategy {
             Strategy::Global => self.graph.is_some(),
             Strategy::Regional => {
                 self.regional.as_ref().is_some_and(|index| !index.is_lean())
@@ -785,8 +780,21 @@ impl Engine {
             Strategy::Hybrid => self.regional.is_some() && self.dense_graph.is_some(),
             _ => true,
         };
+        let walk = !((config.walk.is_some() || config.route.is_some()) && strategy.uses_rescue())
+            || self.walk_graph().is_some();
+        structures && walk
+    }
+
+    /// Search through a shared engine after [`Engine::prepare`] ran for this strategy and config.
+    pub fn search_prepared(
+        &self,
+        query: &Query,
+        strategy: Strategy,
+        config: &SearchConfig,
+    ) -> Result<SearchResult> {
+        config.validate()?;
         ensure!(
-            ready,
+            self.ready(strategy, config),
             "prepare the engine for {strategy:?} before a shared search"
         );
         let vector = self.query_vector(query)?;

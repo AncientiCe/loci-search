@@ -97,7 +97,8 @@
             ]
           },
           "mappings": {
-            "type": "object"
+            "type": "object",
+            "description": "Field name to type: keyword, text, number, integer, boolean or date, with [] or array: true for arrays. A name with * is a pattern for the fields it matches; a field's own entry wins, then the longest pattern."
           },
           "stream": {
             "type": "object",

@@ -43,7 +43,7 @@ pub(super) fn initialize(db: &Connection) -> Result<()> {
             .collect::<rusqlite::Result<_>>()?;
         for (index, settings) in indexes {
             let settings: Value = serde_json::from_str(&settings)?;
-            if mapped(&settings).is_empty() {
+            if !has_mappings(&settings) {
                 continue;
             }
             let mut rows = db.prepare("SELECT rowid, body FROM loci_documents WHERE idx=?1")?;
@@ -76,24 +76,26 @@ enum Kind {
     Date,
 }
 
-fn mapped(settings: &Value) -> Vec<(&str, Kind)> {
-    let Some(fields) = settings.get("mappings").and_then(Value::as_object) else {
-        return Vec::new();
-    };
-    fields
-        .iter()
-        .filter_map(|(name, declaration)| {
-            let (kind, _) = mapping::kind(declaration).ok()?;
-            let kind = match kind {
-                "keyword" | "text" => Kind::String,
-                "number" | "integer" => Kind::Number,
-                "boolean" => Kind::Boolean,
-                "date" => Kind::Date,
-                _ => return None,
-            };
-            Some((name.as_str(), kind))
-        })
-        .collect()
+fn kind(declaration: &Value) -> Option<Kind> {
+    let (kind, _) = mapping::kind(declaration).ok()?;
+    Some(match kind {
+        "keyword" | "text" => Kind::String,
+        "number" | "integer" => Kind::Number,
+        "boolean" => Kind::Boolean,
+        "date" => Kind::Date,
+        _ => return None,
+    })
+}
+
+fn mapped(settings: &Value, field: &str) -> Option<Kind> {
+    kind(mapping::declaration(settings, field)?)
+}
+
+fn has_mappings(settings: &Value) -> bool {
+    settings
+        .get("mappings")
+        .and_then(Value::as_object)
+        .is_some_and(|m| !m.is_empty())
 }
 
 /// The mapped field a filter key reads, unless the key names a document property.
@@ -102,10 +104,7 @@ fn resolve(settings: &Value, key: &str) -> Option<(String, Kind)> {
         return None;
     }
     let name = key.strip_prefix("fields.").unwrap_or(key);
-    mapped(settings)
-        .into_iter()
-        .find(|(field, _)| *field == name)
-        .map(|(field, kind)| (field.to_owned(), kind))
+    Some((name.to_owned(), mapped(settings, name)?))
 }
 
 fn seconds(value: &Value) -> Option<i64> {
@@ -159,13 +158,12 @@ fn rows(settings: &Value, body: Option<&str>) -> Result<BTreeSet<(String, Cell)>
     let Some(body) = body else {
         return Ok(rows);
     };
-    let fields = mapped(settings);
-    if fields.is_empty() {
+    if !has_mappings(settings) {
         return Ok(rows);
     }
     let document: super::Document = serde_json::from_str(body)?;
-    for (field, kind) in fields {
-        let Some(value) = document.fields.get(field) else {
+    for (field, value) in &document.fields {
+        let Some(kind) = mapped(settings, field) else {
             continue;
         };
         let values = value
@@ -456,11 +454,14 @@ mod tests {
             "open",
             "loose",
             "id",
+            "stock.a",
+            "fields.stock.b",
+            "stock",
         ];
         let field = random.pick(&fields).to_string();
         // Mostly values of the field's own type, so bounds land next to stored values.
         let own = match field.as_str() {
-            "price" | "fields.price" => 0,
+            "price" | "fields.price" | "stock.a" | "fields.stock.b" => 0,
             "when" => 1,
             "open" => 3,
             _ => 2,
@@ -552,6 +553,7 @@ mod tests {
             "tags":"keyword[]",
             "when":"date",
             "open":"boolean",
+            "stock.*":"number",
         }});
         catalog.create_index_with_settings("items", &settings)?;
         let mut random = Random(0x9E37_79B9_7F4A_7C15);
@@ -583,6 +585,12 @@ mod tests {
                 }
                 if !random.one_in(5) {
                     fields.insert("open".into(), Value::Bool(random.one_in(2)));
+                }
+                // Typed only by the `stock.*` pattern.
+                for location in ["stock.a", "stock.b"] {
+                    if !random.one_in(3) {
+                        fields.insert(location.into(), random.pick(&numbers()));
+                    }
                 }
                 if !random.one_in(2) {
                     fields.insert("loose".into(), random.pick(&words()));

@@ -66,12 +66,44 @@ pub(super) fn validate_settings(settings: &Value) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn validate_document(settings: &Value, doc: &Document) -> Result<()> {
-    let Some(fields) = settings.get("mappings").and_then(Value::as_object) else {
-        return Ok(());
+/// Whether `name` matches `pattern`, where each `*` stands for any run of characters.
+fn glob(pattern: &str, name: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap_or_default();
+    let Some(mut rest) = name.strip_prefix(first) else {
+        return false;
     };
-    for (field, declaration) in fields {
-        let Some(value) = doc.fields.get(field) else {
+    let parts: Vec<_> = parts.collect();
+    let Some((last, middle)) = parts.split_last() else {
+        return rest.is_empty();
+    };
+    for part in middle {
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+    }
+    rest.len() >= last.len() && rest.ends_with(last)
+}
+
+/// The declaration that governs `field`: its own entry in `mappings`, else the longest
+/// pattern with `*` that matches it, the first in name order among equally long ones.
+/// A pattern such as `stock.*` types fields that are created by their first write.
+pub(super) fn declaration<'a>(settings: &'a Value, field: &str) -> Option<&'a Value> {
+    let mappings = settings.get("mappings")?.as_object()?;
+    if let Some(declaration) = mappings.get(field) {
+        return Some(declaration);
+    }
+    mappings
+        .iter()
+        .filter(|(pattern, _)| pattern.contains('*') && glob(pattern, field))
+        .max_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then_with(|| b.cmp(a)))
+        .map(|(_, declaration)| declaration)
+}
+
+pub(super) fn validate_document(settings: &Value, doc: &Document) -> Result<()> {
+    for (field, value) in &doc.fields {
+        let Some(declaration) = declaration(settings, field) else {
             continue;
         };
         let (name, array) = kind(declaration)?;
@@ -98,4 +130,39 @@ pub(super) fn validate_document(settings: &Value, doc: &Document) -> Result<()> 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{declaration, glob};
+    use serde_json::json;
+
+    #[test]
+    fn patterns_match_runs_of_characters() {
+        assert!(glob("stock.*", "stock.berlin"));
+        assert!(glob("stock.*", "stock."));
+        assert!(!glob("stock.*", "stock"));
+        assert!(glob("*.price", "eu.price"));
+        assert!(glob("a*b*c", "abc"));
+        assert!(glob("a*b*c", "a-b-b-c"));
+        assert!(!glob("a*b*c", "acb"));
+        assert!(!glob("ab*ba", "aba"));
+        assert!(glob("*", ""));
+    }
+
+    #[test]
+    fn a_field_takes_its_own_mapping_then_the_longest_pattern() {
+        let settings = json!({"mappings":{
+            "stock.berlin":"keyword",
+            "stock.*":"integer",
+            "*":"text",
+            "s*":"boolean",
+        }});
+        let kind = |field| declaration(&settings, field).cloned();
+        assert_eq!(kind("stock.berlin"), Some(json!("keyword")));
+        assert_eq!(kind("stock.paris"), Some(json!("integer")));
+        assert_eq!(kind("size"), Some(json!("boolean")));
+        assert_eq!(kind("title"), Some(json!("text")));
+        assert_eq!(declaration(&json!({}), "title"), None);
+    }
 }

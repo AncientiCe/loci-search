@@ -1,6 +1,6 @@
 use anyhow::Result;
 use loci_search::store::{
-    Catalog, Document, EncodedPassage, Mutation, PreparedDocument, SearchRequest,
+    Catalog, Document, EncodedPassage, Mutation, PreparedDocument, SearchPage, SearchRequest,
 };
 use loci_search::{Embedding, Normalization};
 use serde_json::{Value, json};
@@ -193,6 +193,65 @@ fn retrieval_combines_identifiers_synonyms_fuzzy_and_highlights() -> Result<()> 
     );
     assert_eq!(s.suggest("recha", 3, &[])?, vec!["rechargeable"]);
     assert!(s.suggest("aqu", 3, &[])?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_pattern_mapping_types_fields_created_by_their_first_write() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("catalog.sqlite");
+    let catalog = Catalog::open(&path)?;
+    let settings = json!({"mappings":{"stock.*":"integer","stock.note":"keyword"}});
+    catalog.create_index_with_settings("shop", &settings)?;
+    catalog.bulk(
+        "shop",
+        &[
+            doc(
+                "chair",
+                "1",
+                "chair",
+                json!({"stock.berlin":0,"stock.paris":4}),
+                &[],
+            ),
+            doc(
+                "desk",
+                "1",
+                "desk",
+                json!({"stock.berlin":7,"stock.note":"low"}),
+                &[],
+            ),
+            doc("lamp", "1", "lamp", json!({"stock.berlin":2}), &[]),
+        ],
+    )?;
+    for wrong in [json!({"stock.rome":"many"}), json!({"stock.rome":1.5})] {
+        assert!(
+            catalog
+                .bulk("shop", &[doc("stool", "1", "stool", wrong, &[])])
+                .is_err()
+        );
+    }
+    let ids = |page: SearchPage| -> Vec<String> { page.hits.into_iter().map(|d| d.id).collect() };
+    let s = catalog.snapshot("shop")?;
+    let in_berlin = s.search(
+        &request(json!({
+            "filter":{"op":"range","field":"stock.berlin","gte":1},
+            "sort":[{"field":"stock.berlin","direction":"desc"}],
+        })),
+        &[],
+    )?;
+    assert_eq!(ids(in_berlin), ["desk", "lamp"]);
+    let noted = s.search(
+        &request(json!({"filter":{"op":"eq","field":"stock.note","value":"low"}})),
+        &[],
+    )?;
+    assert_eq!(ids(noted), ["desk"]);
+    // The pattern's typed rows are what the filters read.
+    let rows: i64 = rusqlite::Connection::open(&path)?.query_row(
+        "SELECT count(*) FROM loci_field_numbers WHERE field LIKE 'stock.%'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(rows, 4);
     Ok(())
 }
 

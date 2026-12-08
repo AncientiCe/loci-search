@@ -228,7 +228,7 @@ fn compare(a: &Value, b: &Value) -> Option<Ordering> {
 
 fn mapped_date(settings: &Value, key: &str) -> bool {
     let key = key.strip_prefix("fields.").unwrap_or(key);
-    let Some(def) = settings.get("mappings").and_then(|m| m.get(key)) else {
+    let Some(def) = super::mapping::declaration(settings, key) else {
         return false;
     };
     let kind = def

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Exact search reads filtered listings from typed indexes instead of decoding every document. Each write stores the values of the index's mapped `keyword`, `text`, `number`, `integer`, `boolean` and `date` fields in two keyed tables, and `eq`, `prefix` and `range` filters on those fields, alone or under `and` and `or`, select their candidates there. Every candidate is still checked against the filter, so results are unchanged. On a 100,000-document index with a mapped `keyword` and `number` field, a sorted listing for one brand took 2.1 ms instead of 107 ms, one brand in a price range 7.1 ms instead of 107 ms, and a price range matching 40% of the index 117 ms instead of 173 ms. `exists`, `not` and unmapped fields still check every readable document. Writing the 100,000 documents in batches of 10,000 took 4.5 s instead of 3.3 s. A catalog opened for the first time by this version indexes the documents it already holds.
+
 ## [0.5.1]
 
 Searches stay fast while many written documents wait for a background rebuild. On a large index under sustained writes, `loci serve` scored thousands of changed passages on every search; with 9,600 of them, a search now takes 1.5 to 2.7 ms instead of 19.7 ms, with the same results. `loci write-bench` now counts Elasticsearch's query embedding the same way as Loci's, and measured that way Loci answered searches faster during writes on a 10,000-document index: 16.8 / 23.8 ms p50 / p95 against 19.2 / 29.3 ms.

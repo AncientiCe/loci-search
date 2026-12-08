@@ -3,6 +3,7 @@
 mod changes;
 mod cursor;
 mod encoded;
+mod fields;
 mod query;
 pub use encoded::{EncodedPassage, PreparedDocument};
 mod mapping;
@@ -134,6 +135,7 @@ impl Catalog {
         changes::initialize(&db)?;
         cursor::initialize(&db)?;
         encoded::initialize(&db)?;
+        fields::initialize(&db)?;
         stream::initialize(&db)?;
         Ok(Self {
             path: path.to_owned(),
@@ -260,15 +262,26 @@ impl Catalog {
             }
         }
         let mut changed = 0;
+        let mut typed = fields::Changes::default();
         for mutation in mutations {
             changed += match mutation {
                 Mutation::Upsert { document } => {
                     mapping::validate_document(&settings, document)?;
-                    upsert(&tx, index, document)?
+                    upsert(&tx, index, &settings, &mut typed, document)?
                 }
                 Mutation::Delete { id } => {
                     ensure!(!id.trim().is_empty(), "empty document ID");
                     tx.execute("DELETE FROM loci_fts WHERE rowid=(SELECT rowid FROM loci_documents WHERE idx=?1 AND id=?2)", params![index,id])?;
+                    let stored: Option<(i64, String)> = tx
+                        .query_row(
+                            "SELECT rowid, body FROM loci_documents WHERE idx=?1 AND id=?2",
+                            params![index, id],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?;
+                    if let Some((rowid, body)) = stored {
+                        typed.record(&settings, rowid, Some(&body), None)?;
+                    }
                     tx.execute(
                         "DELETE FROM loci_documents WHERE idx=?1 AND id=?2",
                         params![index, id],
@@ -276,6 +289,7 @@ impl Catalog {
                 }
             };
         }
+        typed.apply(&tx, index)?;
         stream::sync(&tx, index, mutations)?;
         if let Some((codec, docs)) = prepared {
             encoded::save(&tx, index, codec, docs)?;
@@ -336,7 +350,13 @@ impl Catalog {
     }
 }
 
-fn upsert(db: &Connection, index: &str, document: &Document) -> Result<usize> {
+fn upsert(
+    db: &Connection,
+    index: &str,
+    settings: &Value,
+    typed: &mut fields::Changes,
+    document: &Document,
+) -> Result<usize> {
     ensure!(
         !document.id.trim().is_empty() && !document.revision.trim().is_empty(),
         "document requires an ID and revision"
@@ -356,11 +376,11 @@ fn upsert(db: &Connection, index: &str, document: &Document) -> Result<usize> {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    if let Some((revision, previous)) = existing {
-        if previous == body {
+    if let Some((revision, previous)) = &existing {
+        if *previous == body {
             return Ok(0);
         }
-        if revision == document.revision {
+        if *revision == document.revision {
             bail!(
                 "document {} has conflicting content for revision {}",
                 document.id,
@@ -379,6 +399,8 @@ fn upsert(db: &Connection, index: &str, document: &Document) -> Result<usize> {
         |r| r.get(0),
     )?;
     db.execute("DELETE FROM loci_fts WHERE rowid=?1", [rowid])?;
+    let previous = existing.as_ref().map(|(_, body)| body.as_str());
+    typed.record(settings, rowid, previous, Some(&body))?;
     let mut identifiers = document.id.clone();
     if let Some(sku) = document.fields.get("sku").and_then(Value::as_str) {
         identifiers.push(' ');

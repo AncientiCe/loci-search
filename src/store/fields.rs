@@ -1,0 +1,790 @@
+//! Typed copies of mapped fields, so filters on them select candidate rows from an index
+//! instead of decoding every document's JSON.
+//!
+//! The index only narrows: every candidate is still checked by [`Filter::matches`], so a
+//! filter returns the same documents with or without it. Each lookup must therefore
+//! return a superset of the true matches. Numbers are stored as `f64` and dates as whole
+//! seconds; both conversions are monotone, so a bound converted the same way never
+//! excludes a value that satisfies the exact comparison. Date strings are also stored as
+//! text, for equality with the original string and for prefixes.
+use super::mapping;
+use super::query::Filter;
+use anyhow::Result;
+use rusqlite::types::Value as Sql;
+use rusqlite::{Connection, params};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(super) fn initialize(db: &Connection) -> Result<()> {
+    db.execute_batch("BEGIN IMMEDIATE")?;
+    let result = (|| {
+        let exists: bool = db.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='loci_field_numbers'",
+            [],
+            |r| r.get(0),
+        )?;
+        if exists {
+            return Ok(());
+        }
+        db.execute_batch(
+            "CREATE TABLE loci_field_numbers (
+                 idx TEXT NOT NULL, field TEXT NOT NULL, value REAL NOT NULL, doc INTEGER NOT NULL,
+                 PRIMARY KEY(idx, field, value, doc)
+             ) WITHOUT ROWID;
+             CREATE TABLE loci_field_strings (
+                 idx TEXT NOT NULL, field TEXT NOT NULL, value TEXT NOT NULL, doc INTEGER NOT NULL,
+                 PRIMARY KEY(idx, field, value, doc)
+             ) WITHOUT ROWID;",
+        )?;
+        // A catalog written before these tables existed: index what it already holds.
+        let mut indexes = db.prepare("SELECT name, settings FROM loci_indexes")?;
+        let indexes: Vec<(String, String)> = indexes
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (index, settings) in indexes {
+            let settings: Value = serde_json::from_str(&settings)?;
+            if mapped(&settings).is_empty() {
+                continue;
+            }
+            let mut rows = db.prepare("SELECT rowid, body FROM loci_documents WHERE idx=?1")?;
+            let rows: Vec<(i64, String)> = rows
+                .query_map([&index], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut changes = Changes::default();
+            for (rowid, body) in rows {
+                changes.record(&settings, rowid, None, Some(&body))?;
+            }
+            changes.apply(db, &index)?;
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => db.execute_batch("COMMIT")?,
+        Err(error) => {
+            db.execute_batch("ROLLBACK")?;
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    String,
+    Number,
+    Boolean,
+    Date,
+}
+
+fn mapped(settings: &Value) -> Vec<(&str, Kind)> {
+    let Some(fields) = settings.get("mappings").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    fields
+        .iter()
+        .filter_map(|(name, declaration)| {
+            let (kind, _) = mapping::kind(declaration).ok()?;
+            let kind = match kind {
+                "keyword" | "text" => Kind::String,
+                "number" | "integer" => Kind::Number,
+                "boolean" => Kind::Boolean,
+                "date" => Kind::Date,
+                _ => return None,
+            };
+            Some((name.as_str(), kind))
+        })
+        .collect()
+}
+
+/// The mapped field a filter key reads, unless the key names a document property.
+fn resolve(settings: &Value, key: &str) -> Option<(String, Kind)> {
+    if matches!(key, "id" | "revision" | "text") {
+        return None;
+    }
+    let name = key.strip_prefix("fields.").unwrap_or(key);
+    mapped(settings)
+        .into_iter()
+        .find(|(field, _)| *field == name)
+        .map(|(field, kind)| (field.to_owned(), kind))
+}
+
+fn seconds(value: &Value) -> Option<i64> {
+    if let Some(s) = value.as_str() {
+        return s.parse::<jiff::Timestamp>().ok().map(|t| t.as_second());
+    }
+    jiff::Timestamp::from_second(value.as_i64()?)
+        .ok()
+        .map(|t| t.as_second())
+}
+
+/// The number a value of a mapped field is stored and looked up as.
+fn number(kind: Kind, value: &Value) -> Option<f64> {
+    let number = match kind {
+        Kind::Number => value.as_f64(),
+        Kind::Boolean => value.as_bool().map(f64::from),
+        Kind::Date => seconds(value).map(|s| s as f64),
+        Kind::String => None,
+    }?;
+    // SQLite treats -0.0 and 0.0 as one key; one bit pattern keeps row sets in step.
+    Some(if number == 0.0 { 0.0 } else { number })
+}
+
+/// One stored value. A number is kept as bits that sort in numeric order, so rows can be
+/// deduplicated and written in the order of the table's key.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Cell {
+    Number(u64),
+    Text(String),
+}
+
+fn sortable(number: f64) -> u64 {
+    let bits = number.to_bits();
+    if bits >> 63 == 1 {
+        !bits
+    } else {
+        bits | 1 << 63
+    }
+}
+
+fn unsortable(key: u64) -> f64 {
+    f64::from_bits(if key >> 63 == 1 {
+        key & !(1 << 63)
+    } else {
+        !key
+    })
+}
+
+fn rows(settings: &Value, body: Option<&str>) -> Result<BTreeSet<(String, Cell)>> {
+    let mut rows = BTreeSet::new();
+    let Some(body) = body else {
+        return Ok(rows);
+    };
+    let fields = mapped(settings);
+    if fields.is_empty() {
+        return Ok(rows);
+    }
+    let document: super::Document = serde_json::from_str(body)?;
+    for (field, kind) in fields {
+        let Some(value) = document.fields.get(field) else {
+            continue;
+        };
+        let values = value
+            .as_array()
+            .map_or(std::slice::from_ref(value), Vec::as_slice);
+        for value in values {
+            if let Some(n) = number(kind, value) {
+                rows.insert((field.to_owned(), Cell::Number(sortable(n))));
+            }
+            if let Some(text) = value.as_str()
+                && matches!(kind, Kind::String | Kind::Date)
+            {
+                rows.insert((field.to_owned(), Cell::Text(text.to_owned())));
+            }
+        }
+    }
+    Ok(rows)
+}
+
+/// The typed rows one write batch adds and removes. Rows are applied together in key
+/// order: written one document at a time they land all over the table, which cost more
+/// than the document writes themselves.
+#[derive(Default)]
+pub(super) struct Changes(BTreeMap<(String, Cell, i64), bool>);
+
+impl Changes {
+    /// Record that document `rowid` went from its `old` body to its `new` one; `None`
+    /// stands for an absent document. Only values that changed become row changes.
+    pub(super) fn record(
+        &mut self,
+        settings: &Value,
+        rowid: i64,
+        old: Option<&str>,
+        new: Option<&str>,
+    ) -> Result<()> {
+        let old = rows(settings, old)?;
+        let new = rows(settings, new)?;
+        let removed = old.difference(&new).map(|row| (row, false));
+        let added = new.difference(&old).map(|row| (row, true));
+        for ((field, cell), insert) in removed.chain(added) {
+            // A later write of the same document decides the row's final state.
+            self.0.insert((field.clone(), cell.clone(), rowid), insert);
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply(self, db: &Connection, index: &str) -> Result<()> {
+        for ((field, cell, rowid), insert) in self.0 {
+            let (table, value) = match cell {
+                Cell::Number(key) => ("loci_field_numbers", Sql::Real(unsortable(key))),
+                Cell::Text(text) => ("loci_field_strings", Sql::Text(text)),
+            };
+            let sql = if insert {
+                format!("INSERT OR IGNORE INTO {table}(idx,field,value,doc) VALUES(?1,?2,?3,?4)")
+            } else {
+                format!("DELETE FROM {table} WHERE idx=?1 AND field=?2 AND value=?3 AND doc=?4")
+            };
+            db.prepare_cached(&sql)?
+                .execute(params![index, field, value, rowid])?;
+        }
+        Ok(())
+    }
+}
+
+/// SQLite applies compound operators left to right, so each operand gets its own scope.
+fn nested(sql: String) -> String {
+    format!("SELECT doc FROM ({sql})")
+}
+
+/// The smallest string greater than every string that starts with `prefix`, if any.
+fn after_prefix(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(last) = chars.pop() {
+        let mut next = u32::from(last) + 1;
+        if next == 0xD800 {
+            next = 0xE000;
+        }
+        if let Some(c) = char::from_u32(next) {
+            chars.push(c);
+            return Some(chars.into_iter().collect());
+        }
+    }
+    None
+}
+
+/// A SQL query selecting `doc` row IDs that include every document `filter` matches, or
+/// `None` when the filter needs a field the index does not hold. Parameters are numbered
+/// from `params.len() + 1`; `?1` must be the index name.
+pub(super) fn candidates(
+    filter: &Filter,
+    settings: &Value,
+    params: &mut Vec<Sql>,
+) -> Option<String> {
+    let start = params.len();
+    let sql = lookup(filter, settings, params);
+    if sql.as_deref().is_none_or(|sql| sql == NONE) {
+        // A branch that binds nothing keeps later parameter numbers in step.
+        params.truncate(start);
+    }
+    sql
+}
+
+const NONE: &str = "SELECT doc FROM loci_field_numbers WHERE 0";
+
+fn numbers(name: &str) -> String {
+    format!("SELECT doc FROM loci_field_numbers WHERE idx=?1 AND field={name}")
+}
+
+fn strings(name: &str) -> String {
+    format!("SELECT doc FROM loci_field_strings WHERE idx=?1 AND field={name}")
+}
+
+fn lookup(filter: &Filter, settings: &Value, params: &mut Vec<Sql>) -> Option<String> {
+    let mut bind = |value: Sql| {
+        params.push(value);
+        format!("?{}", params.len())
+    };
+    match filter {
+        Filter::Eq { field, value } => {
+            let (name, kind) = resolve(settings, field)?;
+            let name = bind(Sql::Text(name));
+            let mut options = Vec::new();
+            if let Some(text) = value.as_str()
+                && matches!(kind, Kind::String | Kind::Date)
+            {
+                let text = bind(Sql::Text(text.into()));
+                options.push(format!("{} AND value={text}", strings(&name)));
+            }
+            if let Some(n) = number(kind, value) {
+                let n = bind(Sql::Real(n));
+                options.push(format!("{} AND value={n}", numbers(&name)));
+            }
+            Some(if options.is_empty() {
+                NONE.into()
+            } else {
+                options.join(" UNION ")
+            })
+        }
+        // Most documents carry most fields, so reading every candidate by row ID would cost
+        // more than the scan it replaces.
+        Filter::Exists { .. } => None,
+        Filter::Prefix { field, value } => {
+            let (name, kind) = resolve(settings, field)?;
+            if !matches!(kind, Kind::String | Kind::Date) {
+                // Numbers and booleans never start with a prefix.
+                return Some(NONE.into());
+            }
+            let name = bind(Sql::Text(name));
+            let low = bind(Sql::Text(value.clone()));
+            let mut sql = format!("{} AND value>={low}", strings(&name));
+            if let Some(high) = after_prefix(value) {
+                sql.push_str(&format!(" AND value<{}", bind(Sql::Text(high))));
+            }
+            Some(sql)
+        }
+        Filter::Range {
+            field,
+            gt,
+            gte,
+            lt,
+            lte,
+        } => {
+            let (name, kind) = resolve(settings, field)?;
+            if kind == Kind::Boolean {
+                // Range filters compare numbers and strings only.
+                return Some(NONE.into());
+            }
+            let name = bind(Sql::Text(name));
+            let mut sql = if kind == Kind::String {
+                strings(&name)
+            } else {
+                numbers(&name)
+            };
+            for (bound, operator) in [(gt, ">="), (gte, ">="), (lt, "<="), (lte, "<=")] {
+                let Some(bound) = bound else { continue };
+                let value = match kind {
+                    Kind::String => bound.as_str().map(|s| Sql::Text(s.into())),
+                    _ => number(kind, bound).map(Sql::Real),
+                };
+                let Some(value) = value else {
+                    return Some(NONE.into());
+                };
+                sql.push_str(&format!(" AND value{operator}{}", bind(value)));
+            }
+            Some(sql)
+        }
+        Filter::And { filters } => {
+            let parts: Vec<_> = filters
+                .iter()
+                .filter_map(|f| candidates(f, settings, params))
+                .map(nested)
+                .collect();
+            (!parts.is_empty()).then(|| parts.join(" INTERSECT "))
+        }
+        Filter::Or { filters } => {
+            let parts = filters
+                .iter()
+                .map(|f| candidates(f, settings, params).map(nested))
+                .collect::<Option<Vec<_>>>()?;
+            Some(if parts.is_empty() {
+                NONE.into()
+            } else {
+                parts.join(" UNION ")
+            })
+        }
+        Filter::Not { .. } => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cell, after_prefix, rows};
+    use crate::store::{Catalog, Document, Filter, Mutation};
+    use serde_json::{Value, json};
+    use std::collections::BTreeSet;
+
+    struct Random(u64);
+
+    impl Random {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn one_in(&mut self, n: u64) -> bool {
+            self.next().is_multiple_of(n)
+        }
+
+        fn pick<T: Clone>(&mut self, items: &[T]) -> T {
+            items[(self.next() % items.len() as u64) as usize].clone()
+        }
+    }
+
+    fn numbers() -> Vec<Value> {
+        vec![
+            json!(0),
+            json!(-0.0),
+            json!(1),
+            json!(-1),
+            json!(0.5),
+            json!(2.0),
+            json!(9007199254740993u64),
+            json!(9007199254740992u64),
+            json!(u64::MAX),
+            json!(i64::MIN),
+            json!(1e300),
+        ]
+    }
+
+    fn dates() -> Vec<Value> {
+        vec![
+            json!(0),
+            json!(1),
+            json!(-1),
+            json!("1970-01-01T00:00:00Z"),
+            json!("1970-01-01T00:00:00.5Z"),
+            json!("1969-12-31T23:59:59.5Z"),
+            json!("2026-12-08T10:00:00+02:00"),
+            json!(1_796_724_000),
+        ]
+    }
+
+    fn words() -> Vec<Value> {
+        [
+            "",
+            "a",
+            "ab",
+            "abc",
+            "b",
+            "B",
+            "é",
+            "\u{10FFFF}",
+            "a\u{10FFFF}",
+        ]
+        .into_iter()
+        .map(Value::from)
+        .collect()
+    }
+
+    fn filter(random: &mut Random, depth: u32) -> Filter {
+        let fields = [
+            "price",
+            "fields.price",
+            "tags",
+            "when",
+            "open",
+            "loose",
+            "id",
+        ];
+        let field = random.pick(&fields).to_string();
+        // Mostly values of the field's own type, so bounds land next to stored values.
+        let own = match field.as_str() {
+            "price" | "fields.price" => 0,
+            "when" => 1,
+            "open" => 3,
+            _ => 2,
+        };
+        let any = |random: &mut Random| match if random.one_in(4) {
+            random.next() % 4
+        } else {
+            own
+        } {
+            0 => random.pick(&numbers()),
+            1 => random.pick(&dates()),
+            2 => random.pick(&words()),
+            _ => Value::Bool(random.one_in(2)),
+        };
+        let bound = |random: &mut Random| (random.one_in(2)).then(|| any(random));
+        match random.next() % if depth == 0 { 4 } else { 7 } {
+            0 => Filter::Eq {
+                value: any(random),
+                field,
+            },
+            1 => Filter::Exists { field },
+            2 => Filter::Prefix {
+                value: random.pick(&words()).as_str().unwrap().to_owned(),
+                field,
+            },
+            3 => Filter::Range {
+                field,
+                gt: bound(random),
+                gte: bound(random),
+                lt: bound(random),
+                lte: bound(random),
+            },
+            4 => Filter::And {
+                filters: (0..random.next() % 3)
+                    .map(|_| filter(random, depth - 1))
+                    .collect(),
+            },
+            5 => Filter::Or {
+                filters: (0..random.next() % 3)
+                    .map(|_| filter(random, depth - 1))
+                    .collect(),
+            },
+            _ => Filter::Not {
+                filter: Box::new(filter(random, depth - 1)),
+            },
+        }
+    }
+
+    type Rows = BTreeSet<(i64, String, Cell)>;
+
+    /// Every typed row the catalog holds.
+    fn stored(path: &std::path::Path) -> anyhow::Result<Rows> {
+        let db = rusqlite::Connection::open(path)?;
+        let mut rows = Rows::new();
+        let mut numbers = db.prepare("SELECT doc, field, value FROM loci_field_numbers")?;
+        for row in numbers.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, f64>(2)?)))? {
+            let (doc, field, value) = row?;
+            rows.insert((doc, field, Cell::Number(super::sortable(value))));
+        }
+        let mut strings = db.prepare("SELECT doc, field, value FROM loci_field_strings")?;
+        for row in strings.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))? {
+            let (doc, field, value) = row?;
+            rows.insert((doc, field, Cell::Text(value)));
+        }
+        Ok(rows)
+    }
+
+    /// The typed rows the current documents call for.
+    fn rebuilt(path: &std::path::Path, settings: &Value) -> anyhow::Result<Rows> {
+        let db = rusqlite::Connection::open(path)?;
+        let mut documents = db.prepare("SELECT rowid, body FROM loci_documents")?;
+        let mut expected = Rows::new();
+        for row in documents.query_map([], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))? {
+            let (doc, body) = row?;
+            for (field, cell) in rows(settings, Some(&body))? {
+                expected.insert((doc, field, cell));
+            }
+        }
+        Ok(expected)
+    }
+
+    #[test]
+    fn indexed_filters_return_what_a_full_scan_returns() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("catalog.sqlite");
+        let catalog = Catalog::open(&path)?;
+        let settings = json!({"mappings":{
+            "price":"number",
+            "tags":"keyword[]",
+            "when":"date",
+            "open":"boolean",
+        }});
+        catalog.create_index_with_settings("items", &settings)?;
+        let mut random = Random(0x9E37_79B9_7F4A_7C15);
+        // The second round rewrites a third of the documents and deletes a tenth, so rows
+        // are diffed against an earlier body instead of written fresh.
+        for round in 1..=2 {
+            let mut mutations = Vec::new();
+            for n in 0..300 {
+                let id = format!("d{n:03}");
+                if round == 2 && random.one_in(10) {
+                    mutations.push(Mutation::Delete { id });
+                    continue;
+                }
+                if round == 2 && !random.one_in(3) {
+                    continue;
+                }
+                let mut fields = serde_json::Map::new();
+                if !random.one_in(5) {
+                    fields.insert("price".into(), random.pick(&numbers()));
+                }
+                if !random.one_in(5) {
+                    let tags = (0..random.next() % 3)
+                        .map(|_| random.pick(&words()))
+                        .collect();
+                    fields.insert("tags".into(), Value::Array(tags));
+                }
+                if !random.one_in(5) {
+                    fields.insert("when".into(), random.pick(&dates()));
+                }
+                if !random.one_in(5) {
+                    fields.insert("open".into(), Value::Bool(random.one_in(2)));
+                }
+                if !random.one_in(2) {
+                    fields.insert("loose".into(), random.pick(&words()));
+                }
+                mutations.push(Mutation::Upsert {
+                    document: Document {
+                        id,
+                        revision: round.to_string(),
+                        text: String::new(),
+                        fields: fields.into_iter().collect(),
+                        readers: Vec::new(),
+                        embed: true,
+                    },
+                });
+            }
+            catalog.bulk("items", &mutations)?;
+            assert_eq!(stored(&path)?, rebuilt(&path, &settings)?);
+            let snapshot = catalog.snapshot("items")?;
+            for _ in 0..2000 {
+                let filter = filter(&mut random, 2);
+                let indexed: Vec<_> = snapshot
+                    .eligible(Some(&filter), &[])?
+                    .into_iter()
+                    .map(|d| d.id)
+                    .collect();
+                let mut scanned = Vec::new();
+                snapshot.visit_documents(&[], |d| {
+                    if filter.matches(&d, &settings) {
+                        scanned.push(d.id);
+                    }
+                    Ok(())
+                })?;
+                assert_eq!(indexed, scanned, "{}", serde_json::to_string(&filter)?);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn candidates_hold_only_matching_rows_for_indexable_filters() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("catalog.sqlite");
+        let catalog = Catalog::open(&path)?;
+        let settings = json!({"mappings":{"price":"integer","tags":"keyword[]"}});
+        catalog.create_index_with_settings("items", &settings)?;
+        let rows = [
+            json!({"price":1,"tags":["a"]}),
+            json!({"price":5,"tags":["a","b"]}),
+            json!({"price":9,"tags":[]}),
+            json!({"tags":["b"]}),
+        ];
+        let mutations: Vec<_> = rows
+            .into_iter()
+            .enumerate()
+            .map(|(n, fields)| Mutation::Upsert {
+                document: Document {
+                    id: format!("d{n}"),
+                    revision: "1".into(),
+                    text: String::new(),
+                    fields: serde_json::from_value(fields).unwrap(),
+                    readers: Vec::new(),
+                    embed: true,
+                },
+            })
+            .collect();
+        catalog.bulk("items", &mutations)?;
+        let db = rusqlite::Connection::open(&path)?;
+        let count = |filter: Value| -> anyhow::Result<Option<i64>> {
+            let filter: Filter = serde_json::from_value(filter)?;
+            let mut params = vec![rusqlite::types::Value::Text("items".into())];
+            let Some(sql) = super::candidates(&filter, &settings, &mut params) else {
+                return Ok(None);
+            };
+            let sql = format!("SELECT count(DISTINCT doc) FROM ({sql})");
+            Ok(Some(db.query_row(
+                &sql,
+                rusqlite::params_from_iter(params),
+                |r| r.get(0),
+            )?))
+        };
+        let tag = |t: &str| json!({"op":"eq","field":"tags","value":t});
+        let cheap = json!({"op":"range","field":"price","gte":2,"lte":9});
+        assert_eq!(count(tag("a"))?, Some(2));
+        assert_eq!(count(cheap.clone())?, Some(2));
+        assert_eq!(count(json!({"op":"exists","field":"price"}))?, None);
+        assert_eq!(
+            count(json!({"op":"prefix","field":"tags","value":"b"}))?,
+            Some(2)
+        );
+        assert_eq!(
+            count(json!({"op":"and","filters":[tag("a"), cheap.clone()]}))?,
+            Some(1)
+        );
+        assert_eq!(
+            count(
+                json!({"op":"or","filters":[tag("b"), {"op":"and","filters":[tag("a"), cheap]}]})
+            )?,
+            Some(2)
+        );
+        assert_eq!(count(json!({"op":"not","filter":tag("a")}))?, None);
+        assert_eq!(count(json!({"op":"eq","field":"loose","value":"a"}))?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_batch_that_writes_a_document_twice_keeps_the_last_version() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("catalog.sqlite");
+        let catalog = Catalog::open(&path)?;
+        let settings = json!({"mappings":{"tags":"keyword[]"}});
+        catalog.create_index_with_settings("items", &settings)?;
+        let version = |id: &str, revision: &str, tags: Value| Mutation::Upsert {
+            document: Document {
+                id: id.into(),
+                revision: revision.into(),
+                text: String::new(),
+                fields: [("tags".to_owned(), tags)].into_iter().collect(),
+                readers: Vec::new(),
+                embed: true,
+            },
+        };
+        catalog.bulk(
+            "items",
+            &[
+                version("a", "1", json!(["x"])),
+                version("b", "1", json!(["x"])),
+            ],
+        )?;
+        catalog.bulk(
+            "items",
+            &[
+                version("a", "2", json!(["y"])),
+                version("a", "3", json!(["x", "z"])),
+                Mutation::Delete { id: "b".into() },
+                version("b", "2", json!(["y"])),
+            ],
+        )?;
+        assert_eq!(stored(&path)?, rebuilt(&path, &settings)?);
+        assert_eq!(stored(&path)?.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn opening_an_older_catalog_indexes_the_documents_it_holds() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("catalog.sqlite");
+        let catalog = Catalog::open(&path)?;
+        catalog.create_index_with_settings("items", &json!({"mappings":{"sku":"keyword"}}))?;
+        let document = Document {
+            id: "a".into(),
+            revision: "1".into(),
+            text: String::new(),
+            fields: [("sku".to_owned(), json!("X-1"))].into_iter().collect(),
+            readers: Vec::new(),
+            embed: true,
+        };
+        catalog.bulk("items", &[Mutation::Upsert { document }])?;
+        rusqlite::Connection::open(&path)?
+            .execute_batch("DROP TABLE loci_field_numbers; DROP TABLE loci_field_strings;")?;
+        let catalog = Catalog::open(&path)?;
+        let rows: i64 = rusqlite::Connection::open(&path)?.query_row(
+            "SELECT count(*) FROM loci_field_strings WHERE value='X-1'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(rows, 1);
+        let filter = Filter::Eq {
+            field: "sku".into(),
+            value: json!("X-1"),
+        };
+        let found = catalog.snapshot("items")?.eligible(Some(&filter), &[])?;
+        assert_eq!(found.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn sortable_numbers_keep_numeric_order_and_round_trip() {
+        let numbers = [
+            f64::MIN,
+            -1e300,
+            -2.0,
+            -0.5,
+            0.0,
+            1e-300,
+            0.5,
+            2.0,
+            f64::MAX,
+        ];
+        for pair in numbers.windows(2) {
+            assert!(super::sortable(pair[0]) < super::sortable(pair[1]));
+        }
+        for n in numbers {
+            assert_eq!(super::unsortable(super::sortable(n)).to_bits(), n.to_bits());
+        }
+    }
+
+    #[test]
+    fn the_prefix_bound_follows_every_extension() {
+        assert_eq!(after_prefix("ab").as_deref(), Some("ac"));
+        assert_eq!(after_prefix("a\u{10FFFF}").as_deref(), Some("b"));
+        assert_eq!(after_prefix("\u{D7FF}").as_deref(), Some("\u{E000}"));
+        assert_eq!(after_prefix(""), None);
+        assert_eq!(after_prefix("\u{10FFFF}"), None);
+    }
+}

@@ -2,7 +2,7 @@ use super::{Document, StreamPolicy, stream};
 use anyhow::{Result, bail, ensure};
 use serde_json::Value;
 
-fn kind(declaration: &Value) -> Result<(&str, bool)> {
+pub(super) fn kind(declaration: &Value) -> Result<(&str, bool)> {
     let (raw, array) = if let Some(name) = declaration.as_str() {
         (name, false)
     } else {

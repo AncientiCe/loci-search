@@ -197,6 +197,41 @@ fn retrieval_combines_identifiers_synonyms_fuzzy_and_highlights() -> Result<()> 
 }
 
 #[test]
+fn an_identifier_the_keyword_terms_miss_is_still_found_exactly() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let catalog = Catalog::open(dir.path().join("catalog.sqlite"))?;
+    catalog.create_index("shop")?;
+    catalog.bulk(
+        "shop",
+        &[
+            // Full-text search folds the combining accent into one token, "ex", while query
+            // terms split the text into "e" and "x", which no document holds.
+            doc("E\u{301}X", "1", "accented code", json!({}), &[]),
+            doc("tool", "1", "compiler", json!({"sku":"Q\u{301}Z"}), &[]),
+            // An array sku compares as its JSON text, which no token phrase can find.
+            doc("kit", "1", "set", json!({"sku":["x1"]}), &[]),
+            doc(
+                "hidden",
+                "1",
+                "secret",
+                json!({"sku":"W\u{301}V"}),
+                &["other"],
+            ),
+        ],
+    )?;
+    let s = catalog.snapshot("shop")?;
+    let first = |text: &str| -> Result<Vec<String>> {
+        let page = s.search(&request(json!({"text": text})), &[])?;
+        Ok(page.hits.into_iter().map(|d| d.id).take(1).collect())
+    };
+    assert_eq!(first("e\u{301}x")?, vec!["E\u{301}X"]);
+    assert_eq!(first("q\u{301}z")?, vec!["tool"]);
+    assert_eq!(first("[\"x1\"]")?, vec!["kit"]);
+    assert!(first("w\u{301}v")?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn relevance_statistics_and_boosts_obey_the_read_scope() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let catalog = Catalog::open(dir.path().join("catalog"))?;

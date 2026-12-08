@@ -755,10 +755,26 @@ impl Snapshot {
             } else {
                 "SELECT rowid FROM loci_fts WHERE loci_fts MATCH ?3 AND idx=?1"
             };
+            // An ID or string sku equal to the text ignoring ASCII case tokenizes like the
+            // text, so the phrase on the identifiers column finds it without reading every
+            // document. The scan stays for text that may not form a token (it needs a cased
+            // letter or a digit, which survive diacritic folding) and for text shaped like the
+            // JSON of an array or object sku, which the column does not hold.
+            let phrase_safe = text
+                .chars()
+                .any(|c| c.is_numeric() || c.is_lowercase() || c.is_uppercase())
+                && !text.starts_with(['[', '{']);
+            let identifiers = if phrase_safe {
+                "d.rowid IN (SELECT rowid FROM loci_fts WHERE loci_fts MATCH ?5 AND idx=?1)
+                 AND +d.idx=?1"
+            } else {
+                "d.idx=?1 AND ?5 IS NOT NULL"
+            };
+            let phrase = format!("identifiers : \"{}\"", text.replace('"', "\"\""));
             let sql = format!("WITH matched AS MATERIALIZED ({full_text})
                 SELECT d.body FROM matched m JOIN loci_documents d ON d.rowid=m.rowid
                 WHERE d.idx=?1{ACCESS}
-                UNION ALL SELECT d.body FROM loci_documents d WHERE d.idx=?1{ACCESS}
+                UNION ALL SELECT d.body FROM loci_documents d WHERE {identifiers}{ACCESS}
                 AND (d.id=?4 COLLATE NOCASE OR json_extract(d.body,'$.fields.sku')=?4 COLLATE NOCASE)
                 AND NOT EXISTS(SELECT 1 FROM matched m WHERE m.rowid=d.rowid)");
             let mut stmt = self.db.prepare(&sql)?;
@@ -766,7 +782,8 @@ impl Snapshot {
                 self.index,
                 serde_json::to_string(principals)?,
                 expression,
-                text
+                text,
+                phrase
             ])?;
             while let Some(row) = rows.next()? {
                 let body: String = row.get(0)?;

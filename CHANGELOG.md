@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Exact text search no longer reads every document to find one whose ID or `sku` equals the query. It looks the text up as a phrase in the identifier column of the full-text index, which tokenizes an equal ID the same way, and still compares each candidate exactly. On a 100,000-document index a search that matched nothing took 0.1 ms instead of 46 ms, and a search for a document ID 36 ms instead of 82 ms; writes cost the same. Text without a cased letter or digit, or shaped like JSON, still reads every document.
 - Exact search reads filtered listings from typed indexes instead of decoding every document. Each write stores the values of the index's mapped `keyword`, `text`, `number`, `integer`, `boolean` and `date` fields in two keyed tables, and `eq`, `prefix` and `range` filters on those fields, alone or under `and` and `or`, select their candidates there. Every candidate is still checked against the filter, so results are unchanged. On a 100,000-document index with a mapped `keyword` and `number` field, a sorted listing for one brand took 2.1 ms instead of 107 ms, one brand in a price range 7.1 ms instead of 107 ms, and a price range matching 40% of the index 117 ms instead of 173 ms. `exists`, `not` and unmapped fields still check every readable document. Writing the 100,000 documents in batches of 10,000 took 4.5 s instead of 3.3 s. A catalog opened for the first time by this version indexes the documents it already holds.
 
 ## [0.5.1]

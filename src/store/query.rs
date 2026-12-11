@@ -1,6 +1,7 @@
 use super::{ACCESS, Document, Snapshot};
 use anyhow::{Result, ensure};
-use rusqlite::params;
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value};
 use std::borrow::Cow;
@@ -227,7 +228,7 @@ fn compare(a: &Value, b: &Value) -> Option<Ordering> {
 
 fn mapped_date(settings: &Value, key: &str) -> bool {
     let key = key.strip_prefix("fields.").unwrap_or(key);
-    let Some(def) = settings.get("mappings").and_then(|m| m.get(key)) else {
+    let Some(def) = super::mapping::declaration(settings, key) else {
         return false;
     };
     let kind = def
@@ -258,7 +259,7 @@ fn any_value(value: &Value, predicate: impl Fn(&Value) -> bool) -> bool {
 }
 
 impl Filter {
-    fn matches(&self, doc: &Document, settings: &Value) -> bool {
+    pub(super) fn matches(&self, doc: &Document, settings: &Value) -> bool {
         match self {
             Self::Eq { field: key, value } => field(doc, key).is_some_and(|v| {
                 any_value(&v, |x| {
@@ -590,13 +591,54 @@ impl Snapshot {
     ) -> Result<Vec<Document>> {
         let mut documents = Vec::new();
         let settings = self.settings()?;
-        self.visit_documents(principals, |document| {
-            if filter.is_none_or(|f| f.matches(&document, &settings)) {
-                documents.push(document);
-            }
+        self.visit_filtered(filter, &settings, principals, |document| {
+            documents.push(document);
             Ok(())
         })?;
         Ok(documents)
+    }
+
+    /// Visit, in ID order, the readable documents that match `filter`. Filters on mapped
+    /// fields select candidates from the typed field index before any body is decoded.
+    fn visit_filtered(
+        &self,
+        filter: Option<&Filter>,
+        settings: &Value,
+        principals: &[String],
+        mut visit: impl FnMut(Document) -> Result<()>,
+    ) -> Result<()> {
+        let mut bound = vec![
+            SqlValue::Text(self.index.clone()),
+            SqlValue::Text(serde_json::to_string(principals)?),
+        ];
+        let Some(candidates) =
+            filter.and_then(|f| super::fields::candidates(f, settings, &mut bound))
+        else {
+            return self.visit_documents(principals, |document| {
+                if filter.is_none_or(|f| f.matches(&document, settings)) {
+                    visit(document)?;
+                }
+                Ok(())
+            });
+        };
+        // The unary plus keeps SQLite from walking the whole index by name; it reads the
+        // candidate rows by row ID, in row ID order, instead.
+        let sql = format!(
+            "SELECT d.body FROM loci_documents d
+             WHERE d.rowid IN ({candidates}) AND +d.idx=?1{ACCESS}"
+        );
+        let mut statement = self.db.prepare(&sql)?;
+        let mut rows = statement.query(params_from_iter(bound))?;
+        let mut documents = Vec::new();
+        while let Some(row) = rows.next()? {
+            let document: Document = serde_json::from_str(&row.get::<_, String>(0)?)?;
+            if filter.is_none_or(|f| f.matches(&document, settings)) {
+                documents.push(document);
+            }
+        }
+        // Sorting decoded documents is cheaper than having SQLite sort their bodies.
+        documents.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        documents.into_iter().try_for_each(visit)
     }
 
     /// The documents among `ids` that still exist, that `principals` may read, and that
@@ -713,10 +755,26 @@ impl Snapshot {
             } else {
                 "SELECT rowid FROM loci_fts WHERE loci_fts MATCH ?3 AND idx=?1"
             };
+            // An ID or string sku equal to the text ignoring ASCII case tokenizes like the
+            // text, so the phrase on the identifiers column finds it without reading every
+            // document. The scan stays for text that may not form a token (it needs a cased
+            // letter or a digit, which survive diacritic folding) and for text shaped like the
+            // JSON of an array or object sku, which the column does not hold.
+            let phrase_safe = text
+                .chars()
+                .any(|c| c.is_numeric() || c.is_lowercase() || c.is_uppercase())
+                && !text.starts_with(['[', '{']);
+            let identifiers = if phrase_safe {
+                "d.rowid IN (SELECT rowid FROM loci_fts WHERE loci_fts MATCH ?5 AND idx=?1)
+                 AND +d.idx=?1"
+            } else {
+                "d.idx=?1 AND ?5 IS NOT NULL"
+            };
+            let phrase = format!("identifiers : \"{}\"", text.replace('"', "\"\""));
             let sql = format!("WITH matched AS MATERIALIZED ({full_text})
                 SELECT d.body FROM matched m JOIN loci_documents d ON d.rowid=m.rowid
                 WHERE d.idx=?1{ACCESS}
-                UNION ALL SELECT d.body FROM loci_documents d WHERE d.idx=?1{ACCESS}
+                UNION ALL SELECT d.body FROM loci_documents d WHERE {identifiers}{ACCESS}
                 AND (d.id=?4 COLLATE NOCASE OR json_extract(d.body,'$.fields.sku')=?4 COLLATE NOCASE)
                 AND NOT EXISTS(SELECT 1 FROM matched m WHERE m.rowid=d.rowid)");
             let mut stmt = self.db.prepare(&sql)?;
@@ -724,7 +782,8 @@ impl Snapshot {
                 self.index,
                 serde_json::to_string(principals)?,
                 expression,
-                text
+                text,
+                phrase
             ])?;
             while let Some(row) = rows.next()? {
                 let body: String = row.get(0)?;
@@ -740,8 +799,8 @@ impl Snapshot {
             if request.sort.is_empty() && matches.len() > 1 {
                 let population = if let Some(filter) = &request.filter {
                     let mut count = 0;
-                    self.visit_documents(principals, |doc| {
-                        count += usize::from(filter.matches(&doc, &settings));
+                    self.visit_filtered(Some(filter), &settings, principals, |_| {
+                        count += 1;
                         Ok(())
                     })?;
                     count

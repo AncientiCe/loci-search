@@ -569,8 +569,10 @@ fn evaluate_with(
             "frozen comparison requires the original Loci manifest, query count, and repeat count"
         );
         ensure!(
-            elasticsearch.as_ref() == Some(&report.elasticsearch),
-            "Elasticsearch version, index or primary-store statistics differ from the frozen report"
+            elasticsearch
+                .as_ref()
+                .is_some_and(|info| info.matches_frozen(&report.elasticsearch)),
+            "Elasticsearch version, document count or primary shard count differs from the frozen report"
         );
         report.validate_plans()?;
         settings.clone_from(&report.settings);
@@ -1382,6 +1384,22 @@ fn milliseconds(started: Instant) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn published_frozen_plans_load_and_validate() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("benchmarks/plans");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(&root).unwrap() {
+            let path = entry.unwrap().path();
+            let report: FrozenComparison =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            report
+                .validate_plans()
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            checked += 1;
+        }
+        assert_eq!(checked, 5);
+    }
     use crate::fixture;
     use crate::index::{Engine, ingest};
     use crate::ranking::SearchConfig;

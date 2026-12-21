@@ -187,7 +187,7 @@ On Windows, a hybrid server for the HotpotQA index was ready to answer in 12.1 s
 
 ## Reproduce
 
-The [reproduction guide](reproduce.md) covers the data and index builds. The held-out runs used these commands inside the Linux VM, with Elasticsearch listening on port 9200 in the same network namespace:
+[Rerun the comparison](rerun.md) walks through rebuilding both indexes from public data and running the frozen plans in [`plans/`](plans/) on your own machine. The [reproduction guide](reproduce.md) covers the older data and index builds. The held-out runs used these commands inside the Linux VM, with Elasticsearch listening on port 9200 in the same network namespace:
 
 ```sh
 loci bench-serve --db /data/loci.sqlite --frozen-report /data/frozen-serve8.json --bind 127.0.0.1:7711

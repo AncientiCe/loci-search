@@ -245,7 +245,7 @@ fn frozen_plans<'a>(
 ) -> Result<(&'a Plan, &'a Plan)> {
     validate_queries(engine, queries)?;
     ensure!(
-        report.index == engine.manifest && report.elasticsearch == client.info()?,
+        report.index == engine.manifest && client.info()?.matches_frozen(&report.elasticsearch),
         "index metadata differs from the frozen comparison"
     );
     let plans = [Strategy::Regional, Strategy::Elasticsearch].map(|strategy| {

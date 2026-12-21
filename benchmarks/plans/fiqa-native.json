@@ -1,0 +1,304 @@
+{
+  "version": "0.4.2",
+  "platform": [
+    "linux",
+    "x86_64"
+  ],
+  "fixture": false,
+  "index": {
+    "schema": 1,
+    "embedding": {
+      "model_revision": "CohereLabs/beir-embed-english-v3:fiqa:9b862c5f1d023435f71ebeb8f71942a8caf3b90b1b07b14b435e7a31623c2a52",
+      "dimensions": 1024,
+      "normalization": "l2"
+    },
+    "chunks": 57638,
+    "regions": 159,
+    "leaf_size": 1024,
+    "average_length": 138.68425344390857
+  },
+  "index_bytes": 601468928,
+  "ingest_ms": null,
+  "open_ms": 254.97562899999997,
+  "graph_build_ms": 0.0,
+  "regional_prepare_ms": 1175.959786,
+  "regional_posting_payload_bytes": 57257120,
+  "graph_degree": 16,
+  "graph_construction_width": 80,
+  "membership_limit": 3,
+  "membership_margin": 0.1,
+  "queries": 648,
+  "repeats": 3,
+  "query_track": "precomputed",
+  "config": {
+    "limit": 100,
+    "depth": 200,
+    "graph_width": 256,
+    "max_regions": 12,
+    "max_chunks": 6000,
+    "max_postings": 60000,
+    "rescue": 40,
+    "routing_ms": 0
+  },
+  "settings": [
+    {
+      "strategy": "hybrid",
+      "config": {
+        "limit": 100,
+        "depth": 200,
+        "graph_width": 128,
+        "max_regions": 36,
+        "max_chunks": 24000,
+        "max_postings": 240000,
+        "rescue": 60,
+        "rescue_max_scored": 256000,
+        "rescue_max_terms": 8,
+        "graph_candidates": 150,
+        "routing_ms": 0,
+        "regional_rerank": {
+          "coverage": 0.08,
+          "cosine": 0.92,
+          "fusion": 0.0
+        },
+        "identifier_rerank": {
+          "coverage": 0.65,
+          "cosine": 0.25,
+          "fusion": 0.1
+        }
+      }
+    },
+    {
+      "strategy": "elasticsearch",
+      "config": {
+        "limit": 100,
+        "depth": 200,
+        "graph_width": 256,
+        "max_regions": 12,
+        "max_chunks": 6000,
+        "max_postings": 60000,
+        "rescue": 40,
+        "routing_ms": 0,
+        "identifier_rerank": {
+          "coverage": 0.65,
+          "cosine": 0.25,
+          "fusion": 0.1
+        },
+        "elastic_rerank": {
+          "coverage": 0.08,
+          "cosine": 0.92,
+          "fusion": 0.0
+        }
+      },
+      "elastic": {
+        "analyzer": "english",
+        "num_candidates": 512,
+        "native": {
+          "combine": "sum",
+          "knn_boost": 500.0
+        }
+      }
+    }
+  ],
+  "settings_frozen": true,
+  "elasticsearch": {
+    "version": "8.19.25",
+    "index": "loci-fiqa",
+    "documents": 57638,
+    "active_primary_shards": 1,
+    "index_bytes": 840190396
+  },
+  "regional_minus_elasticsearch": {
+    "ndcg_at_10": {
+      "mean": 0.0023747722273989914,
+      "lower_95": -0.006267901350814213,
+      "upper_95": 0.010615582288715545
+    },
+    "recall_at_100": {
+      "mean": 0.001126693950768026,
+      "lower_95": -0.00920598177542622,
+      "upper_95": 0.010938936749121933
+    }
+  },
+  "results": [
+    {
+      "strategy": "hybrid",
+      "group": "(all queries)",
+      "samples": 1944,
+      "candidate_recall": 0.7924117977358721,
+      "ndcg_at_10": 0.42418144009850234,
+      "recall_at_100": 0.7399751183316002,
+      "evidence_at_5": 0.4217333849278293,
+      "all_evidence_at_5": null,
+      "all_evidence_at_10": null,
+      "all_evidence_at_20": null,
+      "all_evidence_at_100": null,
+      "lexical_rescue_relevant_candidates_mean": 0.0,
+      "p50_ms": 3.443882,
+      "p95_ms": 4.328328,
+      "p99_ms": 4.7694790000000005,
+      "regions_expanded_mean": 0.0,
+      "regional_postings_read_mean": 0.0,
+      "vector_comparisons_mean": 0.0,
+      "routing_comparisons_mean": 0.0,
+      "rerank_vector_comparisons_mean": 0.0
+    },
+    {
+      "strategy": "hybrid",
+      "group": "general",
+      "samples": 1944,
+      "candidate_recall": 0.7924117977358721,
+      "ndcg_at_10": 0.42418144009850234,
+      "recall_at_100": 0.7399751183316002,
+      "evidence_at_5": 0.4217333849278293,
+      "all_evidence_at_5": null,
+      "all_evidence_at_10": null,
+      "all_evidence_at_20": null,
+      "all_evidence_at_100": null,
+      "lexical_rescue_relevant_candidates_mean": 0.0,
+      "p50_ms": 3.443882,
+      "p95_ms": 4.328328,
+      "p99_ms": 4.7694790000000005,
+      "regions_expanded_mean": 0.0,
+      "regional_postings_read_mean": 0.0,
+      "vector_comparisons_mean": 0.0,
+      "routing_comparisons_mean": 0.0,
+      "rerank_vector_comparisons_mean": 0.0
+    },
+    {
+      "strategy": "elasticsearch",
+      "group": "(all queries)",
+      "samples": 1944,
+      "candidate_recall": 0.7388484243808319,
+      "ndcg_at_10": 0.4218066678711034,
+      "recall_at_100": 0.7388484243808319,
+      "evidence_at_5": 0.419942865776199,
+      "all_evidence_at_5": null,
+      "all_evidence_at_10": null,
+      "all_evidence_at_20": null,
+      "all_evidence_at_100": null,
+      "lexical_rescue_relevant_candidates_mean": 0.0,
+      "p50_ms": 16.566527,
+      "p95_ms": 18.270097999999997,
+      "p99_ms": 19.548500999999998,
+      "regions_expanded_mean": 0.0,
+      "regional_postings_read_mean": 0.0,
+      "vector_comparisons_mean": null,
+      "routing_comparisons_mean": 0.0,
+      "rerank_vector_comparisons_mean": 0.0
+    },
+    {
+      "strategy": "elasticsearch",
+      "group": "general",
+      "samples": 1944,
+      "candidate_recall": 0.7388484243808319,
+      "ndcg_at_10": 0.4218066678711034,
+      "recall_at_100": 0.7388484243808319,
+      "evidence_at_5": 0.419942865776199,
+      "all_evidence_at_5": null,
+      "all_evidence_at_10": null,
+      "all_evidence_at_20": null,
+      "all_evidence_at_100": null,
+      "lexical_rescue_relevant_candidates_mean": 0.0,
+      "p50_ms": 16.566527,
+      "p95_ms": 18.270097999999997,
+      "p99_ms": 19.548500999999998,
+      "regions_expanded_mean": 0.0,
+      "regional_postings_read_mean": 0.0,
+      "vector_comparisons_mean": null,
+      "routing_comparisons_mean": 0.0,
+      "rerank_vector_comparisons_mean": 0.0
+    }
+  ],
+  "regional_scoring": {
+    "mean": 0.0,
+    "p50": 0,
+    "p95": 0,
+    "min": 0,
+    "max": 0,
+    "mean_corpus_fraction": 0.0
+  },
+  "exact_reference": [],
+  "throughput": [
+    {
+      "strategy": "hybrid",
+      "width": 1,
+      "queries": 1944,
+      "elapsed_ms": 5881.458171,
+      "queries_per_second": 330.53027726786837,
+      "p50_ms": 2.992896,
+      "p95_ms": 3.797901,
+      "p99_ms": 4.2105950000000005
+    },
+    {
+      "strategy": "elasticsearch",
+      "width": 1,
+      "queries": 1944,
+      "elapsed_ms": 32896.250769,
+      "queries_per_second": 59.09488025401185,
+      "p50_ms": 16.5368,
+      "p95_ms": 19.278233,
+      "p99_ms": 22.594632
+    },
+    {
+      "strategy": "hybrid",
+      "width": 4,
+      "queries": 1944,
+      "elapsed_ms": 1381.408216,
+      "queries_per_second": 1407.259619194273,
+      "p50_ms": 2.799833,
+      "p95_ms": 3.533515,
+      "p99_ms": 4.146732999999999
+    },
+    {
+      "strategy": "elasticsearch",
+      "width": 4,
+      "queries": 1944,
+      "elapsed_ms": 7744.795731,
+      "queries_per_second": 251.00726572022742,
+      "p50_ms": 15.773654000000002,
+      "p95_ms": 17.483647,
+      "p99_ms": 18.694029
+    },
+    {
+      "strategy": "hybrid",
+      "width": 8,
+      "queries": 1944,
+      "elapsed_ms": 799.873236,
+      "queries_per_second": 2430.3851066720777,
+      "p50_ms": 3.227275,
+      "p95_ms": 4.247511,
+      "p99_ms": 5.123311
+    },
+    {
+      "strategy": "elasticsearch",
+      "width": 8,
+      "queries": 1944,
+      "elapsed_ms": 4259.313047,
+      "queries_per_second": 456.41162754384413,
+      "p50_ms": 17.187036,
+      "p95_ms": 20.517273,
+      "p99_ms": 21.728599000000003
+    },
+    {
+      "strategy": "hybrid",
+      "width": 16,
+      "queries": 1944,
+      "elapsed_ms": 597.59316,
+      "queries_per_second": 3253.0492818893713,
+      "p50_ms": 4.564616,
+      "p95_ms": 7.813496,
+      "p99_ms": 9.826761999999999
+    },
+    {
+      "strategy": "elasticsearch",
+      "width": 16,
+      "queries": 1944,
+      "elapsed_ms": 2908.861925,
+      "queries_per_second": 668.3026042908516,
+      "p50_ms": 22.904996,
+      "p95_ms": 30.562061,
+      "p99_ms": 35.867948
+    }
+  ],
+  "regional_transport": "http"
+}

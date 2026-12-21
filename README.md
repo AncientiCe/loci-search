@@ -41,7 +41,7 @@ Beyond search, each engine wins somewhere:
 | A new write is searchable after, median (10k index, batches of 1 to 1,000) | 15 to 66 ms | 354 to 955 ms |
 | Search p50 / p95 while writes stream in (10k index), query embedding included | 16.8 / 23.8 ms | 19.2 / 29.3 ms |
 
-The [benchmark results](benchmarks/benchmark.md) list the setup, paired confidence intervals, every concurrency level, and the commands to reproduce them.
+The [benchmark results](benchmarks/benchmark.md) list the setup, paired confidence intervals, and every concurrency level. [Rerun the comparison](benchmarks/rerun.md) on your own machine with the frozen plans that produced them.
 
 ## Where the memory palace pays off
 
@@ -145,7 +145,7 @@ loci serve --data loci-data
 In another terminal, create an index, add documents, and search them:
 
 ```sh
-curl -X PUT localhost:7707/v1/indexes/manuals -H 'Content-Type: application/json' -d '{"model":"bge-small-en-v1.5"}'
+curl -X PUT localhost:7707/v1/indexes/manuals -H 'Content-Type: application/json' -d '{}'
 curl -X POST localhost:7707/v1/indexes/manuals/bulk -H 'Content-Type: application/json' \
   -d '{"operations":[{"op":"upsert","document":{"id":"vault","revision":"1","text":"The encrypted vault rotates its master key every ninety days.","fields":{}}}]}'
 curl -X POST localhost:7707/v1/indexes/manuals/search -H 'Content-Type: application/json' -d '{"text":"how often is the vault key rotated","limit":3}'

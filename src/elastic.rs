@@ -62,13 +62,25 @@ pub struct Client {
     index: String,
 }
 
-#[derive(Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(crate) struct Info {
     pub version: String,
     pub index: String,
     pub documents: usize,
     pub active_primary_shards: usize,
     pub index_bytes: u64,
+}
+
+impl Info {
+    /// Whether a frozen plan recorded against `frozen` applies to this index: same
+    /// Elasticsearch version, document count and single primary shard. The index name and its
+    /// on-disk size are recorded but not compared, since segment merges and a rebuild on
+    /// another machine change the bytes without changing what is searched.
+    pub(crate) fn matches_frozen(&self, frozen: &Info) -> bool {
+        self.version == frozen.version
+            && self.documents == frozen.documents
+            && self.active_primary_shards == frozen.active_primary_shards
+    }
 }
 
 pub(crate) struct Lists {
@@ -545,6 +557,33 @@ fn native_body(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rebuilt_index_of_another_size_still_matches_a_frozen_plan() {
+        let frozen = Info {
+            version: "8.19.25".into(),
+            index: "loci-hotpotqa-bge".into(),
+            documents: 1_000_000,
+            active_primary_shards: 1,
+            index_bytes: 2_044_153_759,
+        };
+        let rebuilt = Info {
+            index: "hotpotqa".into(),
+            index_bytes: 3_620_000_000,
+            ..frozen.clone()
+        };
+        assert!(rebuilt.matches_frozen(&frozen));
+        let other_version = Info {
+            version: "9.1.0".into(),
+            ..frozen.clone()
+        };
+        assert!(!other_version.matches_frozen(&frozen));
+        let fewer = Info {
+            documents: 999_999,
+            ..frozen.clone()
+        };
+        assert!(!fewer.matches_frozen(&frozen));
+    }
 
     fn options(native: Native) -> Options {
         Options {

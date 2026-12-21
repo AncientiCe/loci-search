@@ -110,6 +110,12 @@ export class Loci {
     return this.request("POST", this.index(name) + "/search", query);
   }
 
+  setAlias(alias: string, index: string) {
+    return this.request<{ alias: string; index: string }>(
+      "PUT", "/v1/aliases/" + encodeURIComponent(alias), { index },
+    );
+  }
+
   upgradeModel(name: string, model: "bge-small-en-v1.5" | "multilingual-e5-small") {
     return this.request<{ generation: number; model: string; documents: number }>(
       "PUT", this.index(name) + "/model", { model },

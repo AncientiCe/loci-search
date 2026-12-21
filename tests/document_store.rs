@@ -1466,3 +1466,34 @@ fn search_as_you_type_matches_the_last_word_as_a_prefix() -> Result<()> {
     assert_eq!(without.total, 0);
     Ok(())
 }
+
+#[test]
+fn an_alias_switches_readers_to_a_rebuilt_index_at_once() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let catalog = Catalog::open(dir.path().join("catalog.sqlite"))?;
+    catalog.create_index("products-v1")?;
+    catalog.create_index("products-v2")?;
+    catalog.bulk("products-v1", &[doc("old", "1", "lamp", json!({}), &[])])?;
+    catalog.bulk("products-v2", &[doc("new", "1", "lamp", json!({}), &[])])?;
+    catalog.set_alias("products", "products-v1")?;
+    let read = |catalog: &Catalog| -> Result<String> {
+        let index = catalog.resolve("products")?;
+        Ok(catalog
+            .search(&index, &request(json!({"text":"lamp"})), &[])?
+            .hits[0]
+            .id
+            .clone())
+    };
+    assert_eq!(read(&catalog)?, "old");
+    catalog.set_alias("products", "products-v2")?;
+    assert_eq!(read(&catalog)?, "new");
+    assert_eq!(catalog.aliases()?["products"], "products-v2");
+    assert_eq!(catalog.resolve("products-v1")?, "products-v1");
+    assert!(catalog.set_alias("products-v1", "products-v2").is_err());
+    assert!(catalog.create_index("products").is_err());
+    assert!(catalog.set_alias("other", "missing").is_err());
+    assert!(catalog.remove_alias("products")?);
+    assert!(!catalog.remove_alias("products")?);
+    assert_eq!(catalog.resolve("products")?, "products");
+    Ok(())
+}

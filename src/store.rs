@@ -82,6 +82,14 @@ fn valid_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+fn alias_exists(db: &Connection, name: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM loci_aliases WHERE name=?1)",
+        [name],
+        |r| r.get(0),
+    )?)
+}
+
 fn generation(db: &Connection, index: &str) -> Result<u64> {
     db.query_row(
         "SELECT generation FROM loci_indexes WHERE name = ?1",
@@ -131,6 +139,10 @@ impl Catalog {
                  result TEXT NOT NULL,
                  PRIMARY KEY(idx, key)
              ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS loci_aliases (
+                 name TEXT PRIMARY KEY,
+                 idx TEXT NOT NULL REFERENCES loci_indexes(name)
+             );
              CREATE VIRTUAL TABLE IF NOT EXISTS loci_fts USING fts5(
                  idx UNINDEXED, doc_id UNINDEXED, identifiers, title, text, attributes, tokenize='unicode61'
              );
@@ -157,6 +169,10 @@ impl Catalog {
         mapping::validate_settings(settings)?;
         let mut db = connect(&self.path)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure!(
+            !alias_exists(&tx, name)?,
+            "conflicting settings: {name} is an alias"
+        );
         let created = tx.execute(
             "INSERT INTO loci_indexes(name,settings) VALUES(?1,?2) ON CONFLICT(name) DO NOTHING",
             params![name, serde_json::to_string(settings)?],
@@ -174,6 +190,55 @@ impl Catalog {
         }
         tx.commit()?;
         Ok(created)
+    }
+
+    /// Point `alias` at `index`, replacing its previous index in one transaction, so readers
+    /// switch from a finished rebuild's old index to its new one at once.
+    pub fn set_alias(&self, alias: &str, index: &str) -> Result<()> {
+        valid_name(alias)?;
+        let mut db = connect(&self.path)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        generation(&tx, index)?;
+        let taken: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM loci_indexes WHERE name=?1)",
+            [alias],
+            |r| r.get(0),
+        )?;
+        ensure!(!taken, "conflicting settings: {alias} is an index");
+        tx.execute(
+            "INSERT INTO loci_aliases(name, idx) VALUES(?1, ?2)
+             ON CONFLICT(name) DO UPDATE SET idx=excluded.idx",
+            params![alias, index],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Remove `alias`; false when there was none.
+    pub fn remove_alias(&self, alias: &str) -> Result<bool> {
+        let db = connect(&self.path)?;
+        Ok(db.execute("DELETE FROM loci_aliases WHERE name=?1", [alias])? == 1)
+    }
+
+    /// Every alias and the index it names, by alias.
+    pub fn aliases(&self) -> Result<BTreeMap<String, String>> {
+        let db = connect(&self.path)?;
+        let mut statement = db.prepare("SELECT name, idx FROM loci_aliases ORDER BY name")?;
+        let aliases = statement
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(aliases)
+    }
+
+    /// The index `name` stands for: itself, or the index an alias of that name points at.
+    pub fn resolve(&self, name: &str) -> Result<String> {
+        let db = connect(&self.path)?;
+        let target: Option<String> = db
+            .query_row("SELECT idx FROM loci_aliases WHERE name=?1", [name], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(target.unwrap_or_else(|| name.to_owned()))
     }
 
     pub fn list_indexes(&self) -> Result<Vec<String>> {

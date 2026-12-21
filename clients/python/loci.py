@@ -36,5 +36,8 @@ class Loci:
     def search(self, name, **query):
         return self._request("POST", self._index(name) + "/search", query)
 
+    def set_alias(self, alias, index):
+        return self._request("PUT", "/v1/aliases/" + quote(alias, safe=""), {"index": index})
+
     def upgrade_model(self, name, model):
         return self._request("PUT", self._index(name) + "/model", {"model": model})

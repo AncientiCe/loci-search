@@ -641,6 +641,68 @@
         }
       }
     },
+    "/v1/aliases": {
+      "get": {
+        "summary": "List aliases and the index each one names",
+        "security": [{ "bearer": {} }],
+        "responses": {
+          "200": {
+            "description": "Aliases by name",
+            "content": {
+              "application/json": {
+                "schema": { "type": "object", "additionalProperties": true }
+              }
+            }
+          },
+          "default": { "description": "Request failed" }
+        }
+      }
+    },
+    "/v1/aliases/{alias}": {
+      "put": {
+        "summary": "Point an alias at an index, replacing its previous index in one step",
+        "description": "Every /v1/indexes/{name} route accepts an alias in place of name and acts on the index it names, so readers move from an old index to a rebuilt one at once. An alias cannot share a name with an index. Needs write access to both names.",
+        "security": [{ "bearer": {} }],
+        "parameters": [
+          { "in": "path", "name": "alias", "required": true, "schema": { "type": "string" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["index"],
+                "properties": { "index": { "type": "string" } }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The alias names the index",
+            "content": {
+              "application/json": {
+                "schema": { "type": "object", "additionalProperties": true }
+              }
+            }
+          },
+          "default": { "description": "Request failed" }
+        }
+      },
+      "delete": {
+        "summary": "Remove an alias",
+        "security": [{ "bearer": {} }],
+        "parameters": [
+          { "in": "path", "name": "alias", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Removed" },
+          "404": { "description": "No such alias" },
+          "default": { "description": "Request failed" }
+        }
+      }
+    },
     "/v1/indexes/{name}/model": {
       "put": {
         "summary": "Rebuild every document vector and switch the index encoder together",

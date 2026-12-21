@@ -232,6 +232,11 @@ fn listen(
         .route("/v1/indexes/{name}/partitions", get(partitions))
         .route("/v1/indexes/{name}/model", axum::routing::put(upgrade))
         .route("/v1/indexes/{name}/documents/{id}", get(document))
+        .route("/v1/aliases", get(aliases))
+        .route(
+            "/v1/aliases/{alias}",
+            axum::routing::put(set_alias).delete(remove_alias),
+        )
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(state.clone());
     tokio::runtime::Builder::new_multi_thread()
@@ -298,6 +303,56 @@ async fn indexes(State(app): State<App>, headers: HeaderMap) -> Reply {
     .await
 }
 
+async fn aliases(State(app): State<App>, headers: HeaderMap) -> Reply {
+    let names = app.identity(&headers)?.map(|k| k.indexes.clone());
+    app.blocking(move |s| {
+        let mut aliases = s.catalog.aliases()?;
+        if let Some(names) = names
+            && !names.iter().any(|i| i == "*")
+        {
+            aliases.retain(|alias, _| names.contains(alias));
+        }
+        Ok(json!({ "aliases": aliases }))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Alias {
+    index: String,
+}
+
+async fn set_alias(
+    State(app): State<App>,
+    Path(alias): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<Alias>,
+) -> Reply {
+    app.authorize(&headers, &alias, true)?;
+    app.authorize(&headers, &body.index, true)?;
+    app.blocking(move |s| {
+        s.catalog.set_alias(&alias, &body.index)?;
+        Ok(json!({"alias": alias, "index": body.index}))
+    })
+    .await
+}
+
+async fn remove_alias(
+    State(app): State<App>,
+    Path(alias): Path<String>,
+    headers: HeaderMap,
+) -> Reply {
+    app.authorize(&headers, &alias, true)?;
+    let removed = app
+        .blocking(move |s| Ok(json!({"removed": s.catalog.remove_alias(&alias)?})))
+        .await?;
+    if removed.0["removed"] == json!(false) {
+        return Err(ApiError(StatusCode::NOT_FOUND, "alias not found".into()));
+    }
+    Ok(removed)
+}
+
 async fn create(
     State(app): State<App>,
     Path(name): Path<String>,
@@ -350,6 +405,7 @@ async fn bulk(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.split(';').next() == Some("application/x-ndjson"));
     app.blocking(move |s| {
+        let name = s.catalog.resolve(&name)?;
         let mutations = if ndjson {
             std::str::from_utf8(&body)?
                 .lines()
@@ -422,6 +478,8 @@ async fn search(
 ) -> Reply {
     let principals = app.authorize(&headers, &name, false)?;
     app.blocking(move |s| {
+        let name = s.catalog.resolve(&name)?;
+        let name = s.catalog.resolve(&name)?;
         let started = std::time::Instant::now();
         let settings = s.catalog.snapshot(&name)?.settings()?;
         if generation::is_palace(&settings) {
@@ -538,6 +596,7 @@ async fn upgrade(
 ) -> Reply {
     app.authorize(&headers, &name, true)?;
     app.blocking(move |s| {
+        let name = s.catalog.resolve(&name)?;
         let pack = ModelPack::from_str(&req.model, false).map_err(anyhow::Error::msg)?;
         let snap = s.catalog.snapshot(&name)?;
         let generation = snap.generation;
@@ -559,6 +618,7 @@ async fn expire(
 ) -> Reply {
     app.authorize(&headers, &name, true)?;
     app.blocking(move |s| {
+        let name = s.catalog.resolve(&name)?;
         Ok(serde_json::to_value(
             s.catalog.expire_stream(&name, body.now)?,
         )?)
@@ -567,8 +627,11 @@ async fn expire(
 }
 async fn partitions(State(app): State<App>, Path(name): Path<String>, headers: HeaderMap) -> Reply {
     app.authorize(&headers, &name, true)?;
-    app.blocking(move |s| Ok(json!({"partitions":s.catalog.stream_partitions(&name)?})))
-        .await
+    app.blocking(move |s| {
+        let name = s.catalog.resolve(&name)?;
+        Ok(json!({"partitions":s.catalog.stream_partitions(&name)?}))
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -585,6 +648,7 @@ fn suggest_limit() -> usize {
 async fn rebuild(State(app): State<App>, Path(name): Path<String>, headers: HeaderMap) -> Reply {
     app.authorize(&headers, &name, true)?;
     app.blocking(move |s| {
+        let name = s.catalog.resolve(&name)?;
         let settings = s.catalog.snapshot(&name)?.settings()?;
         ensure!(
             generation::is_palace(&settings),
@@ -656,6 +720,7 @@ async fn suggest(
 ) -> Reply {
     let principals = app.authorize(&headers, &name, false)?;
     app.blocking(move |s| {
+        let name = s.catalog.resolve(&name)?;
         let snap=s.catalog.snapshot(&name)?;
         Ok(json!({"generation":snap.generation,"suggestions":snap.suggest(&req.prefix,req.limit,&principals)?}))
     }).await
@@ -687,6 +752,67 @@ mod tests {
                 fs::copy(entry.path(), target).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn requests_through_an_alias_reach_the_index_it_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = serve_at(dir.path());
+        let agent = ureq::Agent::new_with_defaults();
+        for (index, id) in [("shop-1", "old"), ("shop-2", "new")] {
+            assert_eq!(
+                code(
+                    agent
+                        .put(format!("{base}/v1/indexes/{index}"))
+                        .send_json(json!({"model": "lexical"}))
+                ),
+                200
+            );
+            assert_eq!(
+                code(agent.post(format!("{base}/v1/indexes/{index}/bulk")).send_json(json!({
+                    "operations":[{"op":"upsert","document":{"id":id,"revision":"1","text":"lamp"}}]
+                }))),
+                200
+            );
+        }
+        let point = |index: &str| {
+            code(
+                agent
+                    .put(format!("{base}/v1/aliases/shop"))
+                    .send_json(json!({ "index": index })),
+            )
+        };
+        let first = || -> Value {
+            agent
+                .post(format!("{base}/v1/indexes/shop/search"))
+                .send_json(json!({"text":"lamp"}))
+                .unwrap()
+                .body_mut()
+                .read_json::<Value>()
+                .unwrap()["hits"][0]["id"]
+                .clone()
+        };
+        assert_eq!(point("shop-1"), 200);
+        assert_eq!(first(), json!("old"));
+        assert_eq!(point("shop-2"), 200);
+        assert_eq!(first(), json!("new"));
+        assert_eq!(point("missing"), 404);
+        let listed: Value = agent
+            .get(format!("{base}/v1/aliases"))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap();
+        assert_eq!(listed["aliases"]["shop"], json!("shop-2"));
+        assert_eq!(
+            code(agent.delete(format!("{base}/v1/aliases/shop")).call()),
+            200
+        );
+        assert_eq!(
+            code(agent.delete(format!("{base}/v1/aliases/shop")).call()),
+            404
+        );
     }
 
     #[test]

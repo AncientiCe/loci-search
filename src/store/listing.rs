@@ -10,8 +10,8 @@
 use super::fields;
 use super::fields::FacetValues;
 use super::query::{
-    Bucket, Direction, Group, SearchPage, SearchRequest, compare, compare_hits, group_key,
-    group_page,
+    Bucket, Direction, Group, NestedFacet, SearchPage, SearchRequest, bucket_order, compare,
+    compare_hits, group_key, group_page,
 };
 use super::{Document, Snapshot};
 use anyhow::{Result, ensure};
@@ -39,6 +39,9 @@ struct Plan {
 fn plan(snapshot: &Snapshot, request: &SearchRequest, settings: &Value) -> Result<Option<Plan>> {
     if !request.text.trim().is_empty()
         || request.cursor.is_some()
+        || request.nested_facets.iter().any(|spec| {
+            fields::nested_facet_table(settings, &spec.path, &spec.name, &spec.value).is_none()
+        })
         || request
             .group
             .as_ref()
@@ -214,6 +217,18 @@ impl Snapshot {
             };
             facets.insert(key.clone(), buckets);
         }
+        let mut nested_facets = BTreeMap::new();
+        for spec in &request.nested_facets {
+            ensure!(
+                !nested_facets.contains_key(&spec.path),
+                "one nested facet per path"
+            );
+            let Some(names) = self.nested_facet(spec, settings, candidates.as_deref(), &params)?
+            else {
+                return Ok(None);
+            };
+            nested_facets.insert(spec.path.clone(), names);
+        }
         if let Some(group) = &request.group {
             let Some(page) = self.grouped(
                 request,
@@ -249,6 +264,7 @@ impl Snapshot {
                 limit_reason: None,
                 total_groups: Some(total_groups),
                 inner_hits,
+                nested_facets,
             }));
         }
         let start = request.offset.min(total);
@@ -317,6 +333,7 @@ impl Snapshot {
             limit_reason: None,
             total_groups: None,
             inner_hits: BTreeMap::new(),
+            nested_facets,
         }))
     }
 
@@ -528,6 +545,71 @@ impl Snapshot {
             |r| r.get(0),
         )?;
         Ok(!large)
+    }
+
+    /// A nested facet counted from its pair rows, or `None` when an integer value is too large
+    /// for its stored `f64` to stand for it alone.
+    fn nested_facet(
+        &self,
+        spec: &NestedFacet,
+        settings: &Value,
+        candidates: Option<&str>,
+        params: &[Sql],
+    ) -> Result<Option<BTreeMap<String, Vec<Bucket>>>> {
+        let Some((table, values, low, high, suffix)) =
+            fields::nested_facet_table(settings, &spec.path, &spec.name, &spec.value)
+        else {
+            return Ok(None);
+        };
+        let mut params = params.to_vec();
+        params.push(Sql::Text(low.clone()));
+        params.push(Sql::Text(high));
+        let (lo, hi) = (params.len() - 1, params.len());
+        let only = candidates.map_or(String::new(), |sql| format!(" AND f.doc IN ({sql})"));
+        if let FacetValues::Integer = values {
+            let limit = fields::FACET_INTEGER_LIMIT;
+            let large: bool = self.db.query_row(
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM {table} WHERE idx=?1 AND field>=?{lo} AND field<?{hi}
+                         AND (value>={limit} OR value<=-{limit})) OR ?2 IS NULL"
+                ),
+                params_from_iter(&params),
+                |r| r.get(0),
+            )?;
+            if large {
+                return Ok(None);
+            }
+        }
+        let mut statement = self.db.prepare(&format!(
+            "SELECT f.field, f.value, count(*) FROM {table} f
+             WHERE f.idx=?1 AND f.field>=?{lo} AND f.field<?{hi}{only} AND ?2 IS NOT NULL
+             GROUP BY f.field, f.value"
+        ))?;
+        let mut rows = statement.query(params_from_iter(&params))?;
+        let mut names = BTreeMap::<String, Vec<Bucket>>::new();
+        while let Some(row) = rows.next()? {
+            let field: String = row.get(0)?;
+            let Some(name) = field
+                .strip_prefix(&low)
+                .and_then(|rest| rest.strip_suffix(&suffix))
+            else {
+                continue;
+            };
+            let value = match (values, row.get::<_, Sql>(1)?) {
+                (FacetValues::Text, Sql::Text(text)) => Value::String(text),
+                (FacetValues::Boolean, Sql::Real(n)) => Value::Bool(n != 0.0),
+                (FacetValues::Integer, Sql::Real(n)) => Value::from(n as i64),
+                (_, other) => anyhow::bail!("unexpected facet row {other:?}"),
+            };
+            names.entry(name.to_owned()).or_default().push(Bucket {
+                value,
+                count: row.get(2)?,
+            });
+        }
+        for buckets in names.values_mut() {
+            buckets.sort_by(bucket_order);
+        }
+        Ok(Some(names))
     }
 
     /// Buckets for `key` counted from its index rows, ordered as the scan orders them, or
@@ -764,7 +846,11 @@ mod tests {
             .as_array()
             .and_then(|a| a.first().cloned())
             .unwrap_or(sample);
-        match random.below(if depth == 0 { 4 } else { 7 }) {
+        match random.below(if depth == 0 { 5 } else { 8 }) {
+            // At depth 0 a 4 is always nested: the `and` below needs a level to spend.
+            4 | 7 if depth == 0 || random.below(2) == 0 => {
+                json!({"op":"nested","path":"attributes","filter":inner(random, 1)})
+            }
             0 | 1 => json!({"op":"eq","field":field,"value":sample}),
             2 => json!({"op":"prefix","field":field,"value":random.pick(&["", "a", "x"])}),
             3 => {
@@ -786,6 +872,54 @@ mod tests {
         }
     }
 
+    fn attribute(random: &mut Random, property: &str) -> Value {
+        match property {
+            "name" => random.pick(&[json!("color"), json!("size"), json!("")]),
+            "value" => random.pick(&[json!("red"), json!("blue"), json!("L"), json!("")]),
+            "rank" => json!(random.below(3) as i64),
+            _ => json!(random.below(2) == 0),
+        }
+    }
+
+    fn attributes(random: &mut Random) -> Value {
+        Value::Array(
+            (0..random.below(4))
+                .map(|_| {
+                    let mut object = serde_json::Map::new();
+                    for property in ["name", "value", "rank", "on"] {
+                        if random.below(5) != 0 {
+                            object.insert(property.into(), attribute(random, property));
+                        }
+                    }
+                    Value::Object(object)
+                })
+                .collect(),
+        )
+    }
+
+    /// A condition inside one `attributes` object.
+    fn inner(random: &mut Random, depth: u32) -> Value {
+        let property = random.pick(&["name", "value", "rank", "on"]);
+        match random.below(if depth == 0 { 3 } else { 6 }) {
+            0 => json!({"op":"eq","field":property,"value":attribute(random, property)}),
+            1 => json!({"op":"prefix","field":property,"value":random.pick(&["", "r", "s"])}),
+            2 => {
+                let mut range = json!({"op":"range","field":property});
+                for bound in ["gt", "gte", "lte"] {
+                    if random.below(3) == 0 {
+                        range[bound] = attribute(random, property);
+                    }
+                }
+                range
+            }
+            3 | 4 => json!({"op":"and","filters":[
+                {"op":"eq","field":"name","value":attribute(random, "name")},
+                inner(random, 0),
+            ]}),
+            _ => json!({"op":"or","filters":[inner(random, depth - 1), inner(random, depth - 1)]}),
+        }
+    }
+
     #[test]
     fn index_listings_return_what_the_scan_returns() -> anyhow::Result<()> {
         compare_with_scan(true)
@@ -803,6 +937,8 @@ mod tests {
         let settings = json!({"mappings":{
             "price":"number", "qty":"integer", "name":"keyword", "tags":"keyword[]",
             "when":"date", "open":"boolean", "stock.*":"integer",
+            "attributes":{"type":"nested","properties":{
+                "name":"keyword","value":"keyword","rank":"integer","on":"boolean"}},
         }});
         catalog.create_index_with_settings("items", &settings)?;
         let mut random = Random(0x2545_F491_4F6C_DD1D);
@@ -813,6 +949,9 @@ mod tests {
                 if random.below(4) != 0 {
                     fields.insert(field.into(), value(&mut random, field));
                 }
+            }
+            if random.below(4) != 0 {
+                fields.insert("attributes".into(), attributes(&mut random));
             }
             let readers = match random.below(5) {
                 0 if restricted => vec!["team".to_owned()],
@@ -835,6 +974,8 @@ mod tests {
         let mut indexed = 0;
         let mut faceted = 0;
         let mut grouped = 0;
+        let mut nested = 0;
+        let mut nested_filters = 0;
         for _ in 0..3000 {
             let mut request = json!({
                 "offset": random.pick(&[0, 0, 1, 7, 100, 230]),
@@ -867,6 +1008,13 @@ mod tests {
                 .collect();
             request["facets"] = json!(facets);
             if random.below(3) == 0 {
+                request["nested_facets"] = json!([{
+                    "path": "attributes",
+                    "name": random.pick(&["name", "name", "value"]),
+                    "value": random.pick(&["value", "rank", "on", "name"]),
+                }]);
+            }
+            if random.below(3) == 0 {
                 request["group"] = json!({
                     "field": random.pick(&["name", "qty", "open", "stock.a", "fields.name", "tags", "price"]),
                     "size": random.below(4),
@@ -894,6 +1042,17 @@ mod tests {
                 faceted += 1;
             }
             assert_eq!(listed.total_groups, scanned.total_groups, "{context}");
+            assert_eq!(
+                serde_json::to_value(&listed.nested_facets)?,
+                serde_json::to_value(&scanned.nested_facets)?,
+                "{context}"
+            );
+            if !listed.nested_facets.is_empty() {
+                nested += 1;
+            }
+            if context.contains("\"nested\"") {
+                nested_filters += 1;
+            }
             let inner = |page: &crate::store::SearchPage| {
                 page.inner_hits
                     .iter()
@@ -914,6 +1073,14 @@ mod tests {
         assert!(
             grouped > 200,
             "only {grouped} grouped requests took the index path"
+        );
+        assert!(
+            nested > 150,
+            "only {nested} nested facets took the index path"
+        );
+        assert!(
+            nested_filters > 100,
+            "only {nested_filters} nested filters took the index path"
         );
         assert!(
             faceted > 300,

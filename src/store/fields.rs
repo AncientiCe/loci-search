@@ -163,6 +163,10 @@ fn rows(settings: &Value, body: Option<&str>) -> Result<BTreeSet<(String, Cell)>
     }
     let document: super::Document = serde_json::from_str(body)?;
     for (field, value) in &document.fields {
+        if let Some(properties) = mapping::declaration(settings, field).and_then(mapping::nested) {
+            nested_rows(&mut rows, field, properties, value);
+            continue;
+        }
         let Some(kind) = mapped(settings, field) else {
             continue;
         };
@@ -181,6 +185,67 @@ fn rows(settings: &Value, body: Option<&str>) -> Result<BTreeSet<(String, Cell)>
         }
     }
     Ok(rows)
+}
+
+/// The field name of the rows that pair a nested object's string property `name`, equal to
+/// `value`, with its property `other`. They keep two properties of one object together, so
+/// "name is color and value is red" is answered within an object, and facets count values
+/// per name.
+pub(super) fn pair_field(path: &str, name: &str, value: &str, other: &str) -> String {
+    let p = mapping::PAIR;
+    format!("{path}{p}{name}{p}{value}{p}{other}")
+}
+
+/// Rows of a nested field: each typed property of each object under `path.property`, and
+/// the pair rows of [`pair_field`].
+fn nested_rows(
+    rows: &mut BTreeSet<(String, Cell)>,
+    path: &str,
+    properties: &serde_json::Map<String, Value>,
+    value: &Value,
+) {
+    let objects = value.as_array().map_or(&[][..], Vec::as_slice);
+    let cells = |rows: &mut BTreeSet<(String, Cell)>, name: &str, kind: Kind, value: &Value| {
+        let values = value
+            .as_array()
+            .map_or(std::slice::from_ref(value), Vec::as_slice);
+        for value in values {
+            if let Some(n) = number(kind, value) {
+                rows.insert((name.to_owned(), Cell::Number(sortable(n))));
+            }
+            if let Some(text) = value.as_str()
+                && matches!(kind, Kind::String | Kind::Date)
+            {
+                rows.insert((name.to_owned(), Cell::Text(text.to_owned())));
+            }
+        }
+    };
+    for object in objects.iter().filter_map(Value::as_object) {
+        for (property, declaration) in properties {
+            let (Some(kind), Some(value)) = (kind(declaration), object.get(property)) else {
+                continue;
+            };
+            cells(rows, &format!("{path}.{property}"), kind, value);
+            let Some(text) = value.as_str().filter(|_| kind == Kind::String) else {
+                continue;
+            };
+            for (other, declaration) in properties {
+                if other == property {
+                    continue;
+                }
+                if let (Some(other_kind), Some(value)) =
+                    (self::kind(declaration), object.get(other))
+                {
+                    cells(
+                        rows,
+                        &pair_field(path, property, text, other),
+                        other_kind,
+                        value,
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// The typed rows one write batch adds and removes. Rows are applied together in key
@@ -382,6 +447,135 @@ fn lookup(filter: &Filter, settings: &Value, params: &mut Vec<Sql>) -> Option<St
             })
         }
         Filter::Not { .. } => None,
+        Filter::Nested { path, filter } => {
+            if let Some((inner, settings)) = pair_lookup(settings, path, filter) {
+                return lookup(&inner, &settings, params);
+            }
+            // Rows of a nested property are stored under `path.property`, without the
+            // object they came from, so this selects a superset: every candidate is checked.
+            let (inner, settings) = nested_lookup(settings, path, filter)?;
+            lookup(&inner, &settings, params)
+        }
+    }
+}
+
+/// A nested filter of the form "string property `name` equals a value, and a condition on
+/// one other property", rewritten over that pair's rows, with settings that type them.
+fn pair_lookup(settings: &Value, path: &str, filter: &Filter) -> Option<(Filter, Value)> {
+    let properties = mapping::nested(mapping::declaration(settings, path)?)?;
+    let Filter::And { filters } = filter else {
+        return None;
+    };
+    let [first, second] = filters.as_slice() else {
+        return None;
+    };
+    let string = |name: &str| {
+        properties
+            .get(name)
+            .and_then(kind)
+            .is_some_and(|k| k == Kind::String)
+    };
+    let pick = |equal: &Filter, other: &Filter| -> Option<(Filter, Value)> {
+        let Filter::Eq { field, value } = equal else {
+            return None;
+        };
+        let text = value.as_str()?;
+        if !string(field) || field.contains(mapping::PAIR) {
+            return None;
+        }
+        let other_field = match other {
+            Filter::Eq { field, .. }
+            | Filter::Prefix { field, .. }
+            | Filter::Range { field, .. } => field,
+            _ => return None,
+        };
+        if other_field == field {
+            return None;
+        }
+        let declaration = properties.get(other_field)?;
+        let name = pair_field(path, field, text, other_field);
+        let rewritten = rename(other, &name);
+        Some((
+            rewritten,
+            serde_json::json!({ "mappings": { name: declaration } }),
+        ))
+    };
+    pick(first, second).or_else(|| pick(second, first))
+}
+
+/// A leaf filter on another field name.
+fn rename(filter: &Filter, name: &str) -> Filter {
+    match filter {
+        Filter::Eq { value, .. } => Filter::Eq {
+            field: name.to_owned(),
+            value: value.clone(),
+        },
+        Filter::Prefix { value, .. } => Filter::Prefix {
+            field: name.to_owned(),
+            value: value.clone(),
+        },
+        Filter::Range {
+            gt, gte, lt, lte, ..
+        } => Filter::Range {
+            field: name.to_owned(),
+            gt: gt.clone(),
+            gte: gte.clone(),
+            lt: lt.clone(),
+            lte: lte.clone(),
+        },
+        other => other.clone(),
+    }
+}
+
+/// A nested filter rewritten over the `path.property` rows, with settings that type them.
+fn nested_lookup(settings: &Value, path: &str, filter: &Filter) -> Option<(Filter, Value)> {
+    let properties = mapping::nested(mapping::declaration(settings, path)?)?;
+    let mappings: serde_json::Map<String, Value> = properties
+        .iter()
+        .map(|(name, declaration)| (format!("{path}.{name}"), declaration.clone()))
+        .collect();
+    Some((
+        prefixed(filter, path),
+        serde_json::json!({ "mappings": mappings }),
+    ))
+}
+
+/// `filter` with every field it names moved under `path.`.
+fn prefixed(filter: &Filter, path: &str) -> Filter {
+    let name = |field: &str| format!("{path}.{field}");
+    match filter {
+        Filter::Eq { field, value } => Filter::Eq {
+            field: name(field),
+            value: value.clone(),
+        },
+        Filter::Exists { field } => Filter::Exists { field: name(field) },
+        Filter::Prefix { field, value } => Filter::Prefix {
+            field: name(field),
+            value: value.clone(),
+        },
+        Filter::Range {
+            field,
+            gt,
+            gte,
+            lt,
+            lte,
+        } => Filter::Range {
+            field: name(field),
+            gt: gt.clone(),
+            gte: gte.clone(),
+            lt: lt.clone(),
+            lte: lte.clone(),
+        },
+        Filter::And { filters } => Filter::And {
+            filters: filters.iter().map(|f| prefixed(f, path)).collect(),
+        },
+        Filter::Or { filters } => Filter::Or {
+            filters: filters.iter().map(|f| prefixed(f, path)).collect(),
+        },
+        Filter::Not { filter } => Filter::Not {
+            filter: Box::new(prefixed(filter, path)),
+        },
+        Filter::Nested { .. } => filter.clone(),
     }
 }
 
@@ -430,6 +624,17 @@ pub(super) fn exact(filter: &Filter, settings: &Value) -> bool {
         Filter::And { filters } | Filter::Or { filters } => {
             filters.iter().all(|f| exact(f, settings))
         }
+        Filter::Nested { path, filter } => {
+            // One condition needs no object identity; a pair is answered within an object.
+            if let Some((inner, settings)) = pair_lookup(settings, path, filter) {
+                return exact(&inner, &settings);
+            }
+            matches!(
+                filter.as_ref(),
+                Filter::Eq { .. } | Filter::Prefix { .. } | Filter::Range { .. }
+            ) && nested_lookup(settings, path, filter)
+                .is_some_and(|(inner, settings)| exact(&inner, &settings))
+        }
         Filter::Exists { .. } | Filter::Not { .. } => false,
     }
 }
@@ -469,6 +674,37 @@ pub(super) fn group_table(
     let found = facet_table(settings, key)?;
     let (_, array) = mapping::kind(mapping::declaration(settings, &found.0)?).ok()?;
     (!array).then_some(found)
+}
+
+/// The table holding a nested facet's pair rows, how to read their values, and the field
+/// name range they occupy: from `path␁name␁` up to, not including, `path␁name␂`. A row
+/// belongs to the facet when its field name also ends in `␁value`.
+pub(super) fn nested_facet_table(
+    settings: &Value,
+    path: &str,
+    name: &str,
+    value: &str,
+) -> Option<(&'static str, FacetValues, String, String, String)> {
+    let properties = mapping::nested(mapping::declaration(settings, path)?)?;
+    if kind(properties.get(name)?)? != Kind::String || name == value {
+        return None;
+    }
+    let declaration = properties.get(value)?;
+    let (declared, _) = mapping::kind(declaration).ok()?;
+    let (table, values) = match (kind(declaration)?, declared) {
+        (Kind::String, _) => ("loci_field_strings", FacetValues::Text),
+        (Kind::Boolean, _) => ("loci_field_numbers", FacetValues::Boolean),
+        (Kind::Number, "integer") => ("loci_field_numbers", FacetValues::Integer),
+        _ => return None,
+    };
+    let p = mapping::PAIR;
+    Some((
+        table,
+        values,
+        format!("{path}{p}{name}{p}"),
+        format!("{path}{p}{name}\u{2}"),
+        format!("{p}{value}"),
+    ))
 }
 
 /// The bound beyond which a stored integer may stand for more than one value.

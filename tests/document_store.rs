@@ -1314,3 +1314,64 @@ fn grouped_search_returns_one_hit_per_group_with_its_variants() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn nested_attributes_match_within_one_object_and_facet_per_name() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let catalog = Catalog::open(dir.path().join("catalog.sqlite"))?;
+    catalog.create_index_with_settings(
+        "shop",
+        &json!({"mappings":{"attributes":{"type":"nested","properties":{"name":"keyword","value":"keyword"}}}}),
+    )?;
+    let item = |id: &str, pairs: &[(&str, &str)]| {
+        let attributes: Vec<_> = pairs
+            .iter()
+            .map(|(name, value)| json!({"name": name, "value": value}))
+            .collect();
+        doc(id, "1", "", json!({ "attributes": attributes }), &[])
+    };
+    catalog.bulk(
+        "shop",
+        &[
+            item("red-shirt", &[("color", "red"), ("size", "L")]),
+            // "red" and "color" are both here, but never in the same object.
+            item("blue-shirt", &[("color", "blue"), ("size", "red")]),
+            item("red-cap", &[("color", "red")]),
+        ],
+    )?;
+    let red = request(json!({
+        "filter":{"op":"nested","path":"attributes","filter":{"op":"and","filters":[
+            {"op":"eq","field":"name","value":"color"},
+            {"op":"eq","field":"value","value":"red"}]}},
+        "nested_facets":[{"path":"attributes","name":"name","value":"value"}],
+    }));
+    let page = catalog.search("shop", &red, &[])?;
+    let ids: Vec<_> = page.hits.iter().map(|d| d.id.as_str()).collect();
+    assert_eq!(ids, ["red-cap", "red-shirt"]);
+    let colors = &page.nested_facets["attributes"]["color"];
+    assert_eq!(
+        (colors[0].value.clone(), colors[0].count),
+        (json!("red"), 2)
+    );
+    assert_eq!(
+        page.nested_facets["attributes"]["size"][0].value,
+        json!("L")
+    );
+    let wrong = catalog.bulk(
+        "shop",
+        &[doc(
+            "bad",
+            "1",
+            "",
+            json!({"attributes":[{"name": 3}]}),
+            &[],
+        )],
+    );
+    assert!(wrong.unwrap_err().to_string().contains("in attributes"));
+    assert!(
+        catalog
+            .create_index_with_settings("broken", &json!({"mappings":{"a":"nested"}}))
+            .is_err()
+    );
+    Ok(())
+}

@@ -100,7 +100,7 @@
           },
           "mappings": {
             "type": "object",
-            "description": "Field name to type: keyword, text, number, integer, boolean or date, with [] or array: true for arrays. A name with * is a pattern for the fields it matches; a field's own entry wins, then the longest pattern."
+            "description": "Field name to type: keyword, text, number, integer, boolean or date, with [] or array: true for arrays, or {\"type\": \"nested\", \"properties\": {...}} for a list of objects with typed properties. A name with * is a pattern for the fields it matches; a field's own entry wins, then the longest pattern."
           },
           "stream": {
             "type": "object",
@@ -154,6 +154,7 @@
             "minimum": 1
           },
           "filter": {
+            "description": "Exact search filter: eq (alias term), exists, prefix, range, and, or, not, and nested, which matches when one object of a nested field (path) satisfies its inner filter.",
             "type": "object"
           },
           "sort": {
@@ -167,6 +168,19 @@
           },
           "aggregations": {
             "type": "object"
+          },
+          "nested_facets": {
+            "description": "Exact search only. For each nested field (path), the documents counted per value of the value property under each value of the name property.",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["path", "name", "value"],
+              "properties": {
+                "path": {"type": "string"},
+                "name": {"type": "string"},
+                "value": {"type": "string"}
+              }
+            }
           },
           "group": {
             "description": "Exact search only. Collapse matches that share a field value into one hit, the first in sort order, like Elasticsearch collapse. offset and limit then count groups, the response adds total_groups, and inner_hits holds up to size other matches of each hit's group. A document without the field is a group of its own.",

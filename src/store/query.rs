@@ -39,6 +39,31 @@ pub enum Filter {
     Not {
         filter: Box<Filter>,
     },
+    /// Matches when one object of the nested field `path` matches `filter`, whose fields
+    /// name that object's properties.
+    Nested {
+        path: String,
+        filter: Box<Filter>,
+    },
+}
+
+/// The objects of a nested field, each as a document whose fields are its properties.
+pub(super) fn nested_objects(document: &Document, path: &str) -> Vec<Document> {
+    let Some(value) = field(document, path) else {
+        return Vec::new();
+    };
+    field_values(&value)
+        .iter()
+        .filter_map(Value::as_object)
+        .map(|object| Document {
+            id: document.id.clone(),
+            revision: document.revision.clone(),
+            text: String::new(),
+            fields: object.clone().into_iter().collect(),
+            readers: Vec::new(),
+            embed: true,
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -79,6 +104,16 @@ pub struct Metric {
     pub width: Option<i64>,
 }
 
+/// Counts of `value` per `name` across the objects of the nested field `path`, such as
+/// colors and sizes among a catalog's `attributes`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NestedFacet {
+    pub path: String,
+    pub name: String,
+    pub value: String,
+}
+
 /// Collapse hits that share a field value into one group, like Elasticsearch `collapse`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -108,6 +143,7 @@ pub struct SearchRequest {
     pub match_limit: usize,
     /// One hit per value of a field; `offset` and `limit` then count groups.
     pub group: Option<Group>,
+    pub nested_facets: Vec<NestedFacet>,
 }
 
 impl Default for SearchRequest {
@@ -127,6 +163,7 @@ impl Default for SearchRequest {
             cursor: None,
             match_limit: 100_000,
             group: None,
+            nested_facets: Vec::new(),
         }
     }
 }
@@ -166,6 +203,69 @@ pub struct SearchPage {
     /// With `group` and a `size`, the other matches of each hit's group, in sort order.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inner_hits: BTreeMap<String, Vec<Document>>,
+    /// For each requested nested facet's path: per name, the documents counted per value.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub nested_facets: BTreeMap<String, BTreeMap<String, Vec<Bucket>>>,
+}
+
+pub(super) fn bucket_order(a: &Bucket, b: &Bucket) -> Ordering {
+    b.count.cmp(&a.count).then_with(|| {
+        compare(&a.value, &b.value).unwrap_or_else(|| order_key(&a.value).cmp(&order_key(&b.value)))
+    })
+}
+
+/// Nested facets over decoded matches. A document counts once per name and value, however
+/// many of its objects hold them; an object whose name is not a string is left out.
+fn nested_facets(
+    matches: &[(Document, f64)],
+    specs: &[NestedFacet],
+) -> Result<BTreeMap<String, BTreeMap<String, Vec<Bucket>>>> {
+    let mut result = BTreeMap::new();
+    for spec in specs {
+        ensure!(
+            !result.contains_key(&spec.path),
+            "one nested facet per path"
+        );
+        let mut counts = BTreeMap::<String, BTreeMap<String, Bucket>>::new();
+        for (doc, _) in matches {
+            let mut seen = BTreeSet::new();
+            for object in nested_objects(doc, &spec.path) {
+                let Some(name) = object.fields.get(&spec.name).and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(value) = object.fields.get(&spec.value) else {
+                    continue;
+                };
+                for item in field_values(value)
+                    .iter()
+                    .filter(|x| !x.is_null() && !x.is_object() && !x.is_array())
+                {
+                    let identity = item.to_string();
+                    if seen.insert((name.to_owned(), identity.clone())) {
+                        counts
+                            .entry(name.to_owned())
+                            .or_default()
+                            .entry(identity)
+                            .or_insert_with(|| Bucket {
+                                value: item.clone(),
+                                count: 0,
+                            })
+                            .count += 1;
+                    }
+                }
+            }
+        }
+        let names = counts
+            .into_iter()
+            .map(|(name, buckets)| {
+                let mut buckets: Vec<_> = buckets.into_values().collect();
+                buckets.sort_by(bucket_order);
+                (name, buckets)
+            })
+            .collect();
+        result.insert(spec.path.clone(), names);
+    }
+    Ok(result)
 }
 
 /// The identity of a document's group: its field value, or `None` to stand alone.
@@ -371,6 +471,13 @@ impl Filter {
             Self::And { filters } => filters.iter().all(|f| f.matches(doc, settings)),
             Self::Or { filters } => filters.iter().any(|f| f.matches(doc, settings)),
             Self::Not { filter } => !filter.matches(doc, settings),
+            Self::Nested { path, filter } => {
+                let inner = super::mapping::nested_settings(settings, path)
+                    .unwrap_or_else(|| serde_json::json!({}));
+                nested_objects(doc, path)
+                    .iter()
+                    .any(|object| filter.matches(object, &inner))
+            }
         }
     }
 }
@@ -491,12 +598,7 @@ fn facets(matches: &[(Document, f64)], fields: &[String]) -> BTreeMap<String, Ve
             }
         }
         let mut buckets: Vec<_> = counts.into_values().collect();
-        buckets.sort_by(|a, b| {
-            b.count.cmp(&a.count).then_with(|| {
-                compare(&a.value, &b.value)
-                    .unwrap_or_else(|| order_key(&a.value).cmp(&order_key(&b.value)))
-            })
-        });
+        buckets.sort_by(bucket_order);
         result.insert(key.clone(), buckets);
     }
     result
@@ -997,6 +1099,7 @@ impl Snapshot {
             (true, None)
         };
         let facets = facets(&matches, &request.facets);
+        let nested_facets = nested_facets(&matches, &request.nested_facets)?;
         let aggregations = request
             .aggregations
             .iter()
@@ -1037,6 +1140,7 @@ impl Snapshot {
             limit_reason,
             total_groups,
             inner_hits,
+            nested_facets,
         })
     }
 

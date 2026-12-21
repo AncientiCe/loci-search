@@ -38,6 +38,8 @@ export interface ExactPage {
   total_groups?: number;
   /** With `group` and a `size`: the other matches of each hit's group. */
   inner_hits?: Record<string, LociDocument[]>;
+  /** Per requested nested path: per name, the documents counted per value. */
+  nested_facets?: Record<string, Record<string, { value: Json; count: number }[]>>;
 }
 
 export interface RegionalHit {

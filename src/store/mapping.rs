@@ -2,6 +2,9 @@ use super::{Document, StreamPolicy, stream};
 use anyhow::{Result, bail, ensure};
 use serde_json::Value;
 
+/// Separates the parts of a nested pair row's field name; see `fields::pair_field`.
+pub(super) const PAIR: char = '\u{1}';
+
 pub(super) fn kind(declaration: &Value) -> Result<(&str, bool)> {
     let (raw, array) = if let Some(name) = declaration.as_str() {
         (name, false)
@@ -10,9 +13,28 @@ pub(super) fn kind(declaration: &Value) -> Result<(&str, bool)> {
             .as_object()
             .ok_or_else(|| anyhow::anyhow!("invalid field mapping"))?;
         ensure!(
-            object.keys().all(|k| k == "type" || k == "array"),
+            object
+                .keys()
+                .all(|k| k == "type" || k == "array" || k == "properties"),
             "unknown field mapping option"
         );
+        if let Some(properties) = object.get("properties") {
+            ensure!(
+                object.get("type").and_then(Value::as_str) == Some("nested"),
+                "only a nested mapping has properties"
+            );
+            let properties = properties
+                .as_object()
+                .ok_or_else(|| anyhow::anyhow!("nested properties must be an object"))?;
+            for (name, declaration) in properties {
+                ensure!(
+                    !name.is_empty() && !name.contains(PAIR),
+                    "invalid nested property name"
+                );
+                let (kind, _) = kind(declaration)?;
+                ensure!(kind != "nested", "nested mappings do not nest");
+            }
+        }
         let array = match object.get("array") {
             Some(v) => v
                 .as_bool()
@@ -33,11 +55,33 @@ pub(super) fn kind(declaration: &Value) -> Result<(&str, bool)> {
     ensure!(
         matches!(
             name,
-            "keyword" | "text" | "number" | "integer" | "boolean" | "date"
+            "keyword" | "text" | "number" | "integer" | "boolean" | "date" | "nested"
         ),
         "unknown field mapping {name}"
     );
-    Ok((name, array))
+    ensure!(
+        name != "nested"
+            || declaration
+                .get("properties")
+                .is_some_and(serde_json::Value::is_object),
+        "a nested mapping needs properties"
+    );
+    // A nested field always holds a list of objects.
+    Ok((name, array || name == "nested"))
+}
+
+/// The property declarations of a nested mapping, as mappings of their own.
+pub(super) fn nested(declaration: &Value) -> Option<&serde_json::Map<String, Value>> {
+    (declaration.get("type")?.as_str()? == "nested")
+        .then(|| declaration.get("properties")?.as_object())
+        .flatten()
+}
+
+/// Settings whose mappings are the nested field `path`'s properties, so a filter inside it
+/// is checked and indexed like one over top-level fields.
+pub(super) fn nested_settings(settings: &Value, path: &str) -> Option<Value> {
+    let properties = nested(declaration(settings, path)?)?;
+    Some(serde_json::json!({ "mappings": properties }))
 }
 
 pub(super) fn validate_settings(settings: &Value) -> Result<()> {
@@ -115,6 +159,27 @@ pub(super) fn validate_document(settings: &Value, doc: &Document) -> Result<()> 
         } else {
             std::slice::from_ref(value)
         };
+        if name == "nested" {
+            let properties =
+                nested(declaration).ok_or_else(|| anyhow::anyhow!("invalid nested mapping"))?;
+            let inner = serde_json::json!({ "mappings": properties });
+            for v in values {
+                let object = v
+                    .as_object()
+                    .ok_or_else(|| anyhow::anyhow!("field {field} must hold objects"))?;
+                let item = Document {
+                    id: String::new(),
+                    revision: String::new(),
+                    text: String::new(),
+                    fields: object.clone().into_iter().collect(),
+                    readers: Vec::new(),
+                    embed: true,
+                };
+                validate_document(&inner, &item)
+                    .map_err(|error| anyhow::anyhow!("in {field}: {error}"))?;
+            }
+            continue;
+        }
         for v in values {
             let valid = match name {
                 "keyword" | "text" => v.is_string(),

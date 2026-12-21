@@ -768,6 +768,9 @@ pub(super) fn frequency(
     add("text", &doc.text, 1.0);
     for (key, value) in &doc.fields {
         let default = match key.as_str() {
+            // The full-text index keeps a title or SKU only as a string, so only a string
+            // one counts, and a word scores only as often as the index holds it.
+            "sku" | "title" if !value.is_string() => continue,
             "sku" => 4.0,
             "title" => 2.0,
             _ => 1.0,

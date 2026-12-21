@@ -34,21 +34,24 @@ Loci minus Elasticsearch nDCG@10 is −0.009, with a 95% paired bootstrap interv
 
 | Latency, p50 / p95 ms | Loci | Elasticsearch wall | Elasticsearch `took` |
 | --- | ---: | ---: | ---: |
-| Text search, top 10, 480 queries | 17 / 74 | 2.0 / 4.1 | 1 / 3 |
-| Area Rugs by rating, category facet (1,316 matches) | 22 / 24 | 2.7 / 3.0 | 0 / 1 |
-| Rating ≥ 4.5 by reviews, class facet (28,399 matches) | 20 / 22 | 8.5 / 9.4 | 3 / 4 |
-| All products by rating count, offset 5,000, class facet | 11 / 13 | 14.9 / 18.2 | 9 / 11 |
-| "wood coffee table", top 20, class facet (22,223 matches) | 101 / 108 | 8.6 / 9.5 | 4 / 5 |
+| Text search, top 10, 480 queries | 19 / 56 | 2.1 / 4.2 | 1 / 3 |
+| Area Rugs by rating, category facet (1,316 matches) | 23 / 26 | 2.8 / 3.4 | 1 / 1 |
+| Rating ≥ 4.5 by reviews, class facet (28,399 matches) | 21 / 24 | 8.7 / 9.5 | 3 / 4 |
+| All products by rating count, offset 5,000, class facet | 11 / 12 | 14.2 / 15.6 | 9 / 11 |
+| "wood coffee table", top 20, class facet (22,223 matches) | 71 / 122 | 8.7 / 10.7 | 4 / 5 |
 
-All four listings return the same totals and facet counts on both engines. Loci's text search p99 is 116 ms, against 5.2 ms for Elasticsearch.
+All four listings return the same totals and facet counts on both engines. Loci's text search p99 is 90 ms, against 5.5 ms for Elasticsearch.
 
 Loci matches Elasticsearch on relevance and is faster on the deep page. It is still slower everywhere else:
 
-- **Text search is about 8 times slower at p50.** Loci reads each word's matches from SQLite's full-text index, which gives it the total and every match's bound without reading a document. It then reads products in order of their bound until no unread product can reach the page. A query like "togo chair" still reads about 5,000 products. Only a few hold "togo", so the rest of the top 10 comes from products that hold only "chair", and their bounds cannot tell them apart.
+- **Text search is about 9 times slower at p50.** Loci reads each word's matches from SQLite's full-text index, which gives it the total and every match's bound without reading a document. It then reads products in order of their bound until no unread product can reach the page. When many products share a bound, as in "togo chair", where most of the top 10 hold only "chair", it counts the rarer words' occurrences per product from the index to tell them apart. A median query still reads a few hundred products. Elasticsearch scores from postings that store each document's term frequency and skips blocks that cannot reach the top 10.
 - **Filtered listings are 2 to 8 times slower.** They are answered from the field indexes rather than by a scan.
 
 Building the indexes took 13.3 s for Loci and 8.5 s for Elasticsearch, including its merge to one segment.
 
-### Earlier run
+### Earlier runs
+
+Run the same day before per-product counts were added, the committed path gave text search 18.8 ms at p50, 79 ms at p95 and 131 ms at p99, and "wood coffee table" with its facet 99 ms. Relevance did not change.
+
 
 The first run of this benchmark, earlier on 2026-12-21, read and scored every match of any query word. Text search took 215 ms at p50, 936 ms at p95 and 1.4 s at p99, and "wood coffee table" with its facet took 567 ms. Its nDCG@10 was 0.6884. The current path gives 0.6880. On WANDS's product text, which is not all ASCII, SQLite's tokenizer and Loci's split a few words differently, and the current path counts words as the index does.

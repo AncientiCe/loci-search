@@ -1,7 +1,7 @@
 use super::{ACCESS, Document, Snapshot};
 use anyhow::{Result, ensure};
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{params, params_from_iter};
+use rusqlite::{OptionalExtension, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value};
 use std::borrow::Cow;
@@ -744,6 +744,7 @@ fn rank_candidates(
     matches: &mut [(Document, f64)],
     words: &BTreeSet<String>,
     prefixes: &[String],
+    analyzed: &[super::analysis::Query],
     boosts: &BTreeMap<String, f64>,
     population: usize,
 ) {
@@ -775,6 +776,23 @@ fn rank_candidates(
             };
             for v in field_values(value).iter().filter_map(Value::as_str) {
                 add(key, v, default);
+            }
+        }
+        // An analyzed field's tokens count under their own stored words, so a token never
+        // shares document frequency with a plain term of the same spelling.
+        for query in analyzed {
+            let Some(value) = doc.fields.get(&query.field) else {
+                continue;
+            };
+            let weight = boosts.get(&query.field).copied().unwrap_or(1.0);
+            for text in field_values(value).iter().filter_map(Value::as_str) {
+                for token in query.index.analyze(text) {
+                    if query.tokens.contains(&token) {
+                        *frequency
+                            .entry(super::analysis::word(&query.field, &token))
+                            .or_default() += weight;
+                    }
+                }
             }
         }
         for term in frequency.keys() {
@@ -908,6 +926,7 @@ impl Snapshot {
         if listing && let Some(page) = self.listing(request, principals, &settings)? {
             return Ok(page);
         }
+        let analyzed = super::analysis::query(&settings, text)?;
         let mut synonyms: BTreeMap<String, Vec<String>> = settings
             .get("synonyms")
             .cloned()
@@ -1034,6 +1053,55 @@ impl Snapshot {
                     matches.push((doc, 0.0));
                 }
             }
+            drop(rows);
+            drop(stmt);
+            // Fields with an analyzer match through their stored words. An n-gram field needs
+            // half of the query's grams, counted per row ID before any document is read.
+            let mut seen: BTreeSet<String> = matches.iter().map(|(d, _)| d.id.clone()).collect();
+            for query in &analyzed {
+                let mut counts = std::collections::HashMap::<i64, usize>::new();
+                let mut postings = self.db.prepare_cached(
+                    "SELECT rowid FROM loci_analyzed WHERE loci_analyzed MATCH ?1",
+                )?;
+                for token in &query.tokens {
+                    let word = super::analysis::word(&query.field, token);
+                    let mut rows = postings.query([format!("\"{word}\"")])?;
+                    while let Some(row) = rows.next()? {
+                        *counts.entry(row.get(0)?).or_default() += 1;
+                    }
+                }
+                let needed = query.needed();
+                let mut found: Vec<i64> = counts
+                    .into_iter()
+                    .filter(|(_, n)| *n >= needed)
+                    .map(|(rowid, _)| rowid)
+                    .collect();
+                found.sort_unstable();
+                let mut body = self.db.prepare_cached(&format!(
+                    "SELECT d.body FROM loci_documents d WHERE d.rowid=?3 AND d.idx=?1{ACCESS}"
+                ))?;
+                let principals = serde_json::to_string(principals)?;
+                for rowid in found {
+                    let Some(text) = body
+                        .query_row(params![self.index, principals, rowid], |r| {
+                            r.get::<_, String>(0)
+                        })
+                        .optional()?
+                    else {
+                        continue;
+                    };
+                    let doc: Document = serde_json::from_str(&text)?;
+                    if !seen.contains(&doc.id)
+                        && request
+                            .filter
+                            .as_ref()
+                            .is_none_or(|f| f.matches(&doc, &settings))
+                    {
+                        seen.insert(doc.id.clone());
+                        matches.push((doc, 0.0));
+                    }
+                }
+            }
             if request.sort.is_empty() && matches.len() > 1 {
                 let population = if let Some(filter) = &request.filter {
                     let mut count = 0;
@@ -1051,7 +1119,14 @@ impl Snapshot {
                         |r| r.get(0),
                     )?
                 };
-                rank_candidates(&mut matches, &words, &prefixes, &boosts, population);
+                rank_candidates(
+                    &mut matches,
+                    &words,
+                    &prefixes,
+                    &analyzed,
+                    &boosts,
+                    population,
+                );
             }
             if question && request.sort.is_empty() && !matches.is_empty() {
                 let top = matches
@@ -1100,7 +1175,14 @@ impl Snapshot {
                         for (_, score) in &mut matches {
                             *score = 0.0;
                         }
-                        rank_candidates(&mut matches, &words, &prefixes, &boosts, population);
+                        rank_candidates(
+                            &mut matches,
+                            &words,
+                            &prefixes,
+                            &analyzed,
+                            &boosts,
+                            population,
+                        );
                     }
                 }
             }

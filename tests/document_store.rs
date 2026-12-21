@@ -1497,3 +1497,73 @@ fn an_alias_switches_readers_to_a_rebuilt_index_at_once() -> Result<()> {
     assert_eq!(catalog.resolve("products")?, "products");
     Ok(())
 }
+
+#[test]
+fn analyzed_fields_find_prefixes_typos_and_folded_letters() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let catalog = Catalog::open(dir.path().join("catalog.sqlite"))?;
+    catalog.create_index_with_settings(
+        "shop",
+        &json!({
+            "analyzers": {
+                "prefixes": {"filters": ["lowercase", "ascii_folding", {"edge_ngram": {"min": 1, "max": 15}}]},
+                "trigrams": {"filters": ["lowercase", "ascii_folding", {"ngram": {"min": 3, "max": 3}}]},
+            },
+            "mappings": {
+                "name": {"type": "text", "analyzer": "prefixes", "search_analyzer": "folding"},
+                "brand": {"type": "keyword", "analyzer": "trigrams"},
+            },
+            "boosts": {"name": 3.0},
+        }),
+    )?;
+    catalog.bulk(
+        "shop",
+        &[
+            doc(
+                "lamp",
+                "1",
+                "",
+                json!({"name": "Crème lantern", "brand": "Lumière"}),
+                &[],
+            ),
+            doc(
+                "cable",
+                "1",
+                "",
+                json!({"name": "LAN cable", "brand": "Netgear"}),
+                &[],
+            ),
+            doc(
+                "chair",
+                "1",
+                "",
+                json!({"name": "Desk chair", "brand": "Steelcase"}),
+                &[],
+            ),
+        ],
+    )?;
+    let ids = |text: &str| -> Result<Vec<String>> {
+        Ok(catalog
+            .search("shop", &request(json!({"text": text})), &[])?
+            .hits
+            .into_iter()
+            .map(|d| d.id)
+            .collect())
+    };
+    // Edge n-grams of the name answer a typed prefix, folded like the stored name.
+    assert_eq!(ids("creme lant")?, ["lamp"]);
+    assert_eq!(ids("la")?, ["cable", "lamp"]);
+    // Brand trigrams tolerate a typo: most of the query's grams must match.
+    assert_eq!(ids("steelcsae")?, ["chair"]);
+    assert_eq!(ids("lumiere")?, ["lamp"]);
+    assert!(ids("zzzz")?.is_empty());
+    assert!(
+        catalog
+            .create_index_with_settings(
+                "bad",
+                &json!({"mappings":{"n":{"type":"text","analyzer":"nope"}}})
+            )
+            .is_err()
+    );
+    Ok(())
+}

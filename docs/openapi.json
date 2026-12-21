@@ -100,7 +100,7 @@
           },
           "mappings": {
             "type": "object",
-            "description": "Field name to type: keyword, text, number, integer, boolean or date, with [] or array: true for arrays, or {\"type\": \"nested\", \"properties\": {...}} for a list of objects with typed properties. A name with * is a pattern for the fields it matches; a field's own entry wins, then the longest pattern."
+            "description": "Field name to type: keyword, text, number, integer, boolean or date, with [] or array: true for arrays, or {\"type\": \"nested\", \"properties\": {...}} for a list of objects with typed properties. A text or keyword field may name an analyzer and a search_analyzer from the analyzers setting or the built-in standard, folding and keyword. A name with * is a pattern for the fields it matches; a field's own entry wins, then the longest pattern."
           },
           "stream": {
             "type": "object",
@@ -126,6 +126,10 @@
                 "default": true
               }
             }
+          },
+          "analyzers": {
+            "description": "Named analyzer chains: tokenizer (standard, whitespace, keyword, or {\"pattern\": regex}) and filters (lowercase, ascii_folding, {\"edge_ngram\": {\"min\", \"max\"}}, {\"ngram\": {\"min\", \"max\"}}).",
+            "type": "object"
           },
           "default_visibility": {
             "enum": [

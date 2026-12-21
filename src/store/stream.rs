@@ -163,6 +163,7 @@ impl Catalog {
             }
         }
         typed.apply(&tx, index)?;
+        tx.execute("DELETE FROM loci_analyzed WHERE rowid IN (SELECT d.rowid FROM loci_events e JOIN loci_documents d ON d.idx=e.idx AND d.id=e.id WHERE e.idx=? AND e.occurred<?)",params![index,cutoff])?;
         tx.execute("DELETE FROM loci_fts WHERE rowid IN (SELECT d.rowid FROM loci_events e JOIN loci_documents d ON d.idx=e.idx AND d.id=e.id WHERE e.idx=? AND e.occurred<?)",params![index,cutoff])?;
         let changed=tx.execute("DELETE FROM loci_documents WHERE idx=?1 AND id IN (SELECT id FROM loci_events WHERE idx=?1 AND occurred<?2)",params![index,cutoff])?;
         if changed > 0 {

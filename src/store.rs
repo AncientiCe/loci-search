@@ -1,5 +1,6 @@
 //! Durable named indexes, atomic document batches and permission-scoped snapshots.
 
+mod analysis;
 mod changes;
 mod cursor;
 mod encoded;
@@ -139,6 +140,8 @@ impl Catalog {
                  result TEXT NOT NULL,
                  PRIMARY KEY(idx, key)
              ) WITHOUT ROWID;
+             -- Words of fields with an analyzer, one row per document under its row ID.
+             CREATE VIRTUAL TABLE IF NOT EXISTS loci_analyzed USING fts5(words, tokenize='ascii');
              CREATE TABLE IF NOT EXISTS loci_aliases (
                  name TEXT PRIMARY KEY,
                  idx TEXT NOT NULL REFERENCES loci_indexes(name)
@@ -342,6 +345,7 @@ impl Catalog {
                 Mutation::Delete { id } => {
                     ensure!(!id.trim().is_empty(), "empty document ID");
                     tx.execute("DELETE FROM loci_fts WHERE rowid=(SELECT rowid FROM loci_documents WHERE idx=?1 AND id=?2)", params![index,id])?;
+                    tx.execute("DELETE FROM loci_analyzed WHERE rowid=(SELECT rowid FROM loci_documents WHERE idx=?1 AND id=?2)", params![index,id])?;
                     let stored: Option<(i64, String)> = tx
                         .query_row(
                             "SELECT rowid, body FROM loci_documents WHERE idx=?1 AND id=?2",
@@ -491,6 +495,15 @@ fn upsert(
     }
     db.execute("INSERT INTO loci_fts(rowid,idx,doc_id,identifiers,title,text,attributes) VALUES(?1,?2,?3,?4,?5,?6,?7)",
         params![rowid, index, document.id, identifiers, document.fields.get("title").and_then(Value::as_str).unwrap_or(""), document.text, attributes])?;
+    db.execute("DELETE FROM loci_analyzed WHERE rowid=?1", [rowid])?;
+    let words = analysis::words(settings, &document.fields)?;
+    if !words.is_empty() {
+        let words: Vec<String> = words.into_iter().collect();
+        db.execute(
+            "INSERT INTO loci_analyzed(rowid, words) VALUES(?1, ?2)",
+            params![rowid, words.join(" ")],
+        )?;
+    }
     Ok(changed)
 }
 

@@ -13,9 +13,10 @@ pub(super) fn kind(declaration: &Value) -> Result<(&str, bool)> {
             .as_object()
             .ok_or_else(|| anyhow::anyhow!("invalid field mapping"))?;
         ensure!(
-            object
-                .keys()
-                .all(|k| k == "type" || k == "array" || k == "properties"),
+            object.keys().all(|k| matches!(
+                k.as_str(),
+                "type" | "array" | "properties" | "analyzer" | "search_analyzer"
+            )),
             "unknown field mapping option"
         );
         if let Some(properties) = object.get("properties") {
@@ -106,6 +107,7 @@ pub(super) fn validate_settings(settings: &Value) -> Result<()> {
             "retrieval_profile must be palace"
         );
     }
+    super::analysis::validate(settings)?;
     StreamPolicy::from_settings(settings)?;
     Ok(())
 }

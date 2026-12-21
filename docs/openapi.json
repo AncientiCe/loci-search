@@ -169,6 +169,11 @@
           "aggregations": {
             "type": "object"
           },
+          "facet_filters": {
+            "description": "Exact search only. Filters on hits that a facet of the same key ignores, for multi-select facets. A key is a facet field, or path:name for one name of a nested facet. Hits match filter and every facet filter; each facet counts the matches of filter and every other facet filter. They do not change text ranking.",
+            "type": "object",
+            "additionalProperties": {"type": "object"}
+          },
           "nested_facets": {
             "description": "Exact search only. For each nested field (path), the documents counted per value of the value property under each value of the name property.",
             "type": "array",

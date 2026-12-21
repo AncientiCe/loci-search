@@ -1375,3 +1375,60 @@ fn nested_attributes_match_within_one_object_and_facet_per_name() -> Result<()> 
     );
     Ok(())
 }
+
+#[test]
+fn a_facet_ignores_its_own_selection_and_respects_the_others() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let catalog = Catalog::open(dir.path().join("catalog.sqlite"))?;
+    catalog.create_index_with_settings(
+        "shop",
+        &json!({"mappings":{"brand":"keyword","attributes":{"type":"nested","properties":{"name":"keyword","value":"keyword"}}}}),
+    )?;
+    let item = |id: &str, brand: &str, color: &str| {
+        doc(
+            id,
+            "1",
+            "",
+            json!({"brand": brand, "attributes": [{"name": "color", "value": color}]}),
+            &[],
+        )
+    };
+    catalog.bulk(
+        "shop",
+        &[
+            item("a", "acme", "red"),
+            item("b", "acme", "blue"),
+            item("c", "zeta", "red"),
+            item("d", "zeta", "green"),
+        ],
+    )?;
+    let page = catalog.search(
+        "shop",
+        &request(json!({
+            "facets": ["brand"],
+            "nested_facets": [{"path":"attributes","name":"name","value":"value"}],
+            "facet_filters": {
+                "brand": {"op":"eq","field":"brand","value":"acme"},
+                "attributes:color": {"op":"nested","path":"attributes","filter":{"op":"and","filters":[
+                    {"op":"eq","field":"name","value":"color"},
+                    {"op":"eq","field":"value","value":"red"}]}},
+            },
+        })),
+        &[],
+    )?;
+    let ids: Vec<_> = page.hits.iter().map(|d| d.id.as_str()).collect();
+    assert_eq!(ids, ["a"]);
+    // Brands among red items, whichever brand is selected.
+    let brands: Vec<_> = page.facets["brand"]
+        .iter()
+        .map(|b| (b.value.as_str().unwrap(), b.count))
+        .collect();
+    assert_eq!(brands, [("acme", 1), ("zeta", 1)]);
+    // Colors among acme items, whichever color is selected.
+    let colors: Vec<_> = page.nested_facets["attributes"]["color"]
+        .iter()
+        .map(|b| (b.value.as_str().unwrap(), b.count))
+        .collect();
+    assert_eq!(colors, [("blue", 1), ("red", 1)]);
+    Ok(())
+}

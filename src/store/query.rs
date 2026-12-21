@@ -144,6 +144,11 @@ pub struct SearchRequest {
     /// One hit per value of a field; `offset` and `limit` then count groups.
     pub group: Option<Group>,
     pub nested_facets: Vec<NestedFacet>,
+    /// Filters on hits that a facet of the same key ignores, for multi-select facets. A key
+    /// is a facet field, or `path:name` for one name of a nested facet. Hits match `filter`
+    /// and every facet filter; each facet counts the matches of `filter` and of every other
+    /// facet filter. Like Elasticsearch's `post_filter`, they leave text ranking alone.
+    pub facet_filters: BTreeMap<String, Filter>,
 }
 
 impl Default for SearchRequest {
@@ -164,11 +169,12 @@ impl Default for SearchRequest {
             match_limit: 100_000,
             group: None,
             nested_facets: Vec::new(),
+            facet_filters: BTreeMap::new(),
         }
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Bucket {
     pub value: Value,
     pub count: usize,
@@ -1091,6 +1097,57 @@ impl Snapshot {
                 a.id.cmp(&b.id)
             }
         });
+        // With facet filters, `matches` holds what `filter` matches; hits pass every facet
+        // filter as well, and each facet with its own filter counts what passes the others.
+        let keys: Vec<&String> = request.facet_filters.keys().collect();
+        let passes: Vec<Vec<bool>> = matches
+            .iter()
+            .map(|(doc, _)| {
+                request
+                    .facet_filters
+                    .values()
+                    .map(|filter| filter.matches(doc, &settings))
+                    .collect()
+            })
+            .collect();
+        let without = |key: Option<&String>| -> Vec<(Document, f64)> {
+            matches
+                .iter()
+                .zip(&passes)
+                .filter(|(_, pass)| pass.iter().zip(&keys).all(|(ok, k)| *ok || Some(*k) == key))
+                .map(|(m, _)| m.clone())
+                .collect()
+        };
+        let mut facet_sets = BTreeMap::new();
+        for key in request
+            .facets
+            .iter()
+            .filter(|k| request.facet_filters.contains_key(*k))
+        {
+            facet_sets.insert(
+                key.clone(),
+                facets(&without(Some(key)), std::slice::from_ref(key)),
+            );
+        }
+        let mut name_sets = Vec::new();
+        for spec in &request.nested_facets {
+            for key in keys.iter().copied() {
+                if let Some(name) = key
+                    .strip_prefix(&spec.path)
+                    .and_then(|rest| rest.strip_prefix(':'))
+                {
+                    let counted = nested_facets(&without(Some(key)), std::slice::from_ref(spec))?;
+                    let buckets = counted
+                        .get(&spec.path)
+                        .and_then(|names| names.get(name))
+                        .cloned();
+                    name_sets.push((spec.path.clone(), name.to_owned(), buckets));
+                }
+            }
+        }
+        if !keys.is_empty() {
+            matches = without(None);
+        }
         let cap = request.match_limit.clamp(1, 100_000);
         let (exact, limit_reason) = if matches.len() > cap {
             matches.truncate(cap);
@@ -1098,8 +1155,16 @@ impl Snapshot {
         } else {
             (true, None)
         };
-        let facets = facets(&matches, &request.facets);
-        let nested_facets = nested_facets(&matches, &request.nested_facets)?;
+        let mut facets = facets(&matches, &request.facets);
+        facets.extend(facet_sets.into_values().flatten());
+        let mut nested_facets = nested_facets(&matches, &request.nested_facets)?;
+        for (path, name, buckets) in name_sets {
+            let names = nested_facets.entry(path).or_default();
+            match buckets {
+                Some(buckets) => names.insert(name, buckets),
+                None => names.remove(&name),
+            };
+        }
         let aggregations = request
             .aggregations
             .iter()

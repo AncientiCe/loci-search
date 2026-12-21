@@ -10,8 +10,8 @@
 use super::fields;
 use super::fields::FacetValues;
 use super::query::{
-    Bucket, Direction, Group, NestedFacet, SearchPage, SearchRequest, bucket_order, compare,
-    compare_hits, group_key, group_page,
+    Bucket, Direction, Filter, Group, NestedFacet, SearchPage, SearchRequest, bucket_order,
+    compare, compare_hits, group_key, group_page,
 };
 use super::{Document, Snapshot};
 use anyhow::{Result, ensure};
@@ -31,12 +31,41 @@ enum Order {
 /// The parts of a request the index path can answer, or `None` to scan instead.
 struct Plan {
     order: Order,
-    /// The filter's candidate row IDs as SQL, if it has a filter.
-    candidates: Option<String>,
-    params: Vec<Sql>,
 }
 
-fn plan(snapshot: &Snapshot, request: &SearchRequest, settings: &Value) -> Result<Option<Plan>> {
+/// `filter` and every facet filter but `except`'s, as one filter, or `None` for none.
+fn combined(request: &SearchRequest, except: Option<&str>) -> Option<Filter> {
+    let filters: Vec<Filter> = request
+        .filter
+        .iter()
+        .chain(
+            request
+                .facet_filters
+                .iter()
+                .filter(|(key, _)| Some(key.as_str()) != except)
+                .map(|(_, filter)| filter),
+        )
+        .cloned()
+        .collect();
+    match filters.len() {
+        0 => None,
+        1 => filters.into_iter().next(),
+        _ => Some(Filter::And { filters }),
+    }
+}
+
+/// The readable matches of one filter: the SQL that lists their row IDs (`None` for every
+/// document of an open index), how a query on `d` keeps to them, and their count.
+struct Selection {
+    candidates: Option<String>,
+    restrict: String,
+    scope: &'static str,
+    access: &'static str,
+    params: Vec<Sql>,
+    total: usize,
+}
+
+fn plan(request: &SearchRequest, settings: &Value) -> Result<Option<Plan>> {
     if !request.text.trim().is_empty()
         || request.cursor.is_some()
         || request.nested_facets.iter().any(|spec| {
@@ -54,22 +83,14 @@ fn plan(snapshot: &Snapshot, request: &SearchRequest, settings: &Value) -> Resul
     {
         return Ok(None);
     }
-    let mut params = vec![
-        Sql::Text(snapshot.index.clone()),
-        Sql::Null, // the principals, bound per query
-    ];
-    let candidates = match &request.filter {
-        None => None,
-        Some(filter) => {
-            if !fields::exact(filter, settings) {
-                return Ok(None);
-            }
-            let Some(sql) = fields::candidates(filter, settings, &mut params) else {
-                return Ok(None);
-            };
-            Some(sql)
-        }
-    };
+    if request
+        .filter
+        .iter()
+        .chain(request.facet_filters.values())
+        .any(|filter| !fields::exact(filter, settings))
+    {
+        return Ok(None);
+    }
     let order = match request.sort.as_slice() {
         [] => Order::Id(Direction::Asc),
         [only] if only.field == "id" => Order::Id(only.direction),
@@ -78,11 +99,7 @@ fn plan(snapshot: &Snapshot, request: &SearchRequest, settings: &Value) -> Resul
             None => return Ok(None),
         },
     };
-    Ok(Some(Plan {
-        order,
-        candidates,
-        params,
-    }))
+    Ok(Some(Plan { order }))
 }
 
 /// A grouped page: hits, their inner hits, and the number of groups.
@@ -146,21 +163,11 @@ impl Snapshot {
         principals: &[String],
         settings: &Value,
     ) -> Result<Option<SearchPage>> {
-        let Some(mut plan) = plan(self, request, settings)? else {
+        let Some(Plan { order }) = plan(request, settings)? else {
             return Ok(None);
         };
-        plan.params[1] = Sql::Text(serde_json::to_string(principals)?);
-        let Plan {
-            order,
-            candidates,
-            params,
-        } = plan;
-        // The unary plus on `d.idx` keeps SQLite from walking the whole index by name and
-        // testing each row against the candidates.
-        let (scope, restrict) = match &candidates {
-            None => ("d.idx=?1", String::new()),
-            Some(sql) => ("+d.idx=?1", format!(" AND d.rowid IN ({sql})")),
-        };
+        let readers = principals;
+        let principals = Sql::Text(serde_json::to_string(principals)?);
         // Every document is readable by everyone: the index is public and no document
         // names readers. Then counts and the sort walk never need the documents table.
         let open = public(settings)
@@ -174,45 +181,49 @@ impl Snapshot {
                     [&self.index],
                     |r| r.get::<_, bool>(0),
                 )?;
-        let access = access(settings, principals);
-        // A filtered or access-checked listing stores the readable matching row IDs once in
-        // a temporary table keyed by row ID; the count, facets and sort walk then read it
-        // instead of each rebuilding the candidates and checking access row by row.
-        let (candidates, restrict, scope, access, params, total) = if candidates.is_some() || !open
-        {
-            let source = match &candidates {
-                Some(sql) if open => format!("SELECT doc FROM ({sql}) WHERE ?2 IS NOT NULL"),
-                _ => {
-                    format!("SELECT d.rowid FROM loci_documents d WHERE {scope}{restrict}{access}")
-                }
-            };
-            self.db.execute_batch(
-                "CREATE TEMP TABLE IF NOT EXISTS loci_listing(doc INTEGER PRIMARY KEY);
-                 DELETE FROM temp.loci_listing;",
-            )?;
-            let total = self.db.execute(
-                &format!("INSERT OR IGNORE INTO temp.loci_listing(doc) {source}"),
-                params_from_iter(&params),
-            )?;
-            (
-                Some("SELECT doc FROM temp.loci_listing".to_owned()),
-                " AND d.rowid IN temp.loci_listing".to_owned(),
-                "+d.idx=?1",
-                " AND ?2 IS NOT NULL",
-                params[..2].to_vec(),
-                total,
-            )
-        } else {
-            let total = self.db.query_row(
-                &format!("SELECT count(*) FROM loci_documents d WHERE {scope}{access}"),
-                params_from_iter(&params),
-                |r| r.get(0),
-            )?;
-            (None, restrict, scope, access, params, total)
+        let Some(hits) = self.select(
+            "loci_listing",
+            combined(request, None).as_ref(),
+            settings,
+            (readers, &principals),
+            open,
+        )?
+        else {
+            return Ok(None);
         };
+        let Selection {
+            candidates,
+            restrict,
+            scope,
+            access,
+            params,
+            total,
+        } = self.reuse(&hits);
         let mut facets = BTreeMap::new();
         for key in &request.facets {
-            let Some(buckets) = self.facet(key, settings, candidates.as_deref(), &params)? else {
+            let own = request.facet_filters.contains_key(key);
+            let selection = if own {
+                let Some(selection) = self.select(
+                    "loci_facet",
+                    combined(request, Some(key)).as_ref(),
+                    settings,
+                    (readers, &principals),
+                    open,
+                )?
+                else {
+                    return Ok(None);
+                };
+                selection
+            } else {
+                self.reuse(&hits)
+            };
+            let Some(buckets) = self.facet(
+                key,
+                settings,
+                selection.candidates.as_deref(),
+                &selection.params,
+            )?
+            else {
                 return Ok(None);
             };
             facets.insert(key.clone(), buckets);
@@ -223,10 +234,43 @@ impl Snapshot {
                 !nested_facets.contains_key(&spec.path),
                 "one nested facet per path"
             );
-            let Some(names) = self.nested_facet(spec, settings, candidates.as_deref(), &params)?
+            let Some(mut names) =
+                self.nested_facet(spec, settings, candidates.as_deref(), &params, None)?
             else {
                 return Ok(None);
             };
+            for key in request.facet_filters.keys() {
+                let Some(name) = key
+                    .strip_prefix(&spec.path)
+                    .and_then(|rest| rest.strip_prefix(':'))
+                else {
+                    continue;
+                };
+                let Some(selection) = self.select(
+                    "loci_facet",
+                    combined(request, Some(key)).as_ref(),
+                    settings,
+                    (readers, &principals),
+                    open,
+                )?
+                else {
+                    return Ok(None);
+                };
+                let Some(mut one) = self.nested_facet(
+                    spec,
+                    settings,
+                    selection.candidates.as_deref(),
+                    &selection.params,
+                    Some(name),
+                )?
+                else {
+                    return Ok(None);
+                };
+                match one.remove(name) {
+                    Some(buckets) => names.insert(name.to_owned(), buckets),
+                    None => names.remove(name),
+                };
+            }
             nested_facets.insert(spec.path.clone(), names);
         }
         if let Some(group) = &request.group {
@@ -547,6 +591,75 @@ impl Snapshot {
         Ok(!large)
     }
 
+    /// The readable matches of `filter`, stored in the temporary table `table` unless the
+    /// index is open and there is no filter. `None` when the filter has no candidates.
+    fn select(
+        &self,
+        table: &str,
+        filter: Option<&Filter>,
+        settings: &Value,
+        (readers, principals): (&[String], &Sql),
+        open: bool,
+    ) -> Result<Option<Selection>> {
+        let mut params = vec![Sql::Text(self.index.clone()), principals.clone()];
+        // An `and` of nothing matches everything and lists no candidates.
+        let candidates = filter.and_then(|f| fields::candidates(f, settings, &mut params));
+        let check = access(settings, readers);
+        if candidates.is_none() && open {
+            let total = self.db.query_row(
+                &format!("SELECT count(*) FROM loci_documents d WHERE d.idx=?1{check}"),
+                params_from_iter(&params[..2]),
+                |r| r.get(0),
+            )?;
+            return Ok(Some(Selection {
+                candidates: None,
+                restrict: String::new(),
+                scope: "d.idx=?1",
+                access: check,
+                params: params[..2].to_vec(),
+                total,
+            }));
+        }
+        // The unary plus on `d.idx` keeps SQLite from walking the whole index by name and
+        // testing each row against the candidates.
+        let source = match &candidates {
+            Some(sql) if open => format!("SELECT doc FROM ({sql}) WHERE ?2 IS NOT NULL"),
+            Some(sql) => format!(
+                "SELECT d.rowid FROM loci_documents d WHERE +d.idx=?1 AND d.rowid IN ({sql}){check}"
+            ),
+            None => format!("SELECT d.rowid FROM loci_documents d WHERE d.idx=?1{check}"),
+        };
+        // The readable matches are stored once, keyed by row ID; counts, facets and the
+        // sort walk then read them instead of each rebuilding the candidates.
+        self.db.execute_batch(&format!(
+            "CREATE TEMP TABLE IF NOT EXISTS {table}(doc INTEGER PRIMARY KEY);
+             DELETE FROM temp.{table};"
+        ))?;
+        let total = self.db.execute(
+            &format!("INSERT OR IGNORE INTO temp.{table}(doc) {source}"),
+            params_from_iter(&params),
+        )?;
+        Ok(Some(Selection {
+            candidates: Some(format!("SELECT doc FROM temp.{table}")),
+            restrict: format!(" AND d.rowid IN temp.{table}"),
+            scope: "+d.idx=?1",
+            access: " AND ?2 IS NOT NULL",
+            params: params[..2].to_vec(),
+            total,
+        }))
+    }
+
+    fn reuse(&self, selection: &Selection) -> Selection {
+        Selection {
+            candidates: selection.candidates.clone(),
+            restrict: selection.restrict.clone(),
+            scope: selection.scope,
+            access: selection.access,
+            params: selection.params.clone(),
+            total: selection.total,
+        }
+    }
+
     /// A nested facet counted from its pair rows, or `None` when an integer value is too large
     /// for its stored `f64` to stand for it alone.
     fn nested_facet(
@@ -555,14 +668,23 @@ impl Snapshot {
         settings: &Value,
         candidates: Option<&str>,
         params: &[Sql],
+        only: Option<&str>,
     ) -> Result<Option<BTreeMap<String, Vec<Bucket>>>> {
         let Some((table, values, low, high, suffix)) =
             fields::nested_facet_table(settings, &spec.path, &spec.name, &spec.value)
         else {
             return Ok(None);
         };
+        // One name's rows start with `low`, the name and a separator.
+        let high = match only {
+            Some(name) => format!("{low}{name}\u{2}"),
+            None => high,
+        };
         let mut params = params.to_vec();
-        params.push(Sql::Text(low.clone()));
+        params.push(Sql::Text(match only {
+            Some(name) => format!("{low}{name}{}", super::mapping::PAIR),
+            None => low.clone(),
+        }));
         params.push(Sql::Text(high));
         let (lo, hi) = (params.len() - 1, params.len());
         let only = candidates.map_or(String::new(), |sql| format!(" AND f.doc IN ({sql})"));
@@ -975,6 +1097,7 @@ mod tests {
         let mut faceted = 0;
         let mut grouped = 0;
         let mut nested = 0;
+        let mut multi = 0;
         let mut nested_filters = 0;
         for _ in 0..3000 {
             let mut request = json!({
@@ -1015,6 +1138,39 @@ mod tests {
                 }]);
             }
             if random.below(3) == 0 {
+                let mut chosen = serde_json::Map::new();
+                for _ in 0..random.below(3) + 1 {
+                    let key = random.pick(&[
+                        "name",
+                        "tags",
+                        "open",
+                        "qty",
+                        "attributes:color",
+                        "attributes:size",
+                    ]);
+                    let filter = if let Some(name) = key.strip_prefix("attributes:") {
+                        json!({"op":"nested","path":"attributes","filter":{"op":"and","filters":[
+                            {"op":"eq","field":"name","value":name},
+                            inner(&mut random, 0)]}})
+                    } else {
+                        let sample = value(&mut random, key);
+                        let sample = sample
+                            .as_array()
+                            .and_then(|a| a.first().cloned())
+                            .unwrap_or(sample);
+                        match random.below(3) {
+                            0 => json!({"op":"eq","field":key,"value":sample}),
+                            1 => json!({"op":"or","filters":[
+                                {"op":"eq","field":key,"value":sample},
+                                {"op":"eq","field":key,"value":value(&mut random, key)}]}),
+                            _ => json!({"op":"range","field":key,"gte":sample}),
+                        }
+                    };
+                    chosen.insert(key.into(), filter);
+                }
+                request["facet_filters"] = Value::Object(chosen);
+            }
+            if random.below(3) == 0 {
                 request["group"] = json!({
                     "field": random.pick(&["name", "qty", "open", "stock.a", "fields.name", "tags", "price"]),
                     "size": random.below(4),
@@ -1050,6 +1206,9 @@ mod tests {
             if !listed.nested_facets.is_empty() {
                 nested += 1;
             }
+            if !request.facet_filters.is_empty() {
+                multi += 1;
+            }
             if context.contains("\"nested\"") {
                 nested_filters += 1;
             }
@@ -1077,6 +1236,10 @@ mod tests {
         assert!(
             nested > 150,
             "only {nested} nested facets took the index path"
+        );
+        assert!(
+            multi > 150,
+            "only {multi} requests with facet filters took the index path"
         );
         assert!(
             nested_filters > 100,

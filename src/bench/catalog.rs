@@ -37,6 +37,8 @@ pub struct CatalogReport {
     /// Loci minus Elasticsearch nDCG@10, paired by query.
     ndcg10_difference: Option<Interval>,
     text_latency: BTreeMap<&'static str, Latency>,
+    /// Per engine, the five queries with the highest median time.
+    slowest_queries: BTreeMap<&'static str, Vec<(String, f64)>>,
     listings: Vec<Listing>,
 }
 
@@ -118,13 +120,15 @@ pub fn run(settings: &Settings) -> Result<CatalogReport> {
     let mut quality = BTreeMap::new();
     let mut per_query = BTreeMap::<&'static str, Vec<f64>>::new();
     let mut latency = BTreeMap::<&'static str, (Vec<f64>, Vec<f64>)>::new();
+    let mut slowest_queries = BTreeMap::new();
     for engine in ["loci", "elasticsearch"] {
         let mut ndcg = Vec::new();
         let mut exact = 0.0;
         let mut unjudged = 0.0;
         let (wall, took) = latency.entry(engine).or_default();
+        let mut times = vec![Vec::new(); judged.len()];
         for round in 0..=settings.rounds {
-            for judged in &judged {
+            for (number, judged) in judged.iter().enumerate() {
                 let started = Instant::now();
                 let (ids, server) = if engine == "loci" {
                     let request = SearchRequest {
@@ -154,6 +158,7 @@ pub fn run(settings: &Settings) -> Result<CatalogReport> {
                         / 10.0;
                 } else {
                     wall.push(elapsed);
+                    times[number].push(elapsed);
                     took.extend(server);
                 }
             }
@@ -168,6 +173,14 @@ pub fn run(settings: &Settings) -> Result<CatalogReport> {
             },
         );
         per_query.insert(engine, ndcg);
+        let mut medians: Vec<(String, f64)> = judged
+            .iter()
+            .zip(&mut times)
+            .map(|(judged, times)| (judged.query.clone(), percentile(times, 0.5)))
+            .collect();
+        medians.sort_by(|a, b| b.1.total_cmp(&a.1));
+        medians.truncate(5);
+        slowest_queries.insert(engine, medians);
     }
     let differences = per_query["loci"]
         .iter()
@@ -241,6 +254,7 @@ pub fn run(settings: &Settings) -> Result<CatalogReport> {
         quality,
         ndcg10_difference: bootstrap(&differences),
         text_latency,
+        slowest_queries,
         listings,
     })
 }

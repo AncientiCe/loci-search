@@ -542,7 +542,7 @@ pub(super) fn compare_hits(
         .unwrap_or_else(|| left.id.cmp(&right.id))
 }
 
-fn exact_identifier(doc: &Document, text: &str) -> bool {
+pub(super) fn exact_identifier(doc: &Document, text: &str) -> bool {
     doc.id.eq_ignore_ascii_case(text)
         || doc
             .fields
@@ -703,7 +703,7 @@ fn metric(matches: &[(Document, f64)], spec: &Metric) -> Result<Value> {
     })
 }
 
-fn offsets(text: &str, terms: &BTreeSet<String>, prefixes: &[String]) -> Vec<Highlight> {
+pub(super) fn offsets(text: &str, terms: &BTreeSet<String>, prefixes: &[String]) -> Vec<Highlight> {
     let mut result = Vec::new();
     let mut start = None;
     for (end, ch) in text
@@ -729,7 +729,7 @@ fn offsets(text: &str, terms: &BTreeSet<String>, prefixes: &[String]) -> Vec<Hig
 // BM25 uses k1=1.2 and b=0 here; field weights are applied to term frequencies.
 /// Terms from the best hit that can pull a second document into a long question.
 /// Short queries stay exact: a SKU or an identifier must not grow a new candidate set.
-fn evidence_terms(top: &Document, query: &BTreeSet<String>) -> Vec<String> {
+pub(super) fn evidence_terms(top: &Document, query: &BTreeSet<String>) -> Vec<String> {
     let mut terms: Vec<String> = crate::terms(&top.text)
         .filter(|term| term.chars().count() >= 5 && !query.contains(term))
         .collect::<BTreeSet<_>>()
@@ -740,6 +740,76 @@ fn evidence_terms(top: &Document, query: &BTreeSet<String>) -> Vec<String> {
     terms
 }
 
+/// A document's weighted frequency of each query word, and of each word that begins like a
+/// typed prefix, which counts at half weight; analyzed fields count under their own words.
+pub(super) fn frequency(
+    doc: &Document,
+    words: &BTreeSet<String>,
+    prefixes: &[String],
+    analyzed: &[super::analysis::Query],
+    boosts: &BTreeMap<String, f64>,
+) -> BTreeMap<String, f64> {
+    let mut frequency = BTreeMap::<String, f64>::new();
+    let mut add = |name: &str, text: &str, default: f64| {
+        let weight = boosts.get(name).copied().unwrap_or(default);
+        for term in crate::terms(text) {
+            // A word that only begins like the typed prefix counts at half weight.
+            let scale = if words.contains(&term) {
+                1.0
+            } else if prefixes.iter().any(|p| term.starts_with(p.as_str())) {
+                0.5
+            } else {
+                continue;
+            };
+            *frequency.entry(term).or_default() += weight * scale;
+        }
+    };
+    add("id", &doc.id, 4.0);
+    add("text", &doc.text, 1.0);
+    for (key, value) in &doc.fields {
+        let default = match key.as_str() {
+            "sku" => 4.0,
+            "title" => 2.0,
+            _ => 1.0,
+        };
+        for v in field_values(value).iter().filter_map(Value::as_str) {
+            add(key, v, default);
+        }
+    }
+    // An analyzed field's tokens count under their own stored words, so a token never
+    // shares document frequency with a plain term of the same spelling.
+    for query in analyzed {
+        let Some(value) = doc.fields.get(&query.field) else {
+            continue;
+        };
+        let weight = boosts.get(&query.field).copied().unwrap_or(1.0);
+        for text in field_values(value).iter().filter_map(Value::as_str) {
+            for token in query.index.analyze(text) {
+                if query.tokens.contains(&token) {
+                    *frequency
+                        .entry(super::analysis::word(&query.field, &token))
+                        .or_default() += weight;
+                }
+            }
+        }
+    }
+    frequency
+}
+
+/// The weight of a word that `df` of `population` documents hold.
+pub(super) fn idf(population: usize, df: usize) -> f64 {
+    let df = df as f64;
+    ((population as f64 - df + 0.5) / (df + 0.5)).ln_1p()
+}
+
+/// A word's weighted frequency in a document, saturated below [`SATURATION`].
+pub(super) fn saturate(weight: f64) -> f64 {
+    (weight * SATURATION) / (weight + 1.2)
+}
+
+/// What [`saturate`] approaches and never reaches.
+pub(super) const SATURATION: f64 = 2.2;
+
 fn rank_candidates(
     matches: &mut [(Document, f64)],
     words: &BTreeSet<String>,
@@ -748,63 +818,19 @@ fn rank_candidates(
     boosts: &BTreeMap<String, f64>,
     population: usize,
 ) {
-    let mut frequencies = Vec::with_capacity(matches.len());
-    let mut documents = BTreeMap::<String, usize>::new();
-    for (doc, _) in matches.iter() {
-        let mut frequency = BTreeMap::<String, f64>::new();
-        let mut add = |name: &str, text: &str, default: f64| {
-            let weight = boosts.get(name).copied().unwrap_or(default);
-            for term in crate::terms(text) {
-                // A word that only begins like the typed prefix counts at half weight.
-                let scale = if words.contains(&term) {
-                    1.0
-                } else if prefixes.iter().any(|p| term.starts_with(p.as_str())) {
-                    0.5
-                } else {
-                    continue;
-                };
-                *frequency.entry(term).or_default() += weight * scale;
-            }
-        };
-        add("id", &doc.id, 4.0);
-        add("text", &doc.text, 1.0);
-        for (key, value) in &doc.fields {
-            let default = match key.as_str() {
-                "sku" => 4.0,
-                "title" => 2.0,
-                _ => 1.0,
-            };
-            for v in field_values(value).iter().filter_map(Value::as_str) {
-                add(key, v, default);
-            }
-        }
-        // An analyzed field's tokens count under their own stored words, so a token never
-        // shares document frequency with a plain term of the same spelling.
-        for query in analyzed {
-            let Some(value) = doc.fields.get(&query.field) else {
-                continue;
-            };
-            let weight = boosts.get(&query.field).copied().unwrap_or(1.0);
-            for text in field_values(value).iter().filter_map(Value::as_str) {
-                for token in query.index.analyze(text) {
-                    if query.tokens.contains(&token) {
-                        *frequency
-                            .entry(super::analysis::word(&query.field, &token))
-                            .or_default() += weight;
-                    }
-                }
-            }
-        }
+    let frequencies: Vec<_> = matches
+        .iter()
+        .map(|(doc, _)| frequency(doc, words, prefixes, analyzed, boosts))
+        .collect();
+    let mut documents = BTreeMap::<&String, usize>::new();
+    for frequency in &frequencies {
         for term in frequency.keys() {
-            *documents.entry(term.clone()).or_default() += 1;
+            *documents.entry(term).or_default() += 1;
         }
-        frequencies.push(frequency);
     }
-    for ((_, score), frequency) in matches.iter_mut().zip(frequencies) {
+    for ((_, score), frequency) in matches.iter_mut().zip(&frequencies) {
         for (term, weight) in frequency {
-            let df = documents[&term] as f64;
-            let idf = ((population as f64 - df + 0.5) / (df + 0.5)).ln_1p();
-            *score += idf * (weight * 2.2) / (weight + 1.2);
+            *score += idf(population, documents[term]) * saturate(*weight);
         }
     }
 }
@@ -954,9 +980,18 @@ impl Snapshot {
                 }
             }
         }
-        if !words.is_empty()
-            && (request.fuzzy || settings.get("fuzzy").and_then(Value::as_bool) == Some(true))
+        let fuzzy = request.fuzzy || settings.get("fuzzy").and_then(Value::as_bool) == Some(true);
+        if listing
+            && !text.is_empty()
+            && !fuzzy
+            && prefixes.is_empty()
+            && analyzed.is_empty()
+            && let Some(page) =
+                self.ranked(request, principals, &settings, (&words, question), &boosts)?
         {
+            return Ok(page);
+        }
+        if !words.is_empty() && fuzzy {
             let mut vocabulary = BTreeSet::new();
             self.visit_documents(principals, |doc| {
                 if request
@@ -1010,7 +1045,7 @@ impl Snapshot {
             let full_text = if expression.is_empty() {
                 "SELECT rowid FROM loci_fts WHERE 0 AND ?3 IS NULL"
             } else {
-                "SELECT rowid FROM loci_fts WHERE loci_fts MATCH ?3 AND idx=?1"
+                "SELECT rowid FROM loci_fts WHERE loci_fts MATCH ?3"
             };
             // An ID or string sku equal to the text ignoring ASCII case tokenizes like the
             // text, so the phrase on the identifiers column finds it without reading every
@@ -1022,7 +1057,7 @@ impl Snapshot {
                 .any(|c| c.is_numeric() || c.is_lowercase() || c.is_uppercase())
                 && !text.starts_with(['[', '{']);
             let identifiers = if phrase_safe {
-                "d.rowid IN (SELECT rowid FROM loci_fts WHERE loci_fts MATCH ?5 AND idx=?1)
+                "d.rowid IN (SELECT rowid FROM loci_fts WHERE loci_fts MATCH ?5)
                  AND +d.idx=?1"
             } else {
                 "d.idx=?1 AND ?5 IS NOT NULL"

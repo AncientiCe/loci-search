@@ -56,13 +56,13 @@ fn combined(request: &SearchRequest, except: Option<&str>) -> Option<Filter> {
 
 /// The readable matches of one filter: the SQL that lists their row IDs (`None` for every
 /// document of an open index), how a query on `d` keeps to them, and their count.
-struct Selection {
-    candidates: Option<String>,
+pub(super) struct Selection {
+    pub(super) candidates: Option<String>,
     restrict: String,
     scope: &'static str,
     access: &'static str,
-    params: Vec<Sql>,
-    total: usize,
+    pub(super) params: Vec<Sql>,
+    pub(super) total: usize,
 }
 
 fn plan(request: &SearchRequest, settings: &Value) -> Result<Option<Plan>> {
@@ -156,6 +156,20 @@ fn access(settings: &Value, principals: &[String]) -> &'static str {
 }
 
 impl Snapshot {
+    /// Whether every document is readable by everyone: the index is public and no document
+    /// names readers. Then counts and the sort walk never need the documents table.
+    pub(super) fn open(&self, settings: &Value) -> Result<bool> {
+        Ok(public(settings)
+            && self.db.query_row(
+                // Two ranges instead of `<>`, so the readers index is probed, not
+                // scanned. A stored list that names a reader sorts below `[]`.
+                "SELECT NOT EXISTS (SELECT 1 FROM loci_documents WHERE idx=?1 AND readers<'[]')
+                    AND NOT EXISTS (SELECT 1 FROM loci_documents WHERE idx=?1 AND readers>'[]')",
+                [&self.index],
+                |r| r.get::<_, bool>(0),
+            )?)
+    }
+
     /// The page for `request` from the field indexes, or `None` when it needs the scan.
     pub(super) fn listing(
         &self,
@@ -170,17 +184,7 @@ impl Snapshot {
         let principals = Sql::Text(serde_json::to_string(principals)?);
         // Every document is readable by everyone: the index is public and no document
         // names readers. Then counts and the sort walk never need the documents table.
-        let open = public(settings)
-            && self
-                .db
-                .query_row(
-                    // Two ranges instead of `<>`, so the readers index is probed, not
-                    // scanned. A stored list that names a reader sorts below `[]`.
-                    "SELECT NOT EXISTS (SELECT 1 FROM loci_documents WHERE idx=?1 AND readers<'[]')
-                        AND NOT EXISTS (SELECT 1 FROM loci_documents WHERE idx=?1 AND readers>'[]')",
-                    [&self.index],
-                    |r| r.get::<_, bool>(0),
-                )?;
+        let open = self.open(settings)?;
         let Some(hits) = self.select(
             "loci_listing",
             combined(request, None).as_ref(),
@@ -593,7 +597,7 @@ impl Snapshot {
 
     /// The readable matches of `filter`, stored in the temporary table `table` unless the
     /// index is open and there is no filter. `None` when the filter has no candidates.
-    fn select(
+    pub(super) fn select(
         &self,
         table: &str,
         filter: Option<&Filter>,
@@ -736,7 +740,7 @@ impl Snapshot {
 
     /// Buckets for `key` counted from its index rows, ordered as the scan orders them, or
     /// `None` when an integer is too large for its stored `f64` to stand for it alone.
-    fn facet(
+    pub(super) fn facet(
         &self,
         key: &str,
         settings: &Value,
@@ -891,7 +895,7 @@ impl Snapshot {
         Ok(page)
     }
 
-    fn by_rowid(&self, ids: &[i64]) -> Result<Vec<Document>> {
+    pub(super) fn by_rowid(&self, ids: &[i64]) -> Result<Vec<Document>> {
         let mut documents = Vec::with_capacity(ids.len());
         let mut statement = self
             .db

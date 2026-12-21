@@ -7,6 +7,7 @@ mod encoded;
 mod fields;
 mod listing;
 mod query;
+mod ranked;
 pub use encoded::{EncodedPassage, PreparedDocument};
 mod mapping;
 mod stream;

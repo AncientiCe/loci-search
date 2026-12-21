@@ -212,6 +212,11 @@
           "fuzzy": {
             "type": "boolean"
           },
+          "prefix": {
+            "description": "Exact search only. Search as you type: the last word of text also matches the words it begins, ranked at half weight below whole words, unless the text ends with a space.",
+            "type": "boolean",
+            "default": false
+          },
           "synonyms": {
             "type": "object"
           },

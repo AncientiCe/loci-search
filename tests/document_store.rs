@@ -1432,3 +1432,37 @@ fn a_facet_ignores_its_own_selection_and_respects_the_others() -> Result<()> {
     assert_eq!(colors, [("blue", 1), ("red", 1)]);
     Ok(())
 }
+
+#[test]
+fn search_as_you_type_matches_the_last_word_as_a_prefix() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let catalog = Catalog::open(dir.path().join("catalog.sqlite"))?;
+    catalog.create_index("shop")?;
+    catalog.bulk(
+        "shop",
+        &[
+            doc(
+                "lantern",
+                "1",
+                "Rechargeable camping lantern",
+                json!({}),
+                &[],
+            ),
+            doc("lan", "1", "Camping LAN cable", json!({}), &[]),
+            doc("tent", "1", "Camping tent", json!({}), &[]),
+        ],
+    )?;
+    let typed = |text: &str| request(json!({"text": text, "prefix": true, "highlight": true}));
+    let page = catalog.search("shop", &typed("camping lan"), &[])?;
+    let ids: Vec<_> = page.hits.iter().map(|d| d.id.as_str()).collect();
+    // The whole word outranks the word it only begins; both outrank camping alone.
+    assert_eq!(ids, ["lan", "lantern", "tent"]);
+    assert_eq!(page.highlights["lantern"].len(), 2);
+    // A trailing space ends the word: "lan " no longer matches lantern.
+    let done = catalog.search("shop", &typed("lan "), &[])?;
+    let ids: Vec<_> = done.hits.iter().map(|d| d.id.as_str()).collect();
+    assert_eq!(ids, ["lan"]);
+    let without = catalog.search("shop", &request(json!({"text": "lant"})), &[])?;
+    assert_eq!(without.total, 0);
+    Ok(())
+}

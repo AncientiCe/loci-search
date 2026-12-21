@@ -149,6 +149,9 @@ pub struct SearchRequest {
     /// and every facet filter; each facet counts the matches of `filter` and of every other
     /// facet filter. Like Elasticsearch's `post_filter`, they leave text ranking alone.
     pub facet_filters: BTreeMap<String, Filter>,
+    /// Search as you type: the last word of `text` also matches the words it begins, which
+    /// rank at half weight below whole-word matches.
+    pub prefix: bool,
 }
 
 impl Default for SearchRequest {
@@ -170,6 +173,7 @@ impl Default for SearchRequest {
             group: None,
             nested_facets: Vec::new(),
             facet_filters: BTreeMap::new(),
+            prefix: false,
         }
     }
 }
@@ -699,7 +703,7 @@ fn metric(matches: &[(Document, f64)], spec: &Metric) -> Result<Value> {
     })
 }
 
-fn offsets(text: &str, terms: &BTreeSet<String>) -> Vec<Highlight> {
+fn offsets(text: &str, terms: &BTreeSet<String>, prefixes: &[String]) -> Vec<Highlight> {
     let mut result = Vec::new();
     let mut start = None;
     for (end, ch) in text
@@ -709,7 +713,10 @@ fn offsets(text: &str, terms: &BTreeSet<String>) -> Vec<Highlight> {
         if ch.is_alphanumeric() {
             start.get_or_insert(end);
         } else if let Some(start) = start.take()
-            && terms.contains(&text[start..end].to_lowercase())
+            && {
+                let word = text[start..end].to_lowercase();
+                terms.contains(&word) || prefixes.iter().any(|p| word.starts_with(p.as_str()))
+            }
         {
             result.push(Highlight { start, end });
         }
@@ -736,6 +743,7 @@ fn evidence_terms(top: &Document, query: &BTreeSet<String>) -> Vec<String> {
 fn rank_candidates(
     matches: &mut [(Document, f64)],
     words: &BTreeSet<String>,
+    prefixes: &[String],
     boosts: &BTreeMap<String, f64>,
     population: usize,
 ) {
@@ -745,8 +753,16 @@ fn rank_candidates(
         let mut frequency = BTreeMap::<String, f64>::new();
         let mut add = |name: &str, text: &str, default: f64| {
             let weight = boosts.get(name).copied().unwrap_or(default);
-            for term in crate::terms(text).filter(|t| words.contains(t)) {
-                *frequency.entry(term).or_default() += weight;
+            for term in crate::terms(text) {
+                // A word that only begins like the typed prefix counts at half weight.
+                let scale = if words.contains(&term) {
+                    1.0
+                } else if prefixes.iter().any(|p| term.starts_with(p.as_str())) {
+                    0.5
+                } else {
+                    continue;
+                };
+                *frequency.entry(term).or_default() += weight * scale;
             }
         };
         add("id", &doc.id, 4.0);
@@ -879,6 +895,13 @@ impl Snapshot {
         );
         let text = request.text.trim();
         let mut words: BTreeSet<_> = crate::terms(text).collect();
+        // The word being typed: the last one, unless the text already ends with a space.
+        let prefixes: Vec<String> =
+            if request.prefix && !request.text.ends_with(char::is_whitespace) {
+                crate::terms(text).last().into_iter().collect()
+            } else {
+                Vec::new()
+            };
         let question = words.len() >= 8;
         ensure!(words.len() <= 128, "at most 128 query terms");
         let settings = self.settings()?;
@@ -962,6 +985,7 @@ impl Snapshot {
             let expression = words
                 .iter()
                 .map(|t| format!("\"{t}\""))
+                .chain(prefixes.iter().map(|p| format!("\"{p}\"*")))
                 .collect::<Vec<_>>()
                 .join(" OR ");
             let full_text = if expression.is_empty() {
@@ -1027,7 +1051,7 @@ impl Snapshot {
                         |r| r.get(0),
                     )?
                 };
-                rank_candidates(&mut matches, &words, &boosts, population);
+                rank_candidates(&mut matches, &words, &prefixes, &boosts, population);
             }
             if question && request.sort.is_empty() && !matches.is_empty() {
                 let top = matches
@@ -1076,7 +1100,7 @@ impl Snapshot {
                         for (_, score) in &mut matches {
                             *score = 0.0;
                         }
-                        rank_candidates(&mut matches, &words, &boosts, population);
+                        rank_candidates(&mut matches, &words, &prefixes, &boosts, population);
                     }
                 }
             }
@@ -1188,7 +1212,7 @@ impl Snapshot {
         };
         let highlights = if request.highlight {
             hits.iter()
-                .map(|doc| (doc.id.clone(), offsets(&doc.text, &words)))
+                .map(|doc| (doc.id.clone(), offsets(&doc.text, &words, &prefixes)))
                 .collect()
         } else {
             BTreeMap::new()

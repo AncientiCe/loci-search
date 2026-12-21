@@ -1347,6 +1347,10 @@ mod tests {
             assert_eq!(total, scan_total, "{name}");
             println!("{name}: {indexed:.2} ms index, {scanned:.2} ms scan, total {total}");
         }
+        let typed: SearchRequest =
+            serde_json::from_value(json!({"text":"424","prefix":true,"limit":24}))?;
+        let (took, total) = time(&|| Ok(snapshot.search(&typed, &[])?.total))?;
+        println!("prefix of one product number: {took:.2} ms, total {total}");
         Ok(())
     }
 }

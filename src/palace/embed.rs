@@ -13,23 +13,66 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub const DIMENSIONS: usize = 384;
 const RECORD: usize = DIMENSIONS * 4;
 
+/// Hugging Face snapshot of the MiniLM weights Palace's archived cosines came from.
+const MINILM_REPOSITORY: &str = "models--Xenova--all-MiniLM-L6-v2";
+const MINILM_REVISION: &str = "751bff37182d3f1213fa05d7196b954e230abad9";
+
+/// Model and vocabulary for the Palace profile.
+///
+/// `LOCI_PALACE_MODEL_DIR` names a directory with `onnx/model_quantized.onnx` and
+/// `vocab.txt`. Without it, the pinned revision is read from the Hugging Face cache:
+/// `HF_HUB_CACHE`, `HF_HOME/hub`, or `~/.cache/huggingface/hub`.
 pub fn pinned_minilm() -> (PathBuf, PathBuf) {
-    let root = PathBuf::from(
-        r"C:\Users\ancie\.cache\huggingface\hub\models--Xenova--all-MiniLM-L6-v2\snapshots\751bff37182d3f1213fa05d7196b954e230abad9",
-    );
+    let root = std::env::var_os("LOCI_PALACE_MODEL_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            huggingface_hub()
+                .join(MINILM_REPOSITORY)
+                .join("snapshots")
+                .join(MINILM_REVISION)
+        });
     (
         root.join("onnx").join("model_quantized.onnx"),
         root.join("vocab.txt"),
     )
 }
 
+fn huggingface_hub() -> PathBuf {
+    if let Some(hub) = std::env::var_os("HF_HUB_CACHE") {
+        return PathBuf::from(hub);
+    }
+    if let Some(home) = std::env::var_os("HF_HOME") {
+        return PathBuf::from(home).join("hub");
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    home.join(".cache").join("huggingface").join("hub")
+}
+
+/// The rc.11 encoder process.
+///
+/// `LOCI_PALACE_ENCODER` names it. Otherwise it is `minilm-rc11` beside the running
+/// `loci` binary, then the release build inside this source checkout.
 pub fn sidecar_executable() -> PathBuf {
+    if let Some(path) = std::env::var_os("LOCI_PALACE_ENCODER") {
+        return PathBuf::from(path);
+    }
+    let name = format!("minilm-rc11{}", std::env::consts::EXE_SUFFIX);
+    if let Some(beside) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(&name)))
+        .filter(|path| path.is_file())
+    {
+        return beside;
+    }
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("encoder")
         .join("minilm-rc11")
         .join("target")
         .join("release")
-        .join("minilm-rc11.exe")
+        .join(name)
 }
 
 pub struct MiniLm {
@@ -42,11 +85,17 @@ impl MiniLm {
     pub fn open(model: &Path, vocab: &Path, workers: usize) -> Result<Self> {
         ensure!(
             sidecar_executable().is_file(),
-            "build the rc.11 encoder first: cargo build --release --manifest-path encoder/minilm-rc11/Cargo.toml"
+            "the Palace profile needs the rc.11 encoder at {}: build it with `cargo build --release --manifest-path encoder/minilm-rc11/Cargo.toml` or set LOCI_PALACE_ENCODER",
+            sidecar_executable().display()
         );
         ensure!(
             model.is_file() && vocab.is_file(),
-            "MiniLM model files are missing"
+            "the Palace profile needs MiniLM at {}: set LOCI_PALACE_MODEL_DIR to a directory with onnx/model_quantized.onnx and vocab.txt",
+            model
+                .parent()
+                .and_then(Path::parent)
+                .unwrap_or(model)
+                .display()
         );
         Ok(Self {
             model: model.to_path_buf(),

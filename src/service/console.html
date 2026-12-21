@@ -33,7 +33,7 @@ async function api(method,path,body){
  return JSON.parse(text);
 }
 async function action(fn){el('status').textContent='Working…';try{await fn()}catch(e){el('status').textContent=e.message}}
-el('create').onclick=()=>action(async()=>{const model=el('model').value;await api('PUT',index(),model==='lexical'?{}:{model});el('status').textContent='Index ready.'});
+el('create').onclick=()=>action(async()=>{const model=el('model').value;await api('PUT',index(),{model});el('status').textContent='Index ready.'});
 el('load').onclick=()=>action(async()=>{
  const operations=el('data').value.split('\n').filter(x=>x.trim()).map(x=>({op:'upsert',document:JSON.parse(x)}));
  const r=await api('POST',index()+'/bulk',{operations});el('status').textContent=r.changed+' changes committed in generation '+r.generation+'.';

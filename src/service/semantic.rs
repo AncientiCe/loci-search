@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    fs,
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard,
@@ -100,7 +101,10 @@ struct Slot {
 /// A full build of the passages one reader may search, at one catalog generation. Documents
 /// written after it are searched through an [`Overlay`] until a rebuild replaces it.
 struct Projection {
-    _workspace: TempDir,
+    /// A one-off build for an older pinned generation lives in a temporary directory. Every
+    /// other build is kept under the data directory, so a restart reopens it instead of
+    /// rebuilding the index and graph.
+    _workspace: Option<TempDir>,
     db: PathBuf,
     generation: u64,
     passages: usize,
@@ -270,6 +274,8 @@ impl QueryEncoders {
 
 pub(super) struct RegionalService {
     models: PathBuf,
+    /// Kept projections: one directory per reader key, holding the newest build's generation.
+    projections: PathBuf,
     catalog: Catalog,
     /// Document encoders, used by writes and index builds.
     encoders: Mutex<BTreeMap<String, Arc<Mutex<LocalEncoder>>>>,
@@ -340,9 +346,12 @@ impl RegionalService {
             })
             .collect()
     }
-    pub(super) fn new(models: &Path, catalog: Catalog) -> Result<Self> {
+    pub(super) fn new(models: &Path, projections: &Path, catalog: Catalog) -> Result<Self> {
+        fs::create_dir_all(projections)?;
+        sweep_projections(projections, KEPT_READERS);
         Ok(Self {
             models: models.to_owned(),
+            projections: projections.to_owned(),
             catalog,
             encoders: Mutex::default(),
             query_encoders: Mutex::default(),
@@ -387,7 +396,12 @@ impl RegionalService {
         }
         let slot = Arc::new(Slot::default());
         recent.push_front((key, slot.clone()));
-        recent.truncate(4);
+        let keep = KEPT_READERS.min(recent.len());
+        for (evicted, _) in recent.split_off(keep) {
+            // Best effort: on Windows a search still reading it keeps the files open, and the
+            // startup sweep removes the directory later.
+            let _ = fs::remove_dir_all(self.projections.join(loci_hex(&evicted)));
+        }
         Ok(slot)
     }
 
@@ -404,18 +418,20 @@ impl RegionalService {
         manifest: &Embedding,
         encoder: &Arc<Mutex<LocalEncoder>>,
         palace: bool,
+        kept: &Path,
     ) {
         if slot.rebuilding.swap(true, Ordering::AcqRel) {
             return;
         }
         let catalog = self.catalog.clone();
-        let (name, slot, filter, principals, manifest, encoder) = (
+        let (name, slot, filter, principals, manifest, encoder, kept) = (
             name.to_owned(),
             slot.clone(),
             filter.cloned(),
             principals.to_vec(),
             manifest.clone(),
             encoder.clone(),
+            kept.to_owned(),
         );
         std::thread::spawn(move || {
             let outcome = (|| -> Result<()> {
@@ -427,6 +443,7 @@ impl RegionalService {
                     &manifest,
                     &encoder,
                     palace,
+                    Some(&kept),
                 )?
                 else {
                     return Ok(());
@@ -506,8 +523,18 @@ impl RegionalService {
         // A projection is built once per reader and filter and then kept current through
         // overlays, so the key leaves out the generation.
         let key = serde_json::to_vec(&(name, model, profile, principals, &req.filter))?;
-        let slot = self.slot(Sha256::digest(key).to_vec())?;
-        let cached = lock(&slot.projection)?.clone();
+        let key = Sha256::digest(key).to_vec();
+        let kept = self.projections.join(loci_hex(&key));
+        let slot = self.slot(key)?;
+        let cached = {
+            let mut entry = lock(&slot.projection)?;
+            if entry.is_none() {
+                // First search for this reader since the service started: reopen the build a
+                // previous run kept, and let the overlay catch up on later writes.
+                *entry = load_kept(&kept, snapshot.generation).map(Arc::new);
+            }
+            entry.clone()
+        };
         // A background rebuild may finish after this request took its snapshot. Unless the
         // request asked for that generation, search from a fresh snapshot rather than
         // rebuilding for the older one.
@@ -523,15 +550,23 @@ impl RegionalService {
         let manifest = pack.manifest();
         let palace = profile == "palace";
         let filter = req.filter.as_ref();
-        let full = |snapshot: &Snapshot| -> Result<Option<Projection>> {
-            project(snapshot, filter, principals, &manifest, &encoder, palace)
+        let full = |snapshot: &Snapshot, keep: bool| -> Result<Option<Projection>> {
+            project(
+                snapshot,
+                filter,
+                principals,
+                &manifest,
+                &encoder,
+                palace,
+                keep.then_some(kept.as_path()),
+            )
         };
         let empty = || json!({"generation":snapshot.generation,"strategy":"regional","hits":[],"expanded":[],"work":{},"stop_reason":"empty_eligible_set"});
         let mut overlay = None;
         let projection = match cached {
             // A request pinned to an older generation than the build gets a one-off build.
             Some(projection) if projection.generation > snapshot.generation => {
-                match full(snapshot)? {
+                match full(snapshot, false)? {
                     Some(projection) => Arc::new(projection),
                     None => return Ok(empty()),
                 }
@@ -543,7 +578,7 @@ impl RegionalService {
                 }
                 if projection.generation < snapshot.generation && overlay.is_none() {
                     // The catalog could not list every change since the build.
-                    let Some(rebuilt) = full(snapshot)? else {
+                    let Some(rebuilt) = full(snapshot, true)? else {
                         return Ok(empty());
                     };
                     let rebuilt = Arc::new(rebuilt);
@@ -552,14 +587,14 @@ impl RegionalService {
                 } else {
                     if overlay.as_ref().is_some_and(|o| projection.outgrown_by(o)) {
                         self.rebuild_in_background(
-                            name, &slot, filter, principals, &manifest, &encoder, palace,
+                            name, &slot, filter, principals, &manifest, &encoder, palace, &kept,
                         );
                     }
                     projection
                 }
             }
             None => {
-                let Some(built) = full(snapshot)? else {
+                let Some(built) = full(snapshot, true)? else {
                     return Ok(empty());
                 };
                 let built = Arc::new(built);
@@ -690,6 +725,9 @@ fn with_encoder<T, R: Default>(
 /// Build a projection of every passage `principals` may read at `snapshot`, or `None` when
 /// none has text. Only embedding holds the encoder lock, so searches keep embedding queries
 /// while the index and graph build.
+///
+/// With `keep`, the build and its hybrid graph are written to a staging directory inside it
+/// and renamed into place complete, then older generations there are removed.
 fn project(
     snapshot: &Snapshot,
     filter: Option<&Filter>,
@@ -697,6 +735,7 @@ fn project(
     embedding: &Embedding,
     encoder: &Mutex<LocalEncoder>,
     palace: bool,
+    keep: Option<&Path>,
 ) -> Result<Option<Projection>> {
     let documents = snapshot.eligible(filter, principals)?;
     if documents.iter().all(|d| d.text.trim().is_empty()) {
@@ -705,11 +744,8 @@ fn project(
     let (mut passages, missing) = snapshot.encoded_passages(&documents, embedding)?;
     passages.extend(encode_missing(&documents, &missing, encoder)?);
     let count = passages.len();
-    let workspace = tempfile::tempdir()?;
-    let db = workspace.path().join("regional.sqlite");
     let profile = palace.then_some(loci_search::index::RetrievalProfile::Palace);
-    loci_search::index::ingest_compact_with_profile(&db, passages, embedding.clone(), 64, profile)?;
-    Ok(Some(Projection {
+    let projection = |workspace: Option<TempDir>, db: PathBuf| Projection {
         _workspace: workspace,
         db,
         generation: snapshot.generation,
@@ -717,7 +753,138 @@ fn project(
         engine: RwLock::default(),
         links: Mutex::default(),
         overlay: Mutex::default(),
-    }))
+    };
+    let Some(kept) = keep else {
+        let workspace = tempfile::tempdir()?;
+        let db = workspace.path().join(PROJECTION_DB);
+        loci_search::index::ingest_compact_with_profile(
+            &db,
+            passages,
+            embedding.clone(),
+            64,
+            profile,
+        )?;
+        return Ok(Some(projection(Some(workspace), db)));
+    };
+    fs::create_dir_all(kept)?;
+    let staging = tempfile::Builder::new()
+        .prefix(STAGING_PREFIX)
+        .tempdir_in(kept)?;
+    let db = staging.path().join(PROJECTION_DB);
+    loci_search::index::ingest_compact_with_profile(&db, passages, embedding.clone(), 64, profile)?;
+    Engine::open(&db)?.build_dense_graph()?;
+    fs::write(
+        staging.path().join(PROJECTION_META),
+        serde_json::to_vec(&KeptMeta {
+            version: env!("CARGO_PKG_VERSION").into(),
+            generation: snapshot.generation,
+            passages: count,
+        })?,
+    )?;
+    let target = kept.join(generation_dir(snapshot.generation));
+    if target.is_dir() {
+        // Another build of this generation for the same reader finished first.
+        drop(staging);
+    } else {
+        fs::rename(staging.keep(), &target)?;
+    }
+    for entry in fs::read_dir(kept)?.flatten() {
+        let path = entry.path();
+        if path != target && parse_generation(&path).is_some() {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+    Ok(Some(projection(None, target.join(PROJECTION_DB))))
+}
+
+/// Readers whose projections stay on disk and in memory.
+const KEPT_READERS: usize = 4;
+const PROJECTION_DB: &str = "regional.sqlite";
+const PROJECTION_META: &str = "projection.json";
+const STAGING_PREFIX: &str = ".staging-";
+
+#[derive(serde::Serialize, Deserialize)]
+struct KeptMeta {
+    /// The Loci version that wrote it. Another version rebuilds rather than trust the format.
+    version: String,
+    generation: u64,
+    passages: usize,
+}
+
+fn generation_dir(generation: u64) -> String {
+    format!("g{generation:020}")
+}
+
+fn parse_generation(path: &Path) -> Option<u64> {
+    path.file_name()?.to_str()?.strip_prefix('g')?.parse().ok()
+}
+
+fn loci_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The newest complete build kept in `kept` at or before `generation`, written by this
+/// version of Loci. Anything unreadable is ignored and rebuilt.
+fn load_kept(kept: &Path, generation: u64) -> Option<Projection> {
+    let newest = fs::read_dir(kept)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| Some((parse_generation(&entry.path())?, entry.path())))
+        .filter(|(g, _)| *g <= generation)
+        .max_by_key(|(g, _)| *g)?;
+    let meta: KeptMeta =
+        serde_json::from_slice(&fs::read(newest.1.join(PROJECTION_META)).ok()?).ok()?;
+    let db = newest.1.join(PROJECTION_DB);
+    if meta.version != env!("CARGO_PKG_VERSION") || meta.generation != newest.0 || !db.is_file() {
+        return None;
+    }
+    Some(Projection {
+        _workspace: None,
+        db,
+        generation: meta.generation,
+        passages: meta.passages,
+        engine: RwLock::default(),
+        links: Mutex::default(),
+        overlay: Mutex::default(),
+    })
+}
+
+/// At startup: drop unfinished staging directories and builds from other Loci versions, and
+/// keep only the `readers` most recently used reader directories.
+fn sweep_projections(root: &Path, readers: usize) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let mut kept = Vec::new();
+    for reader in entries.flatten().map(|entry| entry.path()) {
+        let Ok(builds) = fs::read_dir(&reader) else {
+            continue;
+        };
+        let mut newest = None;
+        for build in builds.flatten().map(|entry| entry.path()) {
+            let current = parse_generation(&build).is_some()
+                && fs::read(build.join(PROJECTION_META))
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<KeptMeta>(&bytes).ok())
+                    .is_some_and(|meta| meta.version == env!("CARGO_PKG_VERSION"));
+            if current {
+                let modified = fs::metadata(&build).and_then(|m| m.modified()).ok();
+                newest = newest.max(modified);
+            } else {
+                let _ = fs::remove_dir_all(&build);
+            }
+        }
+        match newest {
+            Some(modified) => kept.push((modified, reader)),
+            None => {
+                let _ = fs::remove_dir_all(&reader);
+            }
+        }
+    }
+    kept.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+    for (_, reader) in kept.into_iter().skip(readers) {
+        let _ = fs::remove_dir_all(reader);
+    }
 }
 
 fn spans(text: &str) -> Vec<(usize, usize)> {
@@ -764,6 +931,42 @@ mod tests {
         drop(held);
         assert_eq!(finished.unwrap(), Some(0));
     }
+    #[test]
+    fn startup_sweep_keeps_current_builds_and_drops_the_rest() {
+        let root = tempfile::tempdir().unwrap();
+        let build = |reader: &str, name: &str, version: &str| {
+            let dir = root.path().join(reader).join(name);
+            fs::create_dir_all(&dir).unwrap();
+            let meta = KeptMeta {
+                version: version.into(),
+                generation: parse_generation(&dir).unwrap_or(0),
+                passages: 1,
+            };
+            fs::write(
+                dir.join(PROJECTION_META),
+                serde_json::to_vec(&meta).unwrap(),
+            )
+            .unwrap();
+            fs::write(dir.join(PROJECTION_DB), b"").unwrap();
+            dir
+        };
+        let current = build("aa", &generation_dir(7), env!("CARGO_PKG_VERSION"));
+        let staging = build("aa", ".staging-x", env!("CARGO_PKG_VERSION"));
+        let old_version = build("bb", &generation_dir(3), "0.0.1");
+        sweep_projections(root.path(), 4);
+        assert!(current.is_dir());
+        assert!(!staging.exists(), "an unfinished staging build is removed");
+        assert!(
+            !old_version.parent().unwrap().exists(),
+            "another version's reader is removed"
+        );
+        assert!(load_kept(current.parent().unwrap(), 7).is_some());
+        assert!(
+            load_kept(current.parent().unwrap(), 6).is_none(),
+            "never newer than the catalog"
+        );
+    }
+
     #[test]
     fn spans_preserve_utf8_source_offsets() {
         let text = "βeta résumé ".repeat(130);

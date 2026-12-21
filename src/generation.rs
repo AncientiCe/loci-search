@@ -24,26 +24,20 @@ const LEAF_SIZE: usize = 64;
 /// One sidecar process. The HotpotQA embed already uses the other workers.
 const EMBED_WORKERS: usize = 1;
 
-/// New text indexes use Palace and `minilm-l6-v2-q8`.
+/// The model a new index gets when its settings name neither a model nor a profile.
 ///
-/// The 470-question re-embed reported 464/470 any-support@5, 423/470
-/// all-support@5, and the same counts with dates omitted. Indexes that
-/// already omit `retrieval_profile` keep the coverage ranker.
-pub fn default_palace_for_new_text_indexes() -> bool {
-    true
-}
+/// Plain hybrid search with a verified local pack runs on any machine after
+/// `loci model-install`. The Palace profile stays opt-in: it needs PostgreSQL
+/// and the MiniLM encoder sidecar (see [`crate::palace::pinned_minilm`]).
+pub const DEFAULT_MODEL: &str = "bge-small-en-v1.5";
 
-/// Fill model and profile only when a new index specifies neither.
+/// Fill the model only when a new index specifies neither a model nor a profile.
 pub fn apply_new_text_defaults(settings: &mut Value) {
-    if !default_palace_for_new_text_indexes() {
-        return;
-    }
     let Some(fields) = settings.as_object_mut() else {
         return;
     };
-    if !fields.contains_key("model") && !fields.contains_key("retrieval_profile") {
-        fields.insert(MODEL_ID_KEY.into(), Value::String(MODEL_ID.into()));
-        fields.insert("retrieval_profile".into(), Value::String("palace".into()));
+    if !fields.contains_key(MODEL_ID_KEY) && !fields.contains_key("retrieval_profile") {
+        fields.insert(MODEL_ID_KEY.into(), Value::String(DEFAULT_MODEL.into()));
     }
 }
 
@@ -411,16 +405,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn new_text_indexes_default_to_palace_after_the_gate() {
-        assert!(default_palace_for_new_text_indexes());
+    fn new_text_indexes_default_to_plain_hybrid() {
         let mut settings = serde_json::json!({});
         apply_new_text_defaults(&mut settings);
-        assert_eq!(settings["model"].as_str(), Some(MODEL_ID));
-        assert_eq!(settings["retrieval_profile"].as_str(), Some("palace"));
+        assert_eq!(settings["model"].as_str(), Some(DEFAULT_MODEL));
+        assert!(settings.get("retrieval_profile").is_none());
         let mut lexical = serde_json::json!({"model": "lexical"});
         apply_new_text_defaults(&mut lexical);
         assert_eq!(lexical["model"].as_str(), Some("lexical"));
-        assert!(lexical.get("retrieval_profile").is_none());
+        let mut palace = serde_json::json!({"retrieval_profile": "palace"});
+        apply_new_text_defaults(&mut palace);
+        assert!(
+            palace.get("model").is_none(),
+            "an explicit profile keeps its own model rule"
+        );
     }
 
     #[test]

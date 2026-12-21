@@ -193,6 +193,7 @@ fn listen(
         catalog: Catalog::open(data.join("catalog.sqlite"))?,
         semantic: semantic::RegionalService::new(
             &data.join("models"),
+            &data.join("projections"),
             Catalog::open(data.join("catalog.sqlite"))?,
         )?,
         data,
@@ -308,6 +309,18 @@ async fn create(
         let mut settings = settings;
         generation::apply_new_text_defaults(&mut settings);
         semantic::validate_settings(&settings)?;
+        if let Some(model) = settings.get("model").and_then(Value::as_str)
+            && let Ok(pack) = ModelPack::from_str(model, false)
+        {
+            let models = s.data.join("models");
+            pack.verify(&models).map_err(|error| {
+                anyhow::anyhow!(
+                    "model {model} is not installed in {} ({error}). Run `loci model-install {model} --data {}` and retry, or create the index with \"model\": \"lexical\"",
+                    models.display(),
+                    s.data.display()
+                )
+            })?;
+        }
         let created = s.catalog.create_index_with_settings(&name, &settings)?;
         Ok(json!({"name":name,"created":created}))
     })
@@ -398,6 +411,9 @@ async fn document(
     Ok(value)
 }
 
+/// Fields a text search on a model index accepts without a `mode`.
+const HYBRID_FIELDS: [&str; 5] = ["text", "limit", "filter", "budget", "routes"];
+
 async fn search(
     State(app): State<App>,
     Path(name): Path<String>,
@@ -436,19 +452,29 @@ async fn search(
             None => s.catalog.snapshot(&name)?,
         };
         let settings = snap.settings()?;
-        let semantic = matches!(mode.as_deref(), Some("regional" | "hybrid"))
-            || (mode.is_none()
-                && settings
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .is_some_and(|m| m != "lexical")
-                && obj.contains_key("text")
-                && obj.keys().all(|k| {
-                    matches!(
-                        k.as_str(),
-                        "text" | "limit" | "filter" | "budget" | "routes"
-                    )
-                }));
+        let model_text = mode.is_none()
+            && settings
+                .get("model")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m != "lexical")
+            && obj.contains_key("text");
+        if model_text {
+            // Text on a model index means hybrid search. A field hybrid search does not take is
+            // an error, not a silent switch to exact search with different ranking.
+            let other = obj
+                .keys()
+                .filter(|k| !HYBRID_FIELDS.contains(&k.as_str()))
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            if !other.is_empty() {
+                return Err(anyhow::anyhow!(
+                    "text search on a model index is hybrid and accepts {}; got {}. Send \"mode\": \"exact\" for exact search",
+                    HYBRID_FIELDS.join(", "),
+                    other.join(", ")
+                ));
+            }
+        }
+        let semantic = matches!(mode.as_deref(), Some("regional" | "hybrid")) || model_text;
         let snapshot_ms = started.elapsed().as_secs_f64() * 1000.0;
         let mut result = if semantic {
             // Hybrid is the default; a request that sends a regional `budget` keeps regional search.
@@ -661,6 +687,156 @@ mod tests {
                 fs::copy(entry.path(), target).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn a_default_index_is_hybrid_and_asks_for_its_model_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = serve_at(dir.path());
+        let agent = ureq::Agent::new_with_defaults();
+        let mut refused = match agent
+            .put(format!("{base}/v1/indexes/notes"))
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .send_json(json!({}))
+        {
+            Ok(response) => response,
+            Err(error) => panic!("{error}"),
+        };
+        assert_eq!(refused.status().as_u16(), 400);
+        let body: Value = refused.body_mut().read_json().unwrap();
+        let message = body["error"].as_str().unwrap();
+        assert!(
+            message.contains("loci model-install bge-small-en-v1.5"),
+            "{message}"
+        );
+        let catalog = Catalog::open(dir.path().join("catalog.sqlite")).unwrap();
+        assert!(catalog.list_indexes().unwrap().is_empty());
+        assert_eq!(
+            code(
+                agent
+                    .put(format!("{base}/v1/indexes/logs"))
+                    .send_json(json!({"model": "lexical"}))
+            ),
+            200
+        );
+    }
+
+    #[test]
+    fn hybrid_text_search_rejects_fields_it_does_not_take() {
+        let dir = tempfile::tempdir().unwrap();
+        // Created without the server so the test needs no installed model: the
+        // request is refused before any encoder opens.
+        let mut settings = json!({});
+        generation::apply_new_text_defaults(&mut settings);
+        Catalog::open(dir.path().join("catalog.sqlite"))
+            .unwrap()
+            .create_index_with_settings("notes", &settings)
+            .unwrap();
+        let base = serve_at(dir.path());
+        let mut refused = match ureq::Agent::new_with_defaults()
+            .post(format!("{base}/v1/indexes/notes/search"))
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .send_json(json!({"text": "vault key", "sort": [{"field": "time"}]}))
+        {
+            Ok(response) => response,
+            Err(error) => panic!("{error}"),
+        };
+        assert_eq!(refused.status().as_u16(), 400);
+        let body: Value = refused.body_mut().read_json().unwrap();
+        let message = body["error"].as_str().unwrap();
+        assert!(message.contains("got sort"), "{message}");
+        assert!(message.contains("\"mode\": \"exact\""), "{message}");
+    }
+
+    #[test]
+    fn a_restarted_service_reopens_its_kept_build_and_catches_up_on_writes() {
+        // Opt-in: point LOCI_MODEL_CACHE at a models directory with bge-small-en-v1.5.
+        let Ok(models) = std::env::var("LOCI_MODEL_CACHE") else {
+            eprintln!("skipped: set LOCI_MODEL_CACHE to a models directory with bge-small-en-v1.5");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        copy_dir(FsPath::new(&models), &dir.path().join("models"));
+        let agent = ureq::Agent::new_with_defaults();
+        let base = serve_at(dir.path());
+        assert_eq!(
+            code(
+                agent
+                    .put(format!("{base}/v1/indexes/manuals"))
+                    .send_json(json!({}))
+            ),
+            200
+        );
+        let upsert = |base: &str, id: &str, text: &str| {
+            code(agent.post(format!("{base}/v1/indexes/manuals/bulk")).send_json(json!({
+                "operations":[{"op":"upsert","document":{"id":id,"revision":"1","text":text,"fields":{}}}]
+            })))
+        };
+        assert_eq!(
+            upsert(
+                &base,
+                "vault",
+                "The encrypted vault rotates its master key every ninety days."
+            ),
+            200
+        );
+        assert_eq!(
+            upsert(
+                &base,
+                "router",
+                "Reset the router by holding the recessed button for ten seconds."
+            ),
+            200
+        );
+        let search = |base: &str, text: &str| -> Value {
+            agent
+                .post(format!("{base}/v1/indexes/manuals/search"))
+                .send_json(json!({"text": text, "limit": 2}))
+                .unwrap()
+                .body_mut()
+                .read_json()
+                .unwrap()
+        };
+        let before = search(&base, "how often is the vault key rotated");
+        assert_eq!(before["hits"][0]["document"], json!("vault"), "{before}");
+        let kept = |root: &FsPath| -> Vec<std::path::PathBuf> {
+            fs::read_dir(root.join("projections"))
+                .unwrap()
+                .flatten()
+                .flat_map(|reader| fs::read_dir(reader.path()).unwrap().flatten())
+                .map(|build| build.path())
+                .collect()
+        };
+        let builds = kept(dir.path());
+        assert_eq!(builds.len(), 1, "{builds:?}");
+        assert!(builds[0].join("regional.sqlite.hnsw").is_file());
+
+        // A second service on the same data directory starts with nothing in memory.
+        let restarted = serve_at(dir.path());
+        let after = search(&restarted, "how often is the vault key rotated");
+        assert_eq!(after["hits"], before["hits"]);
+        assert_eq!(
+            kept(dir.path()),
+            builds,
+            "the kept build was reused, not rebuilt"
+        );
+        assert_eq!(after["took"]["overlay_passages"], json!(0));
+
+        assert_eq!(
+            upsert(
+                &restarted,
+                "garden",
+                "Water tomato seedlings in the morning and keep the soil moist."
+            ),
+            200
+        );
+        let written = search(&restarted, "when should I water the tomatoes");
+        assert_eq!(written["hits"][0]["document"], json!("garden"), "{written}");
+        assert_eq!(written["took"]["overlay_passages"], json!(1));
     }
 
     #[test]

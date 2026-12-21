@@ -381,7 +381,10 @@ def recover(server, name):
     server.start()
     page = server.api("POST", f"/v1/indexes/{name}/search", body, principal)
     elapsed = round((time.perf_counter() - started) * 1000, 3)
-    if page.get("total", 0) < 1 or (expected and page["hits"][0]["id"] != expected):
+    # Hybrid hits cite a passage of `document`; exact hits are whole documents with no passage.
+    hit = page["hits"][0] if page["hits"] else {}
+    found = hit.get("document") if "start" in hit else hit.get("id")
+    if not page["hits"] or (expected and found != expected):
         raise RuntimeError(f"{name} did not recover its saved document: {page}")
     if name == "logs" and page["total"] != 2:
         raise RuntimeError(f"logs recovery count changed: {page['total']}")

@@ -90,6 +90,8 @@
         "type": "object",
         "properties": {
           "model": {
+            "description": "Defaults to bge-small-en-v1.5. A model other than lexical must be installed with loci model-install before the index is created.",
+            "default": "bge-small-en-v1.5",
             "enum": [
               "lexical",
               "bge-small-en-v1.5",
@@ -140,7 +142,7 @@
             "type": "string"
           },
           "mode": {
-            "description": "Text search on a model index defaults to hybrid: global keyword search, the HNSW graph, and the reranker. Regional search runs the semantic regions with an optional budget, and a request that sends a budget without a mode stays regional. Exact runs filtered, sorted, and faceted catalog search.",
+            "description": "Text search on a model index defaults to hybrid: global keyword search, the HNSW graph, and the reranker. Without a mode it accepts only text, limit, filter, budget and routes, and any other field is rejected with 400. Regional search runs the semantic regions with an optional budget, and a request that sends a budget without a mode stays regional. Exact runs filtered, sorted, and faceted catalog search.",
             "enum": [
               "hybrid",
               "regional",

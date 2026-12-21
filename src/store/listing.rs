@@ -8,7 +8,8 @@
 //! key, which orders groups correctly because both conversions are monotone, and orders each
 //! group with the same comparator as the scan.
 use super::fields;
-use super::query::{Direction, SearchPage, SearchRequest, compare_hits};
+use super::fields::FacetValues;
+use super::query::{Bucket, Direction, SearchPage, SearchRequest, compare, compare_hits};
 use super::{Document, Snapshot};
 use anyhow::Result;
 use rusqlite::params_from_iter;
@@ -36,7 +37,10 @@ fn plan(snapshot: &Snapshot, request: &SearchRequest, settings: &Value) -> Resul
     if !request.text.trim().is_empty()
         || request.cursor.is_some()
         || !request.aggregations.is_empty()
-        || !request.facets.is_empty()
+        || request
+            .facets
+            .iter()
+            .any(|key| fields::facet_table(settings, key).is_none())
     {
         return Ok(None);
     }
@@ -73,10 +77,11 @@ fn plan(snapshot: &Snapshot, request: &SearchRequest, settings: &Value) -> Resul
 
 /// How the sort walk restricts its rows.
 struct Walk<'a> {
+    /// Row IDs of the readable matches, or `None` when every document of the index is.
     candidates: Option<&'a str>,
+    /// The same set as a condition on `d`, for the documents without the sort field.
     restrict: &'a str,
     access: &'a str,
-    open: bool,
 }
 
 /// Below this many matches, decoding and sorting them all beats walking the sort index.
@@ -141,29 +146,48 @@ impl Snapshot {
                     |r| r.get::<_, bool>(0),
                 )?;
         let access = access(settings, principals);
-        let total: usize = match &candidates {
-            Some(sql) if open => self.db.query_row(
-                &format!(
-                    "SELECT count({}) FROM ({sql}) WHERE ?2 IS NOT NULL",
-                    if request
-                        .filter
-                        .as_ref()
-                        .is_some_and(|f| fields::repeats(f, settings))
-                    {
-                        "DISTINCT doc"
-                    } else {
-                        "*"
-                    }
-                ),
+        // A filtered or access-checked listing stores the readable matching row IDs once in
+        // a temporary table keyed by row ID; the count, facets and sort walk then read it
+        // instead of each rebuilding the candidates and checking access row by row.
+        let (candidates, restrict, scope, access, params, total) = if candidates.is_some() || !open
+        {
+            let source = match &candidates {
+                Some(sql) if open => format!("SELECT doc FROM ({sql}) WHERE ?2 IS NOT NULL"),
+                _ => {
+                    format!("SELECT d.rowid FROM loci_documents d WHERE {scope}{restrict}{access}")
+                }
+            };
+            self.db.execute_batch(
+                "CREATE TEMP TABLE IF NOT EXISTS loci_listing(doc INTEGER PRIMARY KEY);
+                 DELETE FROM temp.loci_listing;",
+            )?;
+            let total = self.db.execute(
+                &format!("INSERT OR IGNORE INTO temp.loci_listing(doc) {source}"),
+                params_from_iter(&params),
+            )?;
+            (
+                Some("SELECT doc FROM temp.loci_listing".to_owned()),
+                " AND d.rowid IN temp.loci_listing".to_owned(),
+                "+d.idx=?1",
+                " AND ?2 IS NOT NULL",
+                params[..2].to_vec(),
+                total,
+            )
+        } else {
+            let total = self.db.query_row(
+                &format!("SELECT count(*) FROM loci_documents d WHERE {scope}{access}"),
                 params_from_iter(&params),
                 |r| r.get(0),
-            )?,
-            _ => self.db.query_row(
-                &format!("SELECT count(*) FROM loci_documents d WHERE {scope}{restrict}{access}"),
-                params_from_iter(&params),
-                |r| r.get(0),
-            )?,
+            )?;
+            (None, restrict, scope, access, params, total)
         };
+        let mut facets = BTreeMap::new();
+        for key in &request.facets {
+            let Some(buckets) = self.facet(key, settings, candidates.as_deref(), &params)? else {
+                return Ok(None);
+            };
+            facets.insert(key.clone(), buckets);
+        }
         let start = request.offset.min(total);
         let end = start.saturating_add(request.limit).min(total);
         let hits = if start == end {
@@ -204,7 +228,6 @@ impl Snapshot {
                         candidates: candidates.as_deref(),
                         restrict: &restrict,
                         access,
-                        open,
                     },
                     params,
                     &name,
@@ -223,13 +246,72 @@ impl Snapshot {
             generation: self.generation,
             total,
             hits,
-            facets: BTreeMap::new(),
+            facets,
             aggregations: BTreeMap::new(),
             highlights,
             next_cursor: None,
             exact: true,
             limit_reason: None,
         }))
+    }
+
+    /// Buckets for `key` counted from its index rows, ordered as the scan orders them, or
+    /// `None` when an integer is too large for its stored `f64` to stand for it alone.
+    fn facet(
+        &self,
+        key: &str,
+        settings: &Value,
+        candidates: Option<&str>,
+        params: &[Sql],
+    ) -> Result<Option<Vec<Bucket>>> {
+        let Some((name, table, values)) = fields::facet_table(settings, key) else {
+            return Ok(None);
+        };
+        let mut params = params.to_vec();
+        params.push(Sql::Text(name));
+        let field = params.len();
+        if let FacetValues::Integer = values {
+            let limit = fields::FACET_INTEGER_LIMIT;
+            let large: bool = self.db.query_row(
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM {table} WHERE idx=?1 AND field=?{field} AND value>={limit})
+                         OR EXISTS (SELECT 1 FROM {table} WHERE idx=?1 AND field=?{field} AND value<=-{limit})
+                         OR ?2 IS NULL"
+                ),
+                params_from_iter(&params),
+                |r| r.get(0),
+            )?;
+            if large {
+                return Ok(None);
+            }
+        }
+        // Rows are unique per document and value, so a row count is a document count.
+        let only = candidates.map_or(String::new(), |sql| format!(" AND f.doc IN ({sql})"));
+        let sql = format!(
+            "SELECT f.value, count(*) FROM {table} f
+             WHERE f.idx=?1 AND f.field=?{field}{only} AND ?2 IS NOT NULL GROUP BY f.value"
+        );
+        let mut statement = self.db.prepare(&sql)?;
+        let mut rows = statement.query(params_from_iter(&params))?;
+        let mut buckets = Vec::new();
+        while let Some(row) = rows.next()? {
+            let value = match (values, row.get::<_, Sql>(0)?) {
+                (FacetValues::Text, Sql::Text(text)) => Value::String(text),
+                (FacetValues::Boolean, Sql::Real(n)) => Value::Bool(n != 0.0),
+                (FacetValues::Integer, Sql::Real(n)) => Value::from(n as i64),
+                (_, other) => anyhow::bail!("unexpected facet row {other:?}"),
+            };
+            buckets.push(Bucket {
+                value,
+                count: row.get(1)?,
+            });
+        }
+        buckets.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| compare(&a.value, &b.value).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        Ok(Some(buckets))
     }
 
     fn bodies(&self, sql: &str, params: &[Sql]) -> Result<Vec<Document>> {
@@ -266,7 +348,6 @@ impl Snapshot {
             candidates,
             restrict,
             access,
-            open,
         } = walk;
         let scope = if restrict.is_empty() {
             "d.idx=?1"
@@ -275,20 +356,12 @@ impl Snapshot {
         };
         params.push(Sql::Text(name.to_owned()));
         let field = params.len();
-        let sql = if open {
-            let only = candidates.map_or(String::new(), |sql| format!(" AND f.doc IN ({sql})"));
-            format!(
-                "SELECT f.value, f.doc FROM {table} f
-                 WHERE f.idx=?1 AND f.field=?{field}{only} AND ?2 IS NOT NULL
-                 ORDER BY f.value {direction}"
-            )
-        } else {
-            format!(
-                "SELECT f.value, f.doc FROM {table} f JOIN loci_documents d ON d.rowid=f.doc
-                 WHERE f.idx=?1 AND f.field=?{field} AND +d.idx=?1{restrict}{access}
-                 ORDER BY f.value {direction}"
-            )
-        };
+        let only = candidates.map_or(String::new(), |sql| format!(" AND f.doc IN ({sql})"));
+        let sql = format!(
+            "SELECT f.value, f.doc FROM {table} f
+             WHERE f.idx=?1 AND f.field=?{field}{only} AND ?2 IS NOT NULL
+             ORDER BY f.value {direction}"
+        );
         let mut statement = self.db.prepare(&sql)?;
         let mut rows = statement.query(params_from_iter(&params))?;
         // Groups of row IDs that share a stored key, with the position of each group's first
@@ -495,6 +568,7 @@ mod tests {
         catalog.bulk("items", &mutations)?;
         let snapshot = catalog.snapshot("items")?;
         let mut indexed = 0;
+        let mut faceted = 0;
         for _ in 0..3000 {
             let mut request = json!({
                 "offset": random.pick(&[0, 0, 1, 7, 100, 230]),
@@ -511,6 +585,21 @@ mod tests {
                 })
                 .collect();
             request["sort"] = json!(sort);
+            let facets: Vec<_> = (0..random.below(3))
+                .map(|_| {
+                    random.pick(&[
+                        "name",
+                        "tags",
+                        "open",
+                        "qty",
+                        "stock.a",
+                        "fields.tags",
+                        "price",
+                        "when",
+                    ])
+                })
+                .collect();
+            request["facets"] = json!(facets);
             let request: SearchRequest = serde_json::from_value(request)?;
             let principals = random.pick(&[vec![], vec!["team".to_owned()]]);
             let scanned = snapshot.search_by_scan(&request, &principals)?;
@@ -524,10 +613,19 @@ mod tests {
             let context = serde_json::to_string(&request)?;
             assert_eq!(listed.total, scanned.total, "{context}");
             assert_eq!(ids(&listed), ids(&scanned), "{context}");
+            assert_eq!(
+                serde_json::to_value(&listed.facets)?,
+                serde_json::to_value(&scanned.facets)?,
+                "{context}"
+            );
+            if !listed.facets.is_empty() {
+                faceted += 1;
+            }
         }
+        assert!(indexed > 700, "only {indexed} requests took the index path");
         assert!(
-            indexed > 1000,
-            "only {indexed} requests took the index path"
+            faceted > 300,
+            "only {faceted} faceted requests took the index path"
         );
         Ok(())
     }
@@ -591,6 +689,15 @@ mod tests {
             (
                 "page at offset 50,000, by price",
                 json!({"offset":50000,"limit":24,"sort":[{"field":"price"}]}),
+            ),
+            (
+                "brand facet, all",
+                json!({"limit":24,"sort":[{"field":"price"}],"facets":["brand"]}),
+            ),
+            (
+                "brand and stock facets, 40% price range",
+                json!({"limit":24,"sort":[{"field":"price"}],"facets":["brand","stock.berlin"],
+                    "filter":{"op":"range","field":"price","gte":100,"lt":500}}),
             ),
         ];
         let time = |run: &dyn Fn() -> anyhow::Result<usize>| -> anyhow::Result<(f64, usize)> {

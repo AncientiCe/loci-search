@@ -216,7 +216,7 @@ fn numeric_cmp(a: &Number, b: &Number) -> Ordering {
         .unwrap_or(Ordering::Equal)
 }
 
-fn compare(a: &Value, b: &Value) -> Option<Ordering> {
+pub(super) fn compare(a: &Value, b: &Value) -> Option<Ordering> {
     match (a, b) {
         (Value::Number(a), Value::Number(b)) => Some(numeric_cmp(a, b)),
         (Value::String(a), Value::String(b)) => Some(a.cmp(b)),

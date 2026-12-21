@@ -434,24 +434,34 @@ pub(super) fn exact(filter: &Filter, settings: &Value) -> bool {
     }
 }
 
-/// Whether [`candidates`] for `filter` can list a document more than once. `UNION` and
-/// `INTERSECT` over two or more operands drop repeats, and an equality matches one stored value per document; a range
-/// or prefix over an array field can match several of its values.
-pub(super) fn repeats(filter: &Filter, settings: &Value) -> bool {
-    match filter {
-        Filter::Range { field, .. } | Filter::Prefix { field, .. } => resolve(settings, field)
-            .is_some_and(|(name, _)| {
-                mapping::declaration(settings, &name)
-                    .and_then(|d| mapping::kind(d).ok())
-                    .is_some_and(|(_, array)| array)
-            }),
-        // One operand is joined with nothing, so its repeats stay.
-        Filter::And { filters } | Filter::Or { filters } => {
-            matches!(filters.as_slice(), [only] if repeats(only, settings))
-        }
-        _ => false,
-    }
+/// How a facet reads its buckets from the index.
+#[derive(Clone, Copy)]
+pub(super) enum FacetValues {
+    Text,
+    Boolean,
+    /// Stored as `f64`, exact while every value stays below 2^53.
+    Integer,
 }
+
+/// The table and stored field name that hold `key`'s facet values, when stored rows give
+/// the buckets the scan gives. A `number` field can hold `2` and `2.0`, which the scan
+/// counts apart and the index stores as one value, and dates have several spellings.
+pub(super) fn facet_table(
+    settings: &Value,
+    key: &str,
+) -> Option<(String, &'static str, FacetValues)> {
+    let (name, kind) = resolve(settings, key)?;
+    let (declared, _) = mapping::kind(mapping::declaration(settings, &name)?).ok()?;
+    Some(match (kind, declared) {
+        (Kind::String, _) => (name, "loci_field_strings", FacetValues::Text),
+        (Kind::Boolean, _) => (name, "loci_field_numbers", FacetValues::Boolean),
+        (Kind::Number, "integer") => (name, "loci_field_numbers", FacetValues::Integer),
+        _ => return None,
+    })
+}
+
+/// The bound beyond which a stored integer may stand for more than one value.
+pub(super) const FACET_INTEGER_LIMIT: f64 = EXACT_INTEGER;
 
 /// The table that orders a sort on `key`, and the field name its rows carry, when every
 /// document holds at most one typed value there. Arrays and unmapped fields return `None`.

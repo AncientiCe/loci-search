@@ -1228,7 +1228,13 @@ fn expired_events_leave_no_typed_rows_for_a_reused_row_id() -> Result<()> {
     )?;
     catalog.bulk(
         "logs",
-        &[doc("old", "1", "", json!({"at":0,"level":"error"}), &[])],
+        &[doc(
+            "old",
+            "1",
+            "disk failure",
+            json!({"at":0,"level":"error"}),
+            &[],
+        )],
     )?;
     catalog.expire_stream("logs", 1_000)?;
     // The freed row ID goes to the next document written.
@@ -1242,12 +1248,26 @@ fn expired_events_leave_no_typed_rows_for_a_reused_row_id() -> Result<()> {
         &[],
     )?;
     assert_eq!(errors.total, 0);
-    let rows: i64 = rusqlite::Connection::open(dir.path().join("catalog.sqlite"))?.query_row(
+    assert_eq!(catalog.search("logs", &request(json!({})), &[])?.total, 1);
+    assert_eq!(
+        catalog
+            .search("logs", &request(json!({"text": "failure"})), &[])?
+            .total,
+        0
+    );
+    let db = rusqlite::Connection::open(dir.path().join("catalog.sqlite"))?;
+    let rows: i64 = db.query_row(
         "SELECT count(*) FROM loci_field_strings WHERE value='error'",
         [],
         |r| r.get(0),
     )?;
     assert_eq!(rows, 0);
+    let postings: i64 = db.query_row(
+        "SELECT count(*) FROM loci_postings WHERE term IN ('disk','failure','old')",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(postings, 0);
     Ok(())
 }
 

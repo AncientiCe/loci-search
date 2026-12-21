@@ -134,7 +134,7 @@ impl Catalog {
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Atomically expire eligible events and their lexical entries.
+    /// Atomically expire eligible events and their lexical entries, typed rows and postings.
     pub fn expire_stream(&self, index: &str, now: i64) -> Result<WriteResult> {
         let mut db = connect(&self.path)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -151,6 +151,7 @@ impl Catalog {
             |r| r.get::<_, String>(0),
         )?)?;
         let mut typed = super::fields::Changes::default();
+        let mut scored = super::postings::Changes::new(&settings)?;
         {
             let mut expiring = tx.prepare(
                 "SELECT d.rowid, d.body FROM loci_events e JOIN loci_documents d ON d.idx=e.idx AND d.id=e.id
@@ -160,16 +161,18 @@ impl Catalog {
             while let Some(row) = rows.next()? {
                 let body: String = row.get(1)?;
                 typed.record(&settings, row.get(0)?, Some(&body), None)?;
+                scored.record(row.get(0)?, Some(&body), None)?;
             }
         }
         typed.apply(&tx, index)?;
+        scored.apply(&tx, index)?;
         tx.execute("DELETE FROM loci_analyzed WHERE rowid IN (SELECT d.rowid FROM loci_events e JOIN loci_documents d ON d.idx=e.idx AND d.id=e.id WHERE e.idx=? AND e.occurred<?)",params![index,cutoff])?;
         tx.execute("DELETE FROM loci_fts WHERE rowid IN (SELECT d.rowid FROM loci_events e JOIN loci_documents d ON d.idx=e.idx AND d.id=e.id WHERE e.idx=? AND e.occurred<?)",params![index,cutoff])?;
         let changed=tx.execute("DELETE FROM loci_documents WHERE idx=?1 AND id IN (SELECT id FROM loci_events WHERE idx=?1 AND occurred<?2)",params![index,cutoff])?;
         if changed > 0 {
             tx.execute(
-                "UPDATE loci_indexes SET generation=generation+1 WHERE name=?",
-                [index],
+                "UPDATE loci_indexes SET generation=generation+1, documents=documents-?2 WHERE name=?1",
+                params![index, changed as i64],
             )?;
         }
         let generation = generation(&tx, index)?;

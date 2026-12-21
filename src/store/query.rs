@@ -740,6 +740,45 @@ pub(super) fn evidence_terms(top: &Document, query: &BTreeSet<String>) -> Vec<St
     terms
 }
 
+/// Every word of a document's ID, text and string fields with the weight of the field it
+/// came from: the field's boost, else 4 for the ID and `sku`, 2 for `title` and 1 for the
+/// rest. The full-text index keeps a title or SKU only as a string, so only a string one
+/// counts.
+fn visit_words(doc: &Document, boosts: &BTreeMap<String, f64>, mut visit: impl FnMut(String, f64)) {
+    let mut add = |name: &str, text: &str, default: f64| {
+        let weight = boosts.get(name).copied().unwrap_or(default);
+        for term in crate::terms(text) {
+            visit(term, weight);
+        }
+    };
+    add("id", &doc.id, 4.0);
+    add("text", &doc.text, 1.0);
+    for (key, value) in &doc.fields {
+        let default = match key.as_str() {
+            "sku" | "title" if !value.is_string() => continue,
+            "sku" => 4.0,
+            "title" => 2.0,
+            _ => 1.0,
+        };
+        for v in field_values(value).iter().filter_map(Value::as_str) {
+            add(key, v, default);
+        }
+    }
+}
+
+/// Every word of a document with its weighted frequency: what [`frequency`] gives a word
+/// the query names, summed in the same order, so scores built from it are the same.
+pub(super) fn word_weights(
+    doc: &Document,
+    boosts: &BTreeMap<String, f64>,
+) -> BTreeMap<String, f64> {
+    let mut weights = BTreeMap::<String, f64>::new();
+    visit_words(doc, boosts, |term, weight| {
+        *weights.entry(term).or_default() += weight * 1.0;
+    });
+    weights
+}
+
 /// A document's weighted frequency of each query word, and of each word that begins like a
 /// typed prefix, which counts at half weight; analyzed fields count under their own words.
 pub(super) fn frequency(
@@ -750,35 +789,17 @@ pub(super) fn frequency(
     boosts: &BTreeMap<String, f64>,
 ) -> BTreeMap<String, f64> {
     let mut frequency = BTreeMap::<String, f64>::new();
-    let mut add = |name: &str, text: &str, default: f64| {
-        let weight = boosts.get(name).copied().unwrap_or(default);
-        for term in crate::terms(text) {
-            // A word that only begins like the typed prefix counts at half weight.
-            let scale = if words.contains(&term) {
-                1.0
-            } else if prefixes.iter().any(|p| term.starts_with(p.as_str())) {
-                0.5
-            } else {
-                continue;
-            };
-            *frequency.entry(term).or_default() += weight * scale;
-        }
-    };
-    add("id", &doc.id, 4.0);
-    add("text", &doc.text, 1.0);
-    for (key, value) in &doc.fields {
-        let default = match key.as_str() {
-            // The full-text index keeps a title or SKU only as a string, so only a string
-            // one counts, and a word scores only as often as the index holds it.
-            "sku" | "title" if !value.is_string() => continue,
-            "sku" => 4.0,
-            "title" => 2.0,
-            _ => 1.0,
+    visit_words(doc, boosts, |term, weight| {
+        // A word that only begins like the typed prefix counts at half weight.
+        let scale = if words.contains(&term) {
+            1.0
+        } else if prefixes.iter().any(|p| term.starts_with(p.as_str())) {
+            0.5
+        } else {
+            return;
         };
-        for v in field_values(value).iter().filter_map(Value::as_str) {
-            add(key, v, default);
-        }
-    }
+        *frequency.entry(term).or_default() += weight * scale;
+    });
     // An analyzed field's tokens count under their own stored words, so a token never
     // shares document frequency with a plain term of the same spelling.
     for query in analyzed {
@@ -989,8 +1010,7 @@ impl Snapshot {
             && !fuzzy
             && prefixes.is_empty()
             && analyzed.is_empty()
-            && let Some(page) =
-                self.ranked(request, principals, &settings, (&words, question), &boosts)?
+            && let Some(page) = self.ranked(request, principals, &settings, (&words, question))?
         {
             return Ok(page);
         }

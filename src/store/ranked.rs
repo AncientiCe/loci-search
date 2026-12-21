@@ -1,140 +1,32 @@
-//! Text search ranked from the full-text index's word lists instead of from every match.
+//! Relevance-ranked text search scored from the postings ([`super::postings`]).
 //!
-//! The scan reads and scores every document holding any query word. Here the index first
-//! lists, per query word, the readable matches that hold it. That gives each match the set
-//! of words it holds, each word's document frequency, and the total, without reading a
-//! document. A word adds less than `idf × SATURATION` to a score, so a match scores below
-//! the sum of that bound over its words. Matches are read best bound first, and reading
-//! stops once the page's last hit scores at least every bound left: the page is the scan's.
-//! A question's borrowed words are found and ranked the same way.
+//! Each query word's postings list the documents holding it with the word's weighted
+//! frequency in each. Kept to the documents the request may read, they give each word's
+//! document frequency, every match's score, and the total, without reading a document.
+//! Scores add each word's part in word order, as the scan does, so they are the same
+//! numbers. Only the page's documents are read, and IDs only for the scores at the page's
+//! edge, to break ties. A question's borrowed words are scored the same way.
 //!
-//! Document frequencies count the index's tokens, and a word scores only in a document the
-//! index lists for it. For text the index and [`crate::terms`] split alike, which is all
-//! ASCII text, the scores equal the scan's exactly; the path only takes ASCII query words.
+//! The postings split words as scoring does ([`crate::terms`]), and the scan finds its
+//! matches through SQLite's full-text index, whose tokenizer folds accents. For ASCII text
+//! the two find the same documents, and the path only takes ASCII query words.
 use super::ACCESS;
 use super::fields;
-use super::listing::Selection;
+use super::postings;
 use super::query::{
-    SATURATION, SearchPage, SearchRequest, evidence_terms, exact_identifier, frequency, idf,
-    offsets, saturate,
+    SearchPage, SearchRequest, evidence_terms, exact_identifier, idf, offsets, saturate,
 };
 use super::{Document, Snapshot};
 use anyhow::Result;
-use rusqlite::params_from_iter;
 use rusqlite::types::Value as Sql;
 use serde_json::Value;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::rc::Rc;
-
-/// Documents read between checks of whether the page is settled. Tests check after every
-/// few, so small test indexes reach every way of settling.
-const BATCH: usize = if cfg!(test) { 4 } else { 128 };
-
-/// Reading a document costs about as much as counting this many occurrences of a word.
-const READ_COST: usize = 10;
-
-/// A match read and scored, with whether its ID or SKU is the search text.
-struct Scored {
-    document: Document,
-    score: f64,
-    identifier: bool,
-}
-
-/// Per document, the most a word can weigh in it: its occurrences in each full-text column
-/// times the largest boost of a field in that column.
-type Caps = Rc<HashMap<i64, f64>>;
-
-/// What ranking knows of the matches without reading them: the words each holds, as bits
-/// in the order of `words`, the documents matched by ID or SKU, each word's weight, and,
-/// once a search reads many documents, caps for the words held by at most a quarter of them.
-struct Matches {
-    words: Vec<String>,
-    held: BTreeSet<String>,
-    masks: HashMap<i64, u64>,
-    identifiers: BTreeMap<i64, Document>,
-    weights: Vec<f64>,
-    frequencies: Vec<usize>,
-    population: usize,
-    caps: Vec<Option<Caps>>,
-}
-
-impl Matches {
-    fn new(held: BTreeSet<String>) -> Self {
-        Self {
-            words: held.iter().cloned().collect(),
-            held,
-            masks: HashMap::new(),
-            identifiers: BTreeMap::new(),
-            weights: Vec::new(),
-            frequencies: Vec::new(),
-            population: 0,
-            caps: Vec::new(),
-        }
-    }
-
-    /// The score: each held word's weight times its saturated frequency.
-    fn score(&self, document: &Document, mask: u64, boosts: &BTreeMap<String, f64>) -> f64 {
-        let counts = frequency(document, &self.held, &[], &[], boosts);
-        self.words
-            .iter()
-            .enumerate()
-            .filter(|(bit, _)| mask & (1 << bit) != 0)
-            .filter_map(|(bit, word)| Some(self.weights[bit] * saturate(*counts.get(word)?)))
-            .sum()
-    }
-
-    /// At least the score of the document `rowid` holding the words of `mask`. A capped word
-    /// adds what its cap would score, since the index counts every occurrence scoring sees,
-    /// and the sum runs in the order of [`Matches::score`], so a document whose counts reach
-    /// every cap scores exactly this.
-    fn bound(&self, rowid: i64, mask: u64) -> f64 {
-        (0..self.words.len())
-            .filter(|bit| mask & (1 << bit) != 0)
-            .map(|bit| match &self.caps[bit] {
-                Some(caps) => {
-                    self.weights[bit] * saturate(caps.get(&rowid).copied().unwrap_or(0.0))
-                }
-                None => self.weights[bit] * SATURATION,
-            })
-            .sum()
-    }
-
-    /// Whether the word `bit` is held by few enough documents to cap: at most a quarter of
-    /// them. Commoner words weigh little and cost the most to count.
-    fn capped(&self, bit: usize) -> bool {
-        self.frequencies[bit].saturating_mul(4) <= self.population
-    }
-
-    /// Set each word's weight from how many of `population` documents hold it.
-    fn weigh(&mut self, population: usize) {
-        let mut frequencies = vec![0; self.words.len()];
-        for mask in self.masks.values() {
-            for (bit, count) in frequencies.iter_mut().enumerate() {
-                *count += usize::from(mask & (1 << bit) != 0);
-            }
-        }
-        self.weights = frequencies.iter().map(|df| idf(population, *df)).collect();
-        self.frequencies = frequencies;
-        self.population = population;
-        self.caps = vec![None; self.words.len()];
-    }
-
-    fn rowids(&self) -> impl Iterator<Item = i64> + '_ {
-        self.masks.keys().copied().chain(
-            self.identifiers
-                .keys()
-                .copied()
-                .filter(|rowid| !self.masks.contains_key(rowid)),
-        )
-    }
-}
 
 #[cfg(test)]
 thread_local! {
-    /// Searches this path answered, questions among them, searches ranked with a capped
-    /// word, and tied bounds settled by ID.
-    pub(super) static ANSWERED: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
+    /// Searches this path answered, and questions among them.
+    pub(super) static ANSWERED: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
 }
 
 fn plain(words: &BTreeSet<String>) -> bool {
@@ -142,6 +34,32 @@ fn plain(words: &BTreeSet<String>) -> bool {
         w.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
     })
+}
+
+/// The matches of a set of words: each word's postings kept to the readable documents, and
+/// the documents matched by ID or SKU.
+struct Matches {
+    words: BTreeSet<String>,
+    lists: Vec<Vec<(i64, f64)>>,
+    identifiers: BTreeMap<i64, Document>,
+}
+
+impl Matches {
+    /// Every match's score among `population` documents. Each word adds its part in word
+    /// order, the order in which the scan adds them.
+    fn scores(&self, population: usize) -> HashMap<i64, f64> {
+        let mut scores = HashMap::<i64, f64>::new();
+        for list in &self.lists {
+            let weight = idf(population, list.len());
+            for (rowid, frequency) in list {
+                *scores.entry(*rowid).or_insert(0.0) += weight * saturate(*frequency);
+            }
+        }
+        for rowid in self.identifiers.keys() {
+            scores.entry(*rowid).or_insert(0.0);
+        }
+        scores
+    }
 }
 
 impl Snapshot {
@@ -153,12 +71,12 @@ impl Snapshot {
         principals: &[String],
         settings: &Value,
         (words, question): (&BTreeSet<String>, bool),
-        boosts: &BTreeMap<String, f64>,
     ) -> Result<Option<SearchPage>> {
         let text = request.text.trim();
         if words.is_empty()
-            || words.len() > 64
             || !plain(words)
+            // The stored weights hold the index's boosts, not a request's.
+            || !request.boosts.is_empty()
             || !request.sort.is_empty()
             || request.group.is_some()
             || !request.aggregations.is_empty()
@@ -188,30 +106,33 @@ impl Snapshot {
         else {
             return Ok(None);
         };
-        // The full-text table holds every index's rows, and a document's row leaves it with
-        // the document, so when no other index holds documents every row is this index's.
-        // Otherwise rows are kept to this index by its row IDs, read once from the name
-        // index, instead of a documents lookup per row.
-        let members: Option<HashSet<i64>> = if selection.candidates.is_none()
-            && self.db.query_row(
-                "SELECT EXISTS (SELECT 1 FROM loci_documents WHERE idx<?1)
-                     OR EXISTS (SELECT 1 FROM loci_documents WHERE idx>?1)",
-                [&self.index],
-                |r| r.get::<_, bool>(0),
-            )? {
-            let mut statement = self
-                .db
-                .prepare_cached("SELECT rowid FROM loci_documents WHERE idx=?1")?;
-            let rows = statement.query_map([&self.index], |r| r.get(0))?;
-            Some(rows.collect::<rusqlite::Result<_>>()?)
-        } else {
-            None
+        // Postings hold this index's documents; a filter or restricted readers narrow them
+        // to the stored selection.
+        let readable: Option<HashSet<i64>> = match &selection.candidates {
+            None => None,
+            Some(sql) => {
+                let mut statement = self.db.prepare(&format!(
+                    "SELECT doc FROM ({sql}) WHERE ?1 IS NOT NULL AND ?2 IS NOT NULL"
+                ))?;
+                let rows = statement
+                    .query_map(rusqlite::params_from_iter(&selection.params), |r| r.get(0))?;
+                Some(rows.collect::<rusqlite::Result<_>>()?)
+            }
         };
-        let mut matches = Matches::new(words.clone());
-        let all: Vec<usize> = (0..matches.words.len()).collect();
-        self.lists(&selection, &mut matches, &all, |rowid| {
-            members.as_ref().is_none_or(|m| m.contains(&rowid))
-        })?;
+        let list = |word: &String, keep: &dyn Fn(i64) -> bool| -> Result<Vec<(i64, f64)>> {
+            let mut list = postings::read(&self.db, &self.index, word)?;
+            list.retain(|(rowid, _)| keep(*rowid));
+            Ok(list)
+        };
+        let keep = |rowid: i64| readable.as_ref().is_none_or(|r| r.contains(&rowid));
+        let mut matches = Matches {
+            words: words.clone(),
+            lists: words
+                .iter()
+                .map(|w| list(w, &keep))
+                .collect::<Result<_>>()?,
+            identifiers: BTreeMap::new(),
+        };
         // A document whose ID or SKU is the text ranks first even without a word match.
         let mut statement = self.db.prepare(&format!(
             "SELECT d.rowid, d.body FROM loci_documents d
@@ -237,16 +158,18 @@ impl Snapshot {
         }
         drop(rows);
         drop(statement);
-        matches.weigh(selection.total);
-        let mut cache = HashMap::new();
+        let mut scores = matches.scores(selection.total);
         // A question borrows up to four long words from its best match, adds up to 24
         // documents holding them, and ranks every match again with them, as the scan does.
         let mut asked = false;
-        if question && matches.rowids().next().is_some() {
-            let top = self.best(&mut matches, boosts, text, (1, false), &mut cache)?;
+        if question && !scores.is_empty() {
+            let best = self.top(&scores, &matches.identifiers, text, (1, false))?;
+            let top = match best.first() {
+                Some(rowid) => self.by_rowid(&[*rowid])?.pop(),
+                None => None,
+            };
             let extra: BTreeSet<String> = top
-                .first()
-                .map(|best| evidence_terms(&best.document, &matches.held))
+                .map(|best| evidence_terms(&best, &matches.words))
                 .unwrap_or_default()
                 .into_iter()
                 .collect();
@@ -255,7 +178,7 @@ impl Snapshot {
                     return Ok(None);
                 }
                 asked = true;
-                let mut universe: HashSet<i64> = matches.rowids().collect();
+                let mut universe: HashSet<i64> = scores.keys().copied().collect();
                 let expression = extra
                     .iter()
                     .map(|term| format!("\"{term}\""))
@@ -290,41 +213,26 @@ impl Snapshot {
                 drop(rows);
                 drop(statement);
                 universe.extend(&added);
-                // A borrowed document held no query word, or the index would list it.
-                let mut extended = Matches::new(matches.held.union(&extra).cloned().collect());
-                if extended.words.len() > 64 {
-                    return Ok(None);
+                let all: BTreeSet<String> = matches.words.union(&extra).cloned().collect();
+                let within = |rowid: i64| universe.contains(&rowid);
+                let mut lists = Vec::with_capacity(all.len());
+                for word in &all {
+                    lists.push(match matches.words.iter().position(|w| w == word) {
+                        Some(at) => std::mem::take(&mut matches.lists[at]),
+                        None => list(word, &within)?,
+                    });
                 }
-                let moved: Vec<usize> = matches
-                    .words
-                    .iter()
-                    .map(|w| extended.words.binary_search(w).expect("a kept word"))
-                    .collect();
-                for (rowid, mask) in &matches.masks {
-                    let mut remapped = 0;
-                    for (bit, to) in moved.iter().enumerate() {
-                        if mask & (1 << bit) != 0 {
-                            remapped |= 1 << to;
-                        }
-                    }
-                    extended.masks.insert(*rowid, remapped);
+                matches.words = all;
+                matches.lists = lists;
+                scores = matches.scores(universe.len().max(1));
+                // A borrowed document stays a match even if postings list none of its
+                // words, as the scan keeps it.
+                for rowid in added {
+                    scores.entry(rowid).or_insert(0.0);
                 }
-                for rowid in &added {
-                    extended.masks.entry(*rowid).or_insert(0);
-                }
-                let fresh: Vec<usize> = extra
-                    .iter()
-                    .map(|w| extended.words.binary_search(w).expect("a borrowed word"))
-                    .collect();
-                self.lists(&selection, &mut extended, &fresh, |rowid| {
-                    universe.contains(&rowid)
-                })?;
-                extended.identifiers = std::mem::take(&mut matches.identifiers);
-                extended.weigh(universe.len().max(1));
-                matches = extended;
             }
         }
-        let total = matches.rowids().count();
+        let total = scores.len();
         if total > request.match_limit.clamp(1, 100_000) {
             return Ok(None);
         }
@@ -338,7 +246,7 @@ impl Snapshot {
                 .db
                 .prepare_cached("INSERT INTO temp.loci_text(doc) VALUES (?1)")?;
             // In row ID order the inserts append to the table's B-tree.
-            let mut rowids: Vec<i64> = matches.rowids().collect();
+            let mut rowids: Vec<i64> = scores.keys().copied().collect();
             rowids.sort_unstable();
             for rowid in rowids {
                 insert.execute([rowid])?;
@@ -357,27 +265,23 @@ impl Snapshot {
             }
         }
         let wanted = request.offset.saturating_add(request.limit);
-        let hits: Vec<Document> = self
-            .best(&mut matches, boosts, text, (wanted, true), &mut cache)?
+        let page: Vec<i64> = self
+            .top(&scores, &matches.identifiers, text, (wanted, true))?
             .into_iter()
             .skip(request.offset)
-            .take(request.limit)
-            .map(|scored| scored.document)
             .collect();
+        let hits = self.by_rowid(&page)?;
         let highlights = if request.highlight {
             hits.iter()
-                .map(|doc| (doc.id.clone(), offsets(&doc.text, &matches.held, &[])))
+                .map(|doc| (doc.id.clone(), offsets(&doc.text, &matches.words, &[])))
                 .collect()
         } else {
             BTreeMap::new()
         };
         #[cfg(test)]
         ANSWERED.with(|count| {
-            let mut counts = count.get();
-            counts[0] += 1;
-            counts[1] += usize::from(asked);
-            counts[2] += usize::from(matches.caps.iter().any(Option::is_some));
-            count.set(counts);
+            let [all, questions] = count.get();
+            count.set([all + 1, questions + usize::from(asked)]);
         });
         #[cfg(not(test))]
         let _ = asked;
@@ -397,229 +301,60 @@ impl Snapshot {
         }))
     }
 
-    /// Set the bits `bits` of `matches.words` on the readable matches that hold each word
-    /// and that `keep` accepts.
-    fn lists(
+    /// The row IDs of the first `wanted` matches in ranking order: ID or SKU matches first
+    /// when `identifiers_first`, then by score, then by document ID. IDs are read only for
+    /// the matches scoring at least the last wanted score, the ones a tie can reorder.
+    fn top(
         &self,
-        selection: &Selection,
-        matches: &mut Matches,
-        bits: &[usize],
-        keep: impl Fn(i64) -> bool,
-    ) -> Result<()> {
-        let sql = match &selection.candidates {
-            None => "SELECT rowid FROM loci_fts WHERE loci_fts MATCH ?3
-                     AND ?1 IS NOT NULL AND ?2 IS NOT NULL"
-                .to_owned(),
-            // The unary plus keeps SQLite reading the word's postings first.
-            Some(sql) => format!(
-                "SELECT m.rowid FROM loci_fts m WHERE loci_fts MATCH ?3
-                 AND +m.rowid IN ({sql}) AND ?1 IS NOT NULL AND ?2 IS NOT NULL"
-            ),
-        };
-        let mut statement = self.db.prepare(&sql)?;
-        for &bit in bits {
-            let mut params = selection.params.clone();
-            params.push(Sql::Text(format!("\"{}\"", matches.words[bit])));
-            let mut rows = statement.query(params_from_iter(&params))?;
-            while let Some(row) = rows.next()? {
-                let rowid = row.get(0)?;
-                if keep(rowid) {
-                    *matches.masks.entry(rowid).or_default() |= 1 << bit;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Cap each word held by at most a quarter of the documents, from the full-text index's
-    /// per-document counts; commoner words weigh little and would cost the most to count.
-    fn cap(
-        &self,
-        matches: &mut Matches,
-        boosts: &BTreeMap<String, f64>,
-        cache: &mut HashMap<String, Caps>,
-    ) -> Result<()> {
-        let boost = |name: &str, default: f64| boosts.get(name).copied().unwrap_or(default);
-        // A column holds several fields; take the largest boost any of them can have.
-        let attributes = boosts.values().copied().fold(1.0, f64::max);
-        let columns = [
-            ("identifiers", boost("id", 4.0).max(boost("sku", 4.0))),
-            ("title", boost("title", 2.0)),
-            ("text", boost("text", 1.0)),
-            ("attributes", attributes),
-        ];
-        for bit in 0..matches.words.len() {
-            if !matches.capped(bit) {
-                continue;
-            }
-            let word = &matches.words[bit];
-            if let Some(caps) = cache.get(word) {
-                matches.caps[bit] = Some(caps.clone());
-                continue;
-            }
-            self.db.execute_batch(
-                "CREATE VIRTUAL TABLE IF NOT EXISTS temp.loci_vocab
-                 USING fts5vocab(main, loci_fts, instance)",
-            )?;
-            let mut statement = self.db.prepare_cached(
-                "SELECT doc, col, count(*) FROM temp.loci_vocab WHERE term=?1 GROUP BY doc, col",
-            )?;
-            let mut rows = statement.query([word])?;
-            let mut caps = HashMap::new();
-            while let Some(row) = rows.next()? {
-                let rowid: i64 = row.get(0)?;
-                if matches
-                    .masks
-                    .get(&rowid)
-                    .is_none_or(|m| m & (1 << bit) == 0)
-                {
-                    continue;
-                }
-                let column: String = row.get(1)?;
-                let weight = columns
-                    .iter()
-                    .find(|(name, _)| *name == column)
-                    .map_or(0.0, |(_, weight)| *weight);
-                *caps.entry(rowid).or_insert(0.0) += weight * row.get::<_, i64>(2)? as f64;
-            }
-            let caps = Rc::new(caps);
-            cache.insert(word.clone(), caps.clone());
-            matches.caps[bit] = Some(caps);
-        }
-        Ok(())
-    }
-
-    /// The first `wanted` matches in ranking order, reading matches best bound first until
-    /// no unread match can enter. Ranking puts ID or SKU matches first when
-    /// `identifiers_first`, then orders by score, then by ID. A search that reads many
-    /// documents caps its words to tighten the bounds of the rest.
-    fn best(
-        &self,
-        matches: &mut Matches,
-        boosts: &BTreeMap<String, f64>,
+        scores: &HashMap<i64, f64>,
+        identifiers: &BTreeMap<i64, Document>,
         text: &str,
         (wanted, identifiers_first): (usize, bool),
-        cache: &mut HashMap<String, Caps>,
-    ) -> Result<Vec<Scored>> {
-        let order = |a: &Scored, b: &Scored| -> Ordering {
-            b.identifier
-                .cmp(&a.identifier)
-                .then_with(|| b.score.total_cmp(&a.score))
-                .then_with(|| a.document.id.cmp(&b.document.id))
+    ) -> Result<Vec<i64>> {
+        if wanted == 0 {
+            return Ok(Vec::new());
+        }
+        let first: BTreeSet<i64> = if identifiers_first {
+            identifiers
+                .iter()
+                .filter(|(_, document)| exact_identifier(document, text))
+                .map(|(rowid, _)| *rowid)
+                .collect()
+        } else {
+            BTreeSet::new()
         };
-        let scored = |matches: &Matches, document: Document, rowid: i64| Scored {
-            score: matches.score(
-                &document,
-                matches.masks.get(&rowid).copied().unwrap_or(0),
-                boosts,
-            ),
-            identifier: identifiers_first && exact_identifier(&document, text),
-            document,
-        };
-        let mut pool: Vec<Scored> = matches
-            .identifiers
+        let mut rest: Vec<(f64, i64)> = scores
             .iter()
-            .map(|(rowid, document)| scored(matches, document.clone(), *rowid))
+            .filter(|(rowid, _)| !first.contains(rowid))
+            .map(|(rowid, score)| (*score, *rowid))
             .collect();
-        // Until words are capped, matches holding the same words share a bound, so they are
-        // ordered by word set rather than one by one.
-        let mut groups = HashMap::<u64, Vec<i64>>::new();
-        for (rowid, mask) in &matches.masks {
-            if !matches.identifiers.contains_key(rowid) {
-                groups.entry(*mask).or_default().push(*rowid);
-            }
+        let need = wanted.saturating_sub(first.len());
+        if need == 0 {
+            rest.clear();
+        } else if need < rest.len() {
+            rest.select_nth_unstable_by(need - 1, |a, b| b.0.total_cmp(&a.0));
+            let edge = rest[need - 1].0;
+            rest.retain(|(score, _)| *score >= edge);
         }
-        let mut groups: Vec<(f64, Vec<i64>)> = groups
-            .into_iter()
-            .map(|(mask, rowids)| {
-                let bound = rowids
-                    .first()
-                    .map_or(0.0, |rowid| matches.bound(*rowid, mask));
-                (bound, rowids)
-            })
-            .collect();
-        groups.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let mut unread: Vec<(f64, i64)> = groups
-            .into_iter()
-            .flat_map(|(bound, rowids)| rowids.into_iter().map(move |rowid| (bound, rowid)))
-            .collect();
-        let by_bound = |a: &(f64, i64), b: &(f64, i64)| b.0.total_cmp(&a.0);
-        let mut next = 0;
-        let mut capped = matches.caps.iter().any(Option::is_some);
-        if capped {
-            for entry in &mut unread {
-                entry.0 = matches.bound(entry.1, matches.masks[&entry.1]);
-            }
-            unread.sort_by(by_bound);
+        let mut ids = self
+            .db
+            .prepare_cached("SELECT id FROM loci_documents WHERE rowid=?1")?;
+        let mut ranked = Vec::with_capacity(first.len() + rest.len());
+        let candidates = first
+            .iter()
+            .map(|rowid| (true, scores.get(rowid).copied().unwrap_or(0.0), *rowid))
+            .chain(rest.into_iter().map(|(score, rowid)| (false, score, rowid)));
+        for (identifier, score, rowid) in candidates {
+            let id: String = ids.query_row([rowid], |r| r.get(0))?;
+            ranked.push((identifier, score, id, rowid));
         }
-        while next < unread.len() {
-            let ceiling = unread[next].0;
-            if pool.len() >= wanted {
-                pool.sort_by(order);
-                pool.truncate(wanted);
-                let Some(last) = pool.last() else { break };
-                if last.identifier || last.score > ceiling {
-                    break;
-                }
-                // Cap the words when reading every match that could still beat the last hit
-                // would cost more than counting the capped words' occurrences, which run to
-                // about two per document holding them.
-                if !capped {
-                    let pending = unread[next..].partition_point(|entry| entry.0 > last.score);
-                    let counting: usize = (0..matches.words.len())
-                        .filter(|bit| matches.capped(*bit))
-                        .map(|bit| 2 * matches.frequencies[bit])
-                        .sum();
-                    if counting > 0 && pending * READ_COST > counting {
-                        capped = true;
-                        self.cap(matches, boosts, cache)?;
-                        for entry in &mut unread[next..] {
-                            entry.0 = matches.bound(entry.1, matches.masks[&entry.1]);
-                        }
-                        unread[next..].sort_by(by_bound);
-                        continue;
-                    }
-                }
-                if last.score == ceiling {
-                    // Unread matches score at most the ceiling, so only those whose bound
-                    // equals it and whose ID sorts first can still enter, on a tie.
-                    let mut ids = self
-                        .db
-                        .prepare_cached("SELECT id FROM loci_documents WHERE rowid=?1")?;
-                    let mut tied = Vec::new();
-                    for &(bound, rowid) in &unread[next..] {
-                        if bound < ceiling {
-                            break;
-                        }
-                        let id: String = ids.query_row([rowid], |r| r.get(0))?;
-                        if id < last.document.id {
-                            tied.push(rowid);
-                        }
-                    }
-                    #[cfg(test)]
-                    ANSWERED.with(|count| {
-                        let mut counts = count.get();
-                        counts[3] += 1;
-                        count.set(counts);
-                    });
-                    for chunk in tied.chunks(BATCH) {
-                        for (document, rowid) in self.by_rowid(chunk)?.into_iter().zip(chunk) {
-                            pool.push(scored(matches, document, *rowid));
-                        }
-                    }
-                    break;
-                }
-            }
-            let end = (next + BATCH).min(unread.len());
-            let chunk: Vec<i64> = unread[next..end].iter().map(|(_, rowid)| *rowid).collect();
-            for (document, rowid) in self.by_rowid(&chunk)?.into_iter().zip(&chunk) {
-                pool.push(scored(matches, document, *rowid));
-            }
-            next = end;
-        }
-        pool.sort_by(order);
-        pool.truncate(wanted);
-        Ok(pool)
+        ranked.sort_by(|a, b| -> Ordering {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.total_cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        ranked.truncate(wanted);
+        Ok(ranked.into_iter().map(|(_, _, _, rowid)| rowid).collect())
     }
 }
 
@@ -736,79 +471,113 @@ mod tests {
         if other {
             catalog.bulk("other", &others[..100])?;
         }
-        let snapshot = catalog.snapshot("shop")?;
         let before = ANSWERED.with(|count| count.get());
-        for _ in 0..1500 {
-            let mut request = json!({
-                "text": format!(
-                    "{} r{} {}",
-                    random.pick(&WORDS),
-                    random.below(30),
-                    random.words(2)
-                ),
-                "offset": random.pick(&[0, 0, 0, 3, 20, 390]),
-                "limit": random.pick(&[0, 1, 5, 10, 50]),
-                "highlight": random.below(3) == 0,
-            });
-            match random.below(5) {
-                0 => request["filter"] = json!({"op": "eq", "field": "brand", "value": "acme"}),
-                1 => {
-                    request["filter"] =
-                        json!({"op": "range", "field": "price", "gte": random.below(50)})
+        for round in 0..3 {
+            if round > 0 {
+                // Rewrite, retitle and delete some documents, so later rounds search postings
+                // the writes kept up to date.
+                let mut writes = Vec::new();
+                for _ in 0..120 {
+                    let n = random.below(400);
+                    writes.push(if random.below(4) == 0 {
+                        Mutation::Delete {
+                            id: format!("p{n}"),
+                        }
+                    } else {
+                        Mutation::Upsert {
+                            document: Document {
+                                id: format!("p{n}"),
+                                revision: format!("{round}-{}", random.below(1_000_000)),
+                                text: format!("{} r{}", random.words(8), random.below(30)),
+                                fields: [("title".to_owned(), json!(random.words(3)))]
+                                    .into_iter()
+                                    .collect(),
+                                readers: Vec::new(),
+                                embed: true,
+                            },
+                        }
+                    });
                 }
-                _ => {}
+                catalog.bulk("shop", &writes)?;
             }
-            if random.below(2) == 0 {
-                request["facets"] = json!(["brand"]);
-            }
-            if random.below(10) == 0 {
-                request["match_limit"] = json!(random.pick(&[1, 30]));
-            }
-            match random.below(10) {
-                0 => request["text"] = json!(random.pick(&["LAMP", "p7", "oak-1"])),
-                // Eight or more distinct words make a question.
-                1 | 2 => {
-                    let skip = random.below(8) as usize;
-                    request["text"] =
-                        json!(WORDS[skip..skip + 8 + random.below(4) as usize].join(" "));
+            let snapshot = catalog.snapshot("shop")?;
+            crate::store::postings::verify(&snapshot.db, "shop")?;
+            // The document count kept with the index answers an unfiltered listing's total.
+            let everything = SearchRequest::default();
+            assert_eq!(
+                snapshot.search(&everything, &[])?.total,
+                snapshot.search_by_scan(&everything, &[])?.total
+            );
+            for _ in 0..500 {
+                let mut request = json!({
+                    "text": format!(
+                        "{} r{} {}",
+                        random.pick(&WORDS),
+                        random.below(30),
+                        random.words(2)
+                    ),
+                    "offset": random.pick(&[0, 0, 0, 3, 20, 390]),
+                    "limit": random.pick(&[0, 1, 5, 10, 50]),
+                    "highlight": random.below(3) == 0,
+                });
+                match random.below(5) {
+                    0 => request["filter"] = json!({"op": "eq", "field": "brand", "value": "acme"}),
+                    1 => {
+                        request["filter"] =
+                            json!({"op": "range", "field": "price", "gte": random.below(50)})
+                    }
+                    _ => {}
                 }
-                _ => {}
+                if random.below(2) == 0 {
+                    request["facets"] = json!(["brand"]);
+                }
+                if random.below(10) == 0 {
+                    request["match_limit"] = json!(random.pick(&[1, 30]));
+                }
+                match random.below(10) {
+                    0 => request["text"] = json!(random.pick(&["LAMP", "p7", "oak-1"])),
+                    // Eight or more distinct words make a question.
+                    1 | 2 => {
+                        let skip = random.below(8) as usize;
+                        request["text"] =
+                            json!(WORDS[skip..skip + 8 + random.below(4) as usize].join(" "));
+                    }
+                    _ => {}
+                }
+                let request: SearchRequest = serde_json::from_value(request)?;
+                let principals = if random.below(2) == 0 {
+                    vec!["alice".to_owned()]
+                } else {
+                    Vec::new()
+                };
+                let fast = snapshot.search(&request, &principals)?;
+                let scan = snapshot.search_by_scan(&request, &principals)?;
+                let ids = |page: &crate::store::SearchPage| {
+                    page.hits.iter().map(|d| d.id.clone()).collect::<Vec<_>>()
+                };
+                assert_eq!(ids(&fast), ids(&scan), "{request:?}");
+                assert_eq!(fast.total, scan.total, "{request:?}");
+                assert_eq!(fast.exact, scan.exact, "{request:?}");
+                assert_eq!(
+                    serde_json::to_value(&fast.facets)?,
+                    serde_json::to_value(&scan.facets)?,
+                    "{request:?}"
+                );
+                assert_eq!(
+                    serde_json::to_value(&fast.highlights)?,
+                    serde_json::to_value(&scan.highlights)?,
+                    "{request:?}"
+                );
+                let _: Value = serde_json::to_value(&fast)?;
             }
-            let request: SearchRequest = serde_json::from_value(request)?;
-            let principals = if random.below(2) == 0 {
-                vec!["alice".to_owned()]
-            } else {
-                Vec::new()
-            };
-            let fast = snapshot.search(&request, &principals)?;
-            let scan = snapshot.search_by_scan(&request, &principals)?;
-            let ids = |page: &crate::store::SearchPage| {
-                page.hits.iter().map(|d| d.id.clone()).collect::<Vec<_>>()
-            };
-            assert_eq!(ids(&fast), ids(&scan), "{request:?}");
-            assert_eq!(fast.total, scan.total, "{request:?}");
-            assert_eq!(fast.exact, scan.exact, "{request:?}");
-            assert_eq!(
-                serde_json::to_value(&fast.facets)?,
-                serde_json::to_value(&scan.facets)?,
-                "{request:?}"
-            );
-            assert_eq!(
-                serde_json::to_value(&fast.highlights)?,
-                serde_json::to_value(&scan.highlights)?,
-                "{request:?}"
-            );
-            let _: Value = serde_json::to_value(&fast)?;
         }
         let after = ANSWERED.with(|count| count.get());
-        let [answered, asked, capped, tied] = [0, 1, 2, 3].map(|i| after[i] - before[i]);
+        let [answered, asked] = [0, 1].map(|i| after[i] - before[i]);
         assert!(answered > 700, "the ranked path answered only {answered}");
         assert!(
             asked > 100,
             "the ranked path answered only {asked} questions"
         );
-        assert!(capped > 300, "only {capped} searches capped a word");
-        assert!(tied > 20, "only {tied} searches settled a tie");
         Ok(())
     }
 }

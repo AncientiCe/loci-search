@@ -6,6 +6,7 @@ mod cursor;
 mod encoded;
 mod fields;
 mod listing;
+mod postings;
 mod query;
 mod ranked;
 pub use encoded::{EncodedPassage, PreparedDocument};
@@ -152,10 +153,12 @@ impl Catalog {
              );
              COMMIT;",
         )?;
+        count_documents(&db)?;
         changes::initialize(&db)?;
         cursor::initialize(&db)?;
         encoded::initialize(&db)?;
         fields::initialize(&db)?;
+        postings::initialize(&db)?;
         stream::initialize(&db)?;
         Ok(Self {
             path: path.to_owned(),
@@ -337,11 +340,19 @@ impl Catalog {
         self.pin_cursors(&tx, index)?;
         let mut changed = 0;
         let mut typed = fields::Changes::default();
+        let mut scored = postings::Changes::new(&settings)?;
+        let mut added = 0i64;
         for mutation in mutations {
             changed += match mutation {
                 Mutation::Upsert { document } => {
                     mapping::validate_document(&settings, document)?;
-                    upsert(&tx, index, &settings, &mut typed, document)?
+                    upsert(
+                        &tx,
+                        index,
+                        &settings,
+                        (&mut typed, &mut scored, &mut added),
+                        document,
+                    )?
                 }
                 Mutation::Delete { id } => {
                     ensure!(!id.trim().is_empty(), "empty document ID");
@@ -356,15 +367,25 @@ impl Catalog {
                         .optional()?;
                     if let Some((rowid, body)) = stored {
                         typed.record(&settings, rowid, Some(&body), None)?;
+                        scored.record(rowid, Some(&body), None)?;
                     }
-                    tx.execute(
+                    let deleted = tx.execute(
                         "DELETE FROM loci_documents WHERE idx=?1 AND id=?2",
                         params![index, id],
-                    )?
+                    )?;
+                    added -= deleted as i64;
+                    deleted
                 }
             };
         }
         typed.apply(&tx, index)?;
+        scored.apply(&tx, index)?;
+        if added != 0 {
+            tx.execute(
+                "UPDATE loci_indexes SET documents=documents+?2 WHERE name=?1",
+                params![index, added],
+            )?;
+        }
         stream::sync(&tx, index, mutations)?;
         if let Some((codec, docs)) = prepared {
             encoded::save(&tx, index, codec, docs)?;
@@ -425,11 +446,30 @@ impl Catalog {
     }
 }
 
+/// Keep each index's document count in `loci_indexes`, so a search need not count them. A
+/// catalog written before the column existed counts what it holds once.
+fn count_documents(db: &Connection) -> Result<()> {
+    let present: bool = db.query_row(
+        "SELECT count(*) FROM pragma_table_info('loci_indexes') WHERE name='documents'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !present {
+        db.execute_batch(
+            "BEGIN IMMEDIATE;
+             ALTER TABLE loci_indexes ADD COLUMN documents INTEGER NOT NULL DEFAULT 0;
+             UPDATE loci_indexes SET documents=(SELECT count(*) FROM loci_documents d WHERE d.idx=name);
+             COMMIT;",
+        )?;
+    }
+    Ok(())
+}
+
 fn upsert(
     db: &Connection,
     index: &str,
     settings: &Value,
-    typed: &mut fields::Changes,
+    (typed, scored, added): (&mut fields::Changes, &mut postings::Changes, &mut i64),
     document: &Document,
 ) -> Result<usize> {
     ensure!(
@@ -463,6 +503,9 @@ fn upsert(
             );
         }
     }
+    if existing.is_none() {
+        *added += 1;
+    }
     let changed = db.execute(
         "INSERT INTO loci_documents(idx,id,revision,body,readers) VALUES(?1,?2,?3,?4,?5)
          ON CONFLICT(idx,id) DO UPDATE SET revision=excluded.revision,body=excluded.body,readers=excluded.readers",
@@ -476,6 +519,7 @@ fn upsert(
     db.execute("DELETE FROM loci_fts WHERE rowid=?1", [rowid])?;
     let previous = existing.as_ref().map(|(_, body)| body.as_str());
     typed.record(settings, rowid, previous, Some(&body))?;
+    scored.record(rowid, previous, Some(&document))?;
     let mut identifiers = document.id.clone();
     if let Some(sku) = document.fields.get("sku").and_then(Value::as_str) {
         identifiers.push(' ');

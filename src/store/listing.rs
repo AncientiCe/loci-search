@@ -610,8 +610,9 @@ impl Snapshot {
         let candidates = filter.and_then(|f| fields::candidates(f, settings, &mut params));
         let check = access(settings, readers);
         if candidates.is_none() && open {
+            // Every document is readable, so the count kept with the index is the total.
             let total = self.db.query_row(
-                &format!("SELECT count(*) FROM loci_documents d WHERE d.idx=?1{check}"),
+                "SELECT documents FROM loci_indexes WHERE name=?1 AND ?2 IS NOT NULL",
                 params_from_iter(&params[..2]),
                 |r| r.get(0),
             )?;

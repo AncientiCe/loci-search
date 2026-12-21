@@ -1,0 +1,441 @@
+//! Scored postings: for every word of an index, the documents holding it, each with the
+//! word's weighted frequency in it, as [`super::query::word_weights`] computes it with the
+//! index's boosts. Text search scores every match from them without reading a document.
+//!
+//! A word's documents are stored in row ID order, in blocks keyed by their last row ID. A
+//! block holds each row ID as a varint delta from the previous one, doubled, plus one when
+//! the weight follows as its eight bytes; otherwise the weight is a whole number and follows
+//! as a varint, as most are. Writes collect their changes per word and rewrite only the
+//! blocks they touch, so a bulk load mostly appends to each word's last block.
+use super::Document;
+use super::query::word_weights;
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
+
+/// Most documents per block.
+const BLOCK: usize = 128;
+
+/// A block starts no new document past this many bytes, so it stays under about 900 bytes:
+/// SQLite keeps a row of up to about 1,000 bytes inside the table's page, and a longer one
+/// spills onto an overflow page of its own.
+const FULL: usize = 880;
+
+/// Create the postings table, and when a catalog written before it opens, build the postings
+/// of every document it holds.
+pub(super) fn initialize(db: &Connection) -> Result<()> {
+    db.execute_batch("BEGIN IMMEDIATE")?;
+    let result = (|| {
+        let exists: bool = db.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='loci_postings'",
+            [],
+            |r| r.get(0),
+        )?;
+        if exists {
+            return Ok(());
+        }
+        db.execute_batch(
+            "CREATE TABLE loci_postings (
+                 idx TEXT NOT NULL, term TEXT NOT NULL, last INTEGER NOT NULL, block BLOB NOT NULL,
+                 PRIMARY KEY(idx, term, last)
+             ) WITHOUT ROWID;",
+        )?;
+        let mut indexes = db.prepare("SELECT name, settings FROM loci_indexes")?;
+        let indexes: Vec<(String, String)> = indexes
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (index, settings) in indexes {
+            let settings: Value = serde_json::from_str(&settings)?;
+            let mut rows =
+                db.prepare("SELECT rowid, body FROM loci_documents WHERE idx=?1 ORDER BY rowid")?;
+            let rows: Vec<(i64, String)> = rows
+                .query_map([&index], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            for chunk in rows.chunks(1000) {
+                let mut changes = Changes::new(&settings)?;
+                for (rowid, body) in chunk {
+                    let document: Document = serde_json::from_str(body)?;
+                    changes.record(*rowid, None, Some(&document))?;
+                }
+                changes.apply(db, &index)?;
+            }
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => db.execute_batch("COMMIT")?,
+        Err(error) => {
+            db.execute_batch("ROLLBACK")?;
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+/// The index's own boosts, which the stored weights include.
+pub(super) fn boosts(settings: &Value) -> Result<BTreeMap<String, f64>> {
+    Ok(settings
+        .get("boosts")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default())
+}
+
+fn parsed(body: &str, boosts: &BTreeMap<String, f64>) -> Result<BTreeMap<String, f64>> {
+    let document: Document = serde_json::from_str(body)?;
+    Ok(word_weights(&document, boosts))
+}
+
+/// Per word, the documents whose weight changes, in the order recorded: `Some` holds the
+/// new weight, `None` removes the document.
+pub(super) struct Changes {
+    boosts: BTreeMap<String, f64>,
+    words: HashMap<String, Vec<(i64, Option<f64>)>>,
+}
+
+impl Changes {
+    pub(super) fn new(settings: &Value) -> Result<Self> {
+        Ok(Self {
+            boosts: boosts(settings)?,
+            words: HashMap::new(),
+        })
+    }
+
+    /// Record that document `rowid` went from its `old` stored body to `new`; `None`
+    /// stands for an absent document. A later write of the same document wins.
+    pub(super) fn record(
+        &mut self,
+        rowid: i64,
+        old: Option<&str>,
+        new: Option<&Document>,
+    ) -> Result<()> {
+        let old = match old {
+            Some(body) => parsed(body, &self.boosts)?,
+            None => BTreeMap::new(),
+        };
+        let new = match new {
+            Some(document) => word_weights(document, &self.boosts),
+            None => BTreeMap::new(),
+        };
+        for term in old.keys().filter(|term| !new.contains_key(*term)) {
+            self.words
+                .entry(term.clone())
+                .or_default()
+                .push((rowid, None));
+        }
+        for (term, weight) in new {
+            if old.get(&term) != Some(&weight) {
+                self.words
+                    .entry(term)
+                    .or_default()
+                    .push((rowid, Some(weight)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Write the recorded changes, word by word in word order.
+    pub(super) fn apply(self, db: &Connection, index: &str) -> Result<()> {
+        let mut words: Vec<_> = self.words.into_iter().collect();
+        words.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for (term, changes) in words {
+            // Later changes of a document replace earlier ones.
+            let changes: BTreeMap<i64, Option<f64>> = changes.into_iter().collect();
+            apply_word(db, index, &term, changes)?;
+        }
+        Ok(())
+    }
+}
+
+/// Rewrite the blocks of `term` that `changes` touch. A row ID belongs to the first block
+/// whose last row ID is at least it, or past every block to the last one.
+fn apply_word(
+    db: &Connection,
+    index: &str,
+    term: &str,
+    changes: BTreeMap<i64, Option<f64>>,
+) -> Result<()> {
+    let read = |row: &rusqlite::Row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?));
+    let mut final_block = db.prepare_cached(
+        "SELECT last, block FROM loci_postings WHERE idx=?1 AND term=?2 ORDER BY last DESC LIMIT 1",
+    )?;
+    let mut insert = db.prepare_cached(
+        "INSERT INTO loci_postings(idx, term, last, block) VALUES(?1, ?2, ?3, ?4)",
+    )?;
+    let mut replace = db.prepare_cached(
+        "UPDATE loci_postings SET last=?4, block=?5 WHERE idx=?1 AND term=?2 AND last=?3",
+    )?;
+    let mut delete =
+        db.prepare_cached("DELETE FROM loci_postings WHERE idx=?1 AND term=?2 AND last=?3")?;
+    // Write `entries` in place of the block `old`, if any, splitting them into blocks.
+    let mut store = |old: Option<i64>, entries: Vec<(i64, f64)>| -> Result<()> {
+        let mut blocks = encode(&entries).into_iter();
+        match (old, blocks.next()) {
+            (Some(old), Some((last, bytes))) => {
+                replace.execute(params![index, term, old, last, bytes])?;
+            }
+            (Some(old), None) => {
+                delete.execute(params![index, term, old])?;
+            }
+            (None, Some((last, bytes))) => {
+                insert.execute(params![index, term, last, bytes])?;
+            }
+            (None, None) => {}
+        }
+        for (last, bytes) in blocks {
+            insert.execute(params![index, term, last, bytes])?;
+        }
+        Ok(())
+    };
+    let tail = final_block
+        .query_row(params![index, term], read)
+        .optional()?;
+    let first = *changes.keys().next().context("a change")?;
+    // Most writes add documents past the word's last block: they only touch that block.
+    if tail.as_ref().is_none_or(|(last, _)| first > *last) {
+        let added: Vec<(i64, f64)> = changes
+            .into_iter()
+            .filter_map(|(rowid, change)| Some((rowid, change?)))
+            .collect();
+        return match tail {
+            Some((last, bytes)) => {
+                let mut entries = decode(&bytes)?;
+                if entries.len() < BLOCK {
+                    entries.extend(added);
+                    store(Some(last), entries)
+                } else {
+                    store(None, added)
+                }
+            }
+            None => store(None, added),
+        };
+    }
+    let mut after = db.prepare_cached(
+        "SELECT last, block FROM loci_postings WHERE idx=?1 AND term=?2 AND last>=?3
+         ORDER BY last LIMIT 1",
+    )?;
+    let mut pending = changes.into_iter().peekable();
+    while let Some(&(first, _)) = pending.peek() {
+        let (block, upper) = match after
+            .query_row(params![index, term, first], read)
+            .optional()?
+        {
+            Some((last, bytes)) => (Some((last, bytes)), Some(last)),
+            None => (
+                final_block
+                    .query_row(params![index, term], read)
+                    .optional()?,
+                None,
+            ),
+        };
+        let mut entries: BTreeMap<i64, f64> = match &block {
+            Some((_, bytes)) => decode(bytes)?.into_iter().collect(),
+            None => BTreeMap::new(),
+        };
+        while let Some(&(rowid, _)) = pending.peek() {
+            if upper.is_some_and(|upper| rowid > upper) {
+                break;
+            }
+            let (rowid, change) = pending.next().context("a pending change")?;
+            match change {
+                Some(weight) => entries.insert(rowid, weight),
+                None => entries.remove(&rowid),
+            };
+        }
+        store(block.map(|(last, _)| last), entries.into_iter().collect())?;
+    }
+    Ok(())
+}
+
+fn varint(bytes: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
+            bytes.push(byte);
+            return;
+        }
+        bytes.push(byte | 0x80);
+    }
+}
+
+/// Blocks of `entries`, each with its last row ID.
+fn encode(entries: &[(i64, f64)]) -> Vec<(i64, Vec<u8>)> {
+    let mut blocks = Vec::new();
+    let mut bytes = Vec::new();
+    let mut count = 0;
+    let mut previous = 0;
+    for &(rowid, weight) in entries {
+        if count == BLOCK || bytes.len() >= FULL {
+            blocks.push((previous, std::mem::take(&mut bytes)));
+            count = 0;
+            previous = 0;
+        }
+        let delta = ((rowid - previous) as u64) << 1;
+        previous = rowid;
+        count += 1;
+        if weight >= 0.0 && weight < (1u64 << 52) as f64 && weight == (weight as u64) as f64 {
+            varint(&mut bytes, delta);
+            varint(&mut bytes, weight as u64);
+        } else {
+            varint(&mut bytes, delta | 1);
+            bytes.extend_from_slice(&weight.to_le_bytes());
+        }
+    }
+    if count > 0 {
+        blocks.push((previous, bytes));
+    }
+    blocks
+}
+
+fn read_varint(bytes: &[u8], at: &mut usize) -> Result<u64> {
+    let mut value = 0u64;
+    let mut shift = 0;
+    loop {
+        let byte = *bytes.get(*at).context("truncated postings block")?;
+        *at += 1;
+        value |= u64::from(byte & 0x7f) << shift;
+        shift += 7;
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+    }
+}
+
+pub(super) fn decode(bytes: &[u8]) -> Result<Vec<(i64, f64)>> {
+    let mut entries = Vec::with_capacity(bytes.len() / 2);
+    let mut previous = 0i64;
+    let mut at = 0;
+    while at < bytes.len() {
+        let delta = read_varint(bytes, &mut at)?;
+        previous += (delta >> 1) as i64;
+        let weight = if delta & 1 == 0 {
+            read_varint(bytes, &mut at)? as f64
+        } else {
+            let raw = bytes.get(at..at + 8).context("truncated postings block")?;
+            at += 8;
+            f64::from_le_bytes(raw.try_into()?)
+        };
+        entries.push((previous, weight));
+    }
+    Ok(entries)
+}
+
+/// The documents holding `term` in `index` with their weights, in row ID order.
+pub(super) fn read(db: &Connection, index: &str, term: &str) -> Result<Vec<(i64, f64)>> {
+    let mut statement =
+        db.prepare_cached("SELECT block FROM loci_postings WHERE idx=?1 AND term=?2")?;
+    let mut rows = statement.query(params![index, term])?;
+    let mut entries = Vec::new();
+    while let Some(row) = rows.next()? {
+        entries.extend(decode(row.get_ref(0)?.as_blob()?)?);
+    }
+    Ok(entries)
+}
+
+/// Check that the stored postings of `index` are what its documents give.
+#[cfg(test)]
+pub(super) fn verify(db: &Connection, index: &str) -> Result<()> {
+    let settings: Value = serde_json::from_str(&db.query_row(
+        "SELECT settings FROM loci_indexes WHERE name=?1",
+        [index],
+        |r| r.get::<_, String>(0),
+    )?)?;
+    let mut expected = BTreeMap::<String, Vec<(i64, f64)>>::new();
+    let mut rows =
+        db.prepare("SELECT rowid, body FROM loci_documents WHERE idx=?1 ORDER BY rowid")?;
+    let mut rows = rows.query([index])?;
+    while let Some(row) = rows.next()? {
+        let rowid: i64 = row.get(0)?;
+        for (term, weight) in parsed(&row.get::<_, String>(1)?, &boosts(&settings)?)? {
+            expected.entry(term).or_default().push((rowid, weight));
+        }
+    }
+    let mut stored = BTreeMap::<String, Vec<(i64, f64)>>::new();
+    let mut rows =
+        db.prepare("SELECT term, block FROM loci_postings WHERE idx=?1 ORDER BY term, last")?;
+    let mut rows = rows.query([index])?;
+    while let Some(row) = rows.next()? {
+        let entries = decode(row.get_ref(1)?.as_blob()?)?;
+        anyhow::ensure!(
+            !entries.is_empty() && entries.len() <= BLOCK && row.get_ref(1)?.as_blob()?.len() < 900,
+            "a block of {}",
+            entries.len()
+        );
+        stored.entry(row.get(0)?).or_default().extend(entries);
+    }
+    anyhow::ensure!(
+        stored == expected,
+        "stored postings differ from the documents'"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_round_trip_and_changes_land_in_order() -> Result<()> {
+        let entries = vec![
+            (1, 2.0),
+            (2, 0.5),
+            (300, 4.25),
+            (1 << 40, 1.0),
+            (1 << 41, 0.0),
+        ];
+        let blocks = encode(&entries);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(decode(&blocks[0].1)?, entries);
+        // Long runs split by count, and raw weights by size.
+        let many: Vec<(i64, f64)> = (1..=1000)
+            .map(|n| (n * 3, (n % 5) as f64 + 0.1 * (n % 2) as f64))
+            .collect();
+        let blocks = encode(&many);
+        assert!(blocks.iter().all(|(_, bytes)| bytes.len() < 900));
+        let mut back = Vec::new();
+        for (last, bytes) in &blocks {
+            let block = decode(bytes)?;
+            assert!(block.len() <= BLOCK && block.last().map(|e| e.0) == Some(*last));
+            back.extend(block);
+        }
+        assert_eq!(back, many);
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE loci_indexes(name TEXT, settings TEXT);
+             CREATE TABLE loci_documents(idx TEXT, id TEXT, body TEXT, rowid INTEGER PRIMARY KEY);",
+        )?;
+        initialize(&db)?;
+        let mut expected = BTreeMap::new();
+        let mut random = 0x2545_F491_4F6C_DD1Du64;
+        for _ in 0..40 {
+            let mut changes = BTreeMap::new();
+            for _ in 0..50 {
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                let rowid = (random % 2000) as i64 + 1;
+                let change = (!random.is_multiple_of(3)).then_some((random % 7) as f64);
+                changes.insert(rowid, change);
+                match change {
+                    Some(weight) => expected.insert(rowid, weight),
+                    None => expected.remove(&rowid),
+                };
+            }
+            apply_word(&db, "i", "w", changes)?;
+            assert_eq!(
+                read(&db, "i", "w")?,
+                expected.iter().map(|(r, w)| (*r, *w)).collect::<Vec<_>>()
+            );
+        }
+        let blocks: Vec<usize> = db
+            .prepare("SELECT block FROM loci_postings")?
+            .query_map([], |r| r.get::<_, Vec<u8>>(0))?
+            .map(|bytes| Ok(decode(&bytes?)?.len()))
+            .collect::<Result<_>>()?;
+        assert!(blocks.iter().all(|n| (1..=BLOCK).contains(n)));
+        Ok(())
+    }
+}

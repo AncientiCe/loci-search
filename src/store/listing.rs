@@ -897,7 +897,12 @@ mod tests {
             let inner = |page: &crate::store::SearchPage| {
                 page.inner_hits
                     .iter()
-                    .map(|(id, others)| (id.clone(), others.iter().map(|d| d.id.clone()).collect::<Vec<_>>()))
+                    .map(|(id, others)| {
+                        (
+                            id.clone(),
+                            others.iter().map(|d| d.id.clone()).collect::<Vec<_>>(),
+                        )
+                    })
                     .collect::<Vec<_>>()
             };
             assert_eq!(inner(&listed), inner(&scanned), "{context}");
@@ -906,7 +911,10 @@ mod tests {
             }
         }
         assert!(indexed > 700, "only {indexed} requests took the index path");
-        assert!(grouped > 200, "only {grouped} grouped requests took the index path");
+        assert!(
+            grouped > 200,
+            "only {grouped} grouped requests took the index path"
+        );
         assert!(
             faceted > 300,
             "only {faceted} faceted requests took the index path"

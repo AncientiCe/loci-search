@@ -34,6 +34,10 @@ export interface ExactPage {
   facets: Record<string, { value: Json; count: number }[]>;
   aggregations: Record<string, Json>;
   next_cursor?: string | null;
+  /** With `group`: the number of groups among the matches. */
+  total_groups?: number;
+  /** With `group` and a `size`: the other matches of each hit's group. */
+  inner_hits?: Record<string, LociDocument[]>;
 }
 
 export interface RegionalHit {

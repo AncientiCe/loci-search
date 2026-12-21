@@ -168,6 +168,22 @@
           "aggregations": {
             "type": "object"
           },
+          "group": {
+            "description": "Exact search only. Collapse matches that share a field value into one hit, the first in sort order, like Elasticsearch collapse. offset and limit then count groups, the response adds total_groups, and inner_hits holds up to size other matches of each hit's group. A document without the field is a group of its own.",
+            "type": "object",
+            "required": ["field"],
+            "properties": {
+              "field": {
+                "type": "string"
+              },
+              "size": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 100,
+                "default": 0
+              }
+            }
+          },
           "cursor": {
             "type": "string"
           },

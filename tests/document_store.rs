@@ -1250,3 +1250,67 @@ fn expired_events_leave_no_typed_rows_for_a_reused_row_id() -> Result<()> {
     assert_eq!(rows, 0);
     Ok(())
 }
+
+#[test]
+fn grouped_search_returns_one_hit_per_group_with_its_variants() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let catalog = Catalog::open(dir.path().join("catalog.sqlite"))?;
+    catalog.create_index_with_settings(
+        "shop",
+        &json!({"mappings":{"group_id":"keyword","price":"number"}}),
+    )?;
+    let variant = |id: &str, group: Option<&str>, price: f64| {
+        let mut fields = json!({"price": price});
+        if let Some(group) = group {
+            fields["group_id"] = json!(group);
+        }
+        doc(id, "1", &format!("lamp {id}"), fields, &[])
+    };
+    catalog.bulk(
+        "shop",
+        &[
+            variant("lamp-red", Some("lamp"), 30.0),
+            variant("lamp-blue", Some("lamp"), 20.0),
+            variant("lamp-green", Some("lamp"), 25.0),
+            variant("desk-oak", Some("desk"), 90.0),
+            variant("desk-pine", Some("desk"), 70.0),
+            variant("candle", None, 5.0),
+            variant("vase", None, 40.0),
+        ],
+    )?;
+    let page = catalog.search(
+        "shop",
+        &request(
+            json!({"sort":[{"field":"price"}],"group":{"field":"group_id","size":1},"limit":3}),
+        ),
+        &[],
+    )?;
+    let ids: Vec<_> = page.hits.iter().map(|d| d.id.as_str()).collect();
+    assert_eq!(ids, ["candle", "lamp-blue", "vase"]);
+    assert_eq!((page.total, page.total_groups), (7, Some(4)));
+    assert_eq!(page.inner_hits["lamp-blue"].len(), 1);
+    assert_eq!(page.inner_hits["lamp-blue"][0].id, "lamp-green");
+    assert!(page.inner_hits["candle"].is_empty());
+    let rest = catalog.search("shop", &request(json!({"cursor":page.next_cursor})), &[])?;
+    let ids: Vec<_> = rest.hits.iter().map(|d| d.id.as_str()).collect();
+    assert_eq!(ids, ["desk-pine"]);
+    assert_eq!(rest.inner_hits["desk-pine"][0].id, "desk-oak");
+    assert!(rest.next_cursor.is_none());
+    let text = catalog.search(
+        "shop",
+        &request(json!({"text":"lamp","group":{"field":"group_id"}})),
+        &[],
+    )?;
+    assert_eq!(text.total_groups, Some(4));
+    assert!(text.inner_hits.is_empty());
+    assert!(
+        catalog
+            .search(
+                "shop",
+                &request(json!({"group":{"field":"group_id","size":101}})),
+                &[]
+            )
+            .is_err()
+    );
+    Ok(())
+}

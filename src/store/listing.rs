@@ -9,9 +9,12 @@
 //! group with the same comparator as the scan.
 use super::fields;
 use super::fields::FacetValues;
-use super::query::{Bucket, Direction, SearchPage, SearchRequest, compare, compare_hits};
+use super::query::{
+    Bucket, Direction, Group, SearchPage, SearchRequest, compare, compare_hits, group_key,
+    group_page,
+};
 use super::{Document, Snapshot};
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use rusqlite::params_from_iter;
 use rusqlite::types::Value as Sql;
 use serde_json::Value;
@@ -36,6 +39,10 @@ struct Plan {
 fn plan(snapshot: &Snapshot, request: &SearchRequest, settings: &Value) -> Result<Option<Plan>> {
     if !request.text.trim().is_empty()
         || request.cursor.is_some()
+        || request
+            .group
+            .as_ref()
+            .is_some_and(|g| fields::group_table(settings, &g.field).is_none())
         || !request.aggregations.is_empty()
         || request
             .facets
@@ -73,6 +80,25 @@ fn plan(snapshot: &Snapshot, request: &SearchRequest, settings: &Value) -> Resul
         candidates,
         params,
     }))
+}
+
+/// A grouped page: hits, their inner hits, and the number of groups.
+type GroupedPage = (Vec<Document>, BTreeMap<String, Vec<Document>>, usize);
+
+/// The readable matches of a listing and how queries select them.
+#[derive(Clone, Copy)]
+struct Rows<'a> {
+    candidates: Option<&'a str>,
+    restrict: &'a str,
+    scope: &'a str,
+    access: &'a str,
+    params: &'a [Sql],
+    total: usize,
+}
+
+/// A request's field name as stored in `fields`.
+fn name_of(key: &str) -> String {
+    key.strip_prefix("fields.").unwrap_or(key).to_owned()
 }
 
 /// How the sort walk restricts its rows.
@@ -188,6 +214,43 @@ impl Snapshot {
             };
             facets.insert(key.clone(), buckets);
         }
+        if let Some(group) = &request.group {
+            let Some(page) = self.grouped(
+                request,
+                group,
+                settings,
+                &order,
+                Rows {
+                    candidates: candidates.as_deref(),
+                    restrict: &restrict,
+                    scope,
+                    access,
+                    params: &params,
+                    total,
+                },
+            )?
+            else {
+                return Ok(None);
+            };
+            let (hits, inner_hits, total_groups) = page;
+            return Ok(Some(SearchPage {
+                generation: self.generation,
+                total,
+                highlights: if request.highlight {
+                    hits.iter().map(|d| (d.id.clone(), Vec::new())).collect()
+                } else {
+                    BTreeMap::new()
+                },
+                hits,
+                facets,
+                aggregations: BTreeMap::new(),
+                next_cursor: None,
+                exact: true,
+                limit_reason: None,
+                total_groups: Some(total_groups),
+                inner_hits,
+            }));
+        }
         let start = request.offset.min(total);
         let end = start.saturating_add(request.limit).min(total);
         let hits = if start == end {
@@ -252,7 +315,219 @@ impl Snapshot {
             next_cursor: None,
             exact: true,
             limit_reason: None,
+            total_groups: None,
+            inner_hits: BTreeMap::new(),
         }))
+    }
+
+    /// A grouped page: the groups' first hits in sort order, each with its others, and the
+    /// number of groups. Heads are found by reading matches in order until the page's last
+    /// group starts; each page group's other members are then read through the index.
+    fn grouped(
+        &self,
+        request: &SearchRequest,
+        group: &Group,
+        settings: &Value,
+        order: &Order,
+        rows: Rows,
+    ) -> Result<Option<GroupedPage>> {
+        ensure!(group.size <= 100, "group size must be at most 100");
+        let Some((name, table, values)) = fields::group_table(settings, &group.field) else {
+            return Ok(None);
+        };
+        let mut params = rows.params.to_vec();
+        params.push(Sql::Text(name));
+        let field = params.len();
+        if let FacetValues::Integer = values
+            && !self.integers_fit(table, field, &params)?
+        {
+            return Ok(None);
+        }
+        let only = rows
+            .candidates
+            .map_or(String::new(), |sql| format!(" AND f.doc IN ({sql})"));
+        // A document without the field is a group of its own.
+        let (distinct, valued): (usize, usize) = self.db.query_row(
+            &format!(
+                "SELECT count(DISTINCT f.value), count(*) FROM {table} f
+                 WHERE f.idx=?1 AND f.field=?{field}{only} AND ?2 IS NOT NULL"
+            ),
+            params_from_iter(&params),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let total_groups = distinct + (rows.total - valued);
+        let wanted = request
+            .offset
+            .saturating_add(request.limit)
+            .min(total_groups);
+        let mut heads = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        if wanted > 0 {
+            self.in_order(request, settings, order, &rows, |document| {
+                let repeat = group_key(&document, &group.field).is_some_and(|k| !seen.insert(k));
+                if !repeat {
+                    heads.push(document);
+                }
+                Ok(heads.len() < wanted)
+            })?;
+        }
+        let mut groups = Vec::new();
+        for head in heads.into_iter().skip(request.offset) {
+            let mut others = Vec::new();
+            if group.size > 0
+                && let Some(value) = head.fields.get(&name_of(&group.field)).cloned()
+            {
+                let key = match (values, &value) {
+                    (FacetValues::Text, Value::String(text)) => Sql::Text(text.clone()),
+                    (FacetValues::Boolean, Value::Bool(b)) => Sql::Real(f64::from(*b)),
+                    (FacetValues::Integer, Value::Number(n)) => {
+                        Sql::Real(n.as_f64().unwrap_or_default())
+                    }
+                    _ => anyhow::bail!("group value of an unexpected type"),
+                };
+                let mut lookup = params.clone();
+                lookup.push(key);
+                let ids: Vec<i64> = self
+                    .db
+                    .prepare(&format!(
+                        "SELECT f.doc FROM {table} f WHERE f.idx=?1 AND f.field=?{field}
+                         AND f.value=?{}{only} AND ?2 IS NOT NULL",
+                        lookup.len()
+                    ))?
+                    .query_map(params_from_iter(&lookup), |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                let mut members = self.by_rowid(&ids)?;
+                members.sort_by(|a, b| compare_hits(a, b, &request.sort, settings));
+                others = members
+                    .into_iter()
+                    .filter(|d| d.id != head.id)
+                    .take(group.size)
+                    .collect();
+            }
+            groups.push((head, others));
+        }
+        let (hits, inner) = group_page(groups, 0, request.limit, group.size);
+        Ok(Some((hits, inner, total_groups)))
+    }
+
+    /// Visit the matches in sort order until `visit` returns false.
+    fn in_order(
+        &self,
+        request: &SearchRequest,
+        settings: &Value,
+        order: &Order,
+        rows: &Rows,
+        mut visit: impl FnMut(Document) -> Result<bool>,
+    ) -> Result<()> {
+        let Rows {
+            candidates,
+            restrict,
+            scope,
+            access,
+            params,
+            total,
+        } = *rows;
+        let every = |documents: Vec<Document>, visit: &mut dyn FnMut(Document) -> Result<bool>| {
+            for document in documents {
+                if !visit(document)? {
+                    return Ok(false);
+                }
+            }
+            Ok::<_, anyhow::Error>(true)
+        };
+        match order {
+            Order::Field { .. } if total <= SMALL => {
+                let mut all = self.bodies(
+                    &format!("SELECT d.body FROM loci_documents d WHERE {scope}{restrict}{access}"),
+                    params,
+                )?;
+                all.sort_by(|a, b| compare_hits(a, b, &request.sort, settings));
+                every(all, &mut visit)?;
+            }
+            Order::Id(direction) => {
+                let direction = match direction {
+                    Direction::Asc => "ASC",
+                    Direction::Desc => "DESC",
+                };
+                let scope = if total <= SMALL { scope } else { "d.idx=?1" };
+                let mut statement = self.db.prepare(&format!(
+                    "SELECT d.body FROM loci_documents d WHERE {scope}{restrict}{access}
+                     ORDER BY d.id {direction}"
+                ))?;
+                let mut bodies = statement.query(params_from_iter(params))?;
+                while let Some(row) = bodies.next()? {
+                    if !visit(serde_json::from_str(&row.get::<_, String>(0)?)?)? {
+                        break;
+                    }
+                }
+            }
+            Order::Field { name, table } => {
+                let direction = match request.sort[0].direction {
+                    Direction::Asc => "ASC",
+                    Direction::Desc => "DESC",
+                };
+                let mut params = params.to_vec();
+                params.push(Sql::Text(name.clone()));
+                let field = params.len();
+                let only = candidates.map_or(String::new(), |sql| format!(" AND f.doc IN ({sql})"));
+                let mut statement = self.db.prepare(&format!(
+                    "SELECT f.value, f.doc FROM {table} f
+                     WHERE f.idx=?1 AND f.field=?{field}{only} AND ?2 IS NOT NULL
+                     ORDER BY f.value {direction}"
+                ))?;
+                let mut keyed = statement.query(params_from_iter(&params))?;
+                let mut current: Option<(Sql, Vec<i64>)> = None;
+                let flush = |ids: Vec<i64>, visit: &mut dyn FnMut(Document) -> Result<bool>| {
+                    let mut documents = self.by_rowid(&ids)?;
+                    documents.sort_by(|a, b| compare_hits(a, b, &request.sort, settings));
+                    every(documents, visit)
+                };
+                while let Some(row) = keyed.next()? {
+                    let key: Sql = row.get(0)?;
+                    let doc: i64 = row.get(1)?;
+                    if current.as_ref().is_some_and(|(k, _)| *k != key)
+                        && let Some((_, ids)) = current.take()
+                        && !flush(ids, &mut visit)?
+                    {
+                        return Ok(());
+                    }
+                    current.get_or_insert_with(|| (key, Vec::new())).1.push(doc);
+                }
+                if let Some((_, ids)) = current.take()
+                    && !flush(ids, &mut visit)?
+                {
+                    return Ok(());
+                }
+                drop(keyed);
+                let mut rest = self.bodies(
+                    &format!(
+                        "SELECT d.body FROM loci_documents d WHERE {scope}{restrict}{access}
+                         AND NOT EXISTS(SELECT 1 FROM {table} f
+                             WHERE f.idx=?1 AND f.field=?{field} AND f.doc=d.rowid)"
+                    ),
+                    &params,
+                )?;
+                rest.sort_by(|a, b| compare_hits(a, b, &request.sort, settings));
+                every(rest, &mut visit)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether every stored value of the field at parameter `field` is an integer that its
+    /// `f64` holds exactly.
+    fn integers_fit(&self, table: &str, field: usize, params: &[Sql]) -> Result<bool> {
+        let limit = fields::FACET_INTEGER_LIMIT;
+        let large: bool = self.db.query_row(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM {table} WHERE idx=?1 AND field=?{field} AND value>={limit})
+                     OR EXISTS (SELECT 1 FROM {table} WHERE idx=?1 AND field=?{field} AND value<=-{limit})
+                     OR ?2 IS NULL"
+            ),
+            params_from_iter(params),
+            |r| r.get(0),
+        )?;
+        Ok(!large)
     }
 
     /// Buckets for `key` counted from its index rows, ordered as the scan orders them, or
@@ -270,20 +545,10 @@ impl Snapshot {
         let mut params = params.to_vec();
         params.push(Sql::Text(name));
         let field = params.len();
-        if let FacetValues::Integer = values {
-            let limit = fields::FACET_INTEGER_LIMIT;
-            let large: bool = self.db.query_row(
-                &format!(
-                    "SELECT EXISTS (SELECT 1 FROM {table} WHERE idx=?1 AND field=?{field} AND value>={limit})
-                         OR EXISTS (SELECT 1 FROM {table} WHERE idx=?1 AND field=?{field} AND value<=-{limit})
-                         OR ?2 IS NULL"
-                ),
-                params_from_iter(&params),
-                |r| r.get(0),
-            )?;
-            if large {
-                return Ok(None);
-            }
+        if let FacetValues::Integer = values
+            && !self.integers_fit(table, field, &params)?
+        {
+            return Ok(None);
         }
         // Rows are unique per document and value, so a row count is a document count.
         let only = candidates.map_or(String::new(), |sql| format!(" AND f.doc IN ({sql})"));
@@ -569,6 +834,7 @@ mod tests {
         let snapshot = catalog.snapshot("items")?;
         let mut indexed = 0;
         let mut faceted = 0;
+        let mut grouped = 0;
         for _ in 0..3000 {
             let mut request = json!({
                 "offset": random.pick(&[0, 0, 1, 7, 100, 230]),
@@ -600,6 +866,12 @@ mod tests {
                 })
                 .collect();
             request["facets"] = json!(facets);
+            if random.below(3) == 0 {
+                request["group"] = json!({
+                    "field": random.pick(&["name", "qty", "open", "stock.a", "fields.name", "tags", "price"]),
+                    "size": random.below(4),
+                });
+            }
             let request: SearchRequest = serde_json::from_value(request)?;
             let principals = random.pick(&[vec![], vec!["team".to_owned()]]);
             let scanned = snapshot.search_by_scan(&request, &principals)?;
@@ -621,8 +893,20 @@ mod tests {
             if !listed.facets.is_empty() {
                 faceted += 1;
             }
+            assert_eq!(listed.total_groups, scanned.total_groups, "{context}");
+            let inner = |page: &crate::store::SearchPage| {
+                page.inner_hits
+                    .iter()
+                    .map(|(id, others)| (id.clone(), others.iter().map(|d| d.id.clone()).collect::<Vec<_>>()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(inner(&listed), inner(&scanned), "{context}");
+            if listed.total_groups.is_some() {
+                grouped += 1;
+            }
         }
         assert!(indexed > 700, "only {indexed} requests took the index path");
+        assert!(grouped > 200, "only {grouped} grouped requests took the index path");
         assert!(
             faceted > 300,
             "only {faceted} faceted requests took the index path"
@@ -638,6 +922,7 @@ mod tests {
         let catalog = Catalog::open(dir.path().join("catalog.sqlite"))?;
         let settings = json!({"mappings":{
             "brand":"keyword", "price":"number", "name":"keyword", "stock.*":"integer",
+            "group":"keyword",
         }});
         catalog.create_index_with_settings("items", &settings)?;
         let mut random = Random(0x9E37_79B9_7F4A_7C15);
@@ -650,6 +935,7 @@ mod tests {
                         "price": random.below(100_000) as f64 / 100.0,
                         "name": format!("item {}", random.below(1_000_000)),
                         "stock.berlin": random.below(20) as i64,
+                        "group": format!("g{}", id / 3),
                     });
                     Mutation::Upsert {
                         document: Document {
@@ -689,6 +975,10 @@ mod tests {
             (
                 "page at offset 50,000, by price",
                 json!({"offset":50000,"limit":24,"sort":[{"field":"price"}]}),
+            ),
+            (
+                "grouped by product, by price",
+                json!({"limit":24,"sort":[{"field":"price"}],"group":{"field":"group","size":2}}),
             ),
             (
                 "brand facet, all",

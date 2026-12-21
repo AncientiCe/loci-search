@@ -460,6 +460,17 @@ pub(super) fn facet_table(
     })
 }
 
+/// The facet table of `key` when every document holds at most one value there, so its
+/// stored rows also identify each document's group.
+pub(super) fn group_table(
+    settings: &Value,
+    key: &str,
+) -> Option<(String, &'static str, FacetValues)> {
+    let found = facet_table(settings, key)?;
+    let (_, array) = mapping::kind(mapping::declaration(settings, &found.0)?).ok()?;
+    (!array).then_some(found)
+}
+
 /// The bound beyond which a stored integer may stand for more than one value.
 pub(super) const FACET_INTEGER_LIMIT: f64 = EXACT_INTEGER;
 

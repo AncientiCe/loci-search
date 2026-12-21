@@ -115,7 +115,10 @@ impl Catalog {
                         .query_map(params![index, scope], |r| r.get(0))?
                         .collect::<rusqlite::Result<_>>()?;
                     ensure!(
-                        page.hits.iter().all(|d| visible.contains(&d.id)),
+                        page.hits
+                            .iter()
+                            .chain(page.inner_hits.values().flatten())
+                            .all(|d| visible.contains(&d.id)),
                         "stale cursor: document visibility changed"
                     );
                 }
@@ -137,8 +140,10 @@ impl Catalog {
             let page = snapshot.search(&full_request, &principals)?;
             (page, request.offset, request.limit, None, None)
         };
-        let end = offset.saturating_add(limit).min(page.total);
-        if limit > 0 && end < page.total {
+        // A grouped result pages through its groups.
+        let count = page.total_groups.unwrap_or(page.total);
+        let end = offset.saturating_add(limit).min(count);
+        if limit > 0 && end < count {
             let tx = db.unchecked_transaction()?;
             tx.execute(
                 "DELETE FROM loci_cursor_results WHERE expires<=unixepoch()",
@@ -168,6 +173,8 @@ impl Catalog {
         }
         let visible: HashSet<_> = page.hits.iter().map(|d| d.id.as_str()).collect();
         page.highlights
+            .retain(|id, _| visible.contains(id.as_str()));
+        page.inner_hits
             .retain(|id, _| visible.contains(id.as_str()));
         Ok(page)
     }

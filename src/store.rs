@@ -10,7 +10,8 @@ pub use encoded::{EncodedPassage, PreparedDocument};
 mod mapping;
 mod stream;
 pub use query::{
-    Bucket, Direction, Filter, Highlight, Metric, MetricKind, SearchPage, SearchRequest, Sort,
+    Bucket, Direction, Filter, Group, Highlight, Metric, MetricKind, SearchPage, SearchRequest,
+    Sort,
 };
 pub use stream::StreamPolicy;
 

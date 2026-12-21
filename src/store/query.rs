@@ -79,6 +79,16 @@ pub struct Metric {
     pub width: Option<i64>,
 }
 
+/// Collapse hits that share a field value into one group, like Elasticsearch `collapse`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Group {
+    pub field: String,
+    /// How many other matches of each group to return with its first hit, at most 100.
+    #[serde(default)]
+    pub size: usize,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SearchRequest {
@@ -96,6 +106,8 @@ pub struct SearchRequest {
     pub cursor: Option<String>,
     /// Stop scanning once this many authorized matches are in hand.
     pub match_limit: usize,
+    /// One hit per value of a field; `offset` and `limit` then count groups.
+    pub group: Option<Group>,
 }
 
 impl Default for SearchRequest {
@@ -114,6 +126,7 @@ impl Default for SearchRequest {
             boosts: BTreeMap::new(),
             cursor: None,
             match_limit: 100_000,
+            group: None,
         }
     }
 }
@@ -147,6 +160,63 @@ pub struct SearchPage {
     pub exact: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit_reason: Option<String>,
+    /// With `group`, the number of groups among the matches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_groups: Option<usize>,
+    /// With `group` and a `size`, the other matches of each hit's group, in sort order.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inner_hits: BTreeMap<String, Vec<Document>>,
+}
+
+/// The identity of a document's group: its field value, or `None` to stand alone.
+pub(super) fn group_key(document: &Document, field_name: &str) -> Option<String> {
+    field(document, field_name)
+        .filter(|value| !value.is_null())
+        .map(|value| value.to_string())
+}
+
+/// Ordered documents collapsed to their groups' first hits, each with up to `size` others.
+pub(super) fn collapse(
+    documents: impl IntoIterator<Item = Document>,
+    group: &Group,
+) -> Vec<(Document, Vec<Document>)> {
+    let mut groups: Vec<(Document, Vec<Document>)> = Vec::new();
+    let mut seen = std::collections::HashMap::new();
+    for document in documents {
+        match group_key(&document, &group.field) {
+            Some(key) => {
+                if let Some(&at) = seen.get(&key) {
+                    let (_, others): &mut (Document, Vec<Document>) = &mut groups[at];
+                    if others.len() < group.size {
+                        others.push(document);
+                    }
+                } else {
+                    seen.insert(key, groups.len());
+                    groups.push((document, Vec::new()));
+                }
+            }
+            None => groups.push((document, Vec::new())),
+        }
+    }
+    groups
+}
+
+/// The page of `groups` from `offset`, as hits and their inner hits.
+pub(super) fn group_page(
+    groups: Vec<(Document, Vec<Document>)>,
+    offset: usize,
+    limit: usize,
+    size: usize,
+) -> (Vec<Document>, BTreeMap<String, Vec<Document>>) {
+    let mut hits = Vec::new();
+    let mut inner = BTreeMap::new();
+    for (first, others) in groups.into_iter().skip(offset).take(limit) {
+        if size > 0 {
+            inner.insert(first.id.clone(), others);
+        }
+        hits.push(first);
+    }
+    (hits, inner)
 }
 
 fn exact_answer() -> bool {
@@ -933,12 +1003,21 @@ impl Snapshot {
             .map(|(key, spec)| Ok((key.clone(), metric(&matches, spec)?)))
             .collect::<Result<_>>()?;
         let total = matches.len();
-        let hits: Vec<_> = matches
-            .into_iter()
-            .skip(request.offset)
-            .take(request.limit)
-            .map(|(d, _)| d)
-            .collect();
+        let (hits, inner_hits, total_groups) = if let Some(group) = &request.group {
+            ensure!(group.size <= 100, "group size must be at most 100");
+            let groups = collapse(matches.into_iter().map(|(d, _)| d), group);
+            let count = groups.len();
+            let (hits, inner) = group_page(groups, request.offset, request.limit, group.size);
+            (hits, inner, Some(count))
+        } else {
+            let hits: Vec<_> = matches
+                .into_iter()
+                .skip(request.offset)
+                .take(request.limit)
+                .map(|(d, _)| d)
+                .collect();
+            (hits, BTreeMap::new(), None)
+        };
         let highlights = if request.highlight {
             hits.iter()
                 .map(|doc| (doc.id.clone(), offsets(&doc.text, &words)))
@@ -956,6 +1035,8 @@ impl Snapshot {
             next_cursor: None,
             exact,
             limit_reason,
+            total_groups,
+            inner_hits,
         })
     }
 

@@ -116,6 +116,26 @@ enum Command {
         #[arg(long)]
         index: String,
     },
+    /// Compare catalog search with Elasticsearch on the WANDS product set: nDCG@10 on its
+    /// judged queries, text search latency, and filtered, sorted, faceted listings.
+    CatalogBench {
+        /// Folder holding WANDS `product.csv`, `query.csv` and `label.csv`.
+        #[arg(long)]
+        dataset: PathBuf,
+        /// Loci database; the products are loaded into its `wands` index when it is missing.
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long)]
+        elastic_url: String,
+        /// Elasticsearch index; created and loaded when it is missing.
+        #[arg(long, default_value = "wands")]
+        elastic_index: String,
+        /// Timed passes over the judged queries, after one scored warm-up pass.
+        #[arg(long, default_value_t = 5)]
+        rounds: usize,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Compare filtered Loci and Elasticsearch with an exhaustive filtered top 100.
     FilterDev {
         #[arg(long)]
@@ -620,6 +640,25 @@ fn main() -> Result<()> {
             let frozen = json::<bench::FrozenComparison>(&frozen_report)?;
             let tuning = bench::tune_bounded_rescue(&mut engine, &development, &frozen)?;
             write_json(&out, &tuning)?;
+        }
+        Command::CatalogBench {
+            dataset,
+            db,
+            elastic_url,
+            elastic_index,
+            rounds,
+            out,
+        } => {
+            ensure!(rounds > 0, "--rounds must be at least 1");
+            let report = bench::catalog_bench(&bench::CatalogSettings {
+                dataset: &dataset,
+                db: &db,
+                elastic_url: &elastic_url,
+                elastic_index: &elastic_index,
+                rounds,
+            })?;
+            write_json(&out, &report)?;
+            print_json(&report)?;
         }
         Command::ElasticBuild {
             db,

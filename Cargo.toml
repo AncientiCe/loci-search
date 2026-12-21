@@ -1,6 +1,6 @@
 [package]
 name = "loci-search"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2024"
 rust-version = "1.95"
 description = "SQLite-backed hybrid retrieval with semantic region routing and per-hit explanations"
@@ -19,6 +19,7 @@ include = [
     "/docs/releasing.md",
     "/benchmarks/*.md",
     "/benchmarks/*.json",
+    "/benchmarks/plans/*.json",
     "/benchmarks/workloads/**",
     "/docs/server.md",
     "/docs/openapi.json",

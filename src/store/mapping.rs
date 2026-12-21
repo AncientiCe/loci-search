@@ -121,7 +121,10 @@ pub(super) fn validate_document(settings: &Value, doc: &Document) -> Result<()> 
                 "number" => v.is_number(),
                 "integer" => v.is_i64() || v.is_u64(),
                 "boolean" => v.is_boolean(),
-                "date" => stream::timestamp(v).is_ok(),
+                // The field index keeps dates as seconds that jiff can represent.
+                "date" => {
+                    stream::timestamp(v).is_ok_and(|t| jiff::Timestamp::from_second(t).is_ok())
+                }
                 _ => false,
             };
             if !valid {

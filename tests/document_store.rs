@@ -1163,3 +1163,90 @@ fn changes_since_lists_written_documents_until_a_generation_left_no_record() -> 
     assert!(upgraded.changes_since(generation)?.is_none());
     Ok(())
 }
+
+#[test]
+fn a_listing_cursor_keeps_its_pages_across_a_write() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let catalog = Catalog::open(dir.path().join("catalog.sqlite"))?;
+    catalog.create_index_with_settings("records", &json!({"mappings":{"x":"integer"}}))?;
+    let team = vec!["team".to_owned()];
+    let initial = [("a", 1), ("b", 2), ("c", 3), ("d", 4)];
+    catalog.bulk(
+        "records",
+        &initial
+            .iter()
+            .map(|(id, n)| doc(id, "1", "", json!({"x":n}), &["team"]))
+            .collect::<Vec<_>>(),
+    )?;
+    let req = request(json!({"limit":1,"sort":[{"field":"x","direction":"desc"}]}));
+    let first = catalog.search("records", &req, &team)?;
+    assert_eq!((first.total, first.hits[0].id.as_str()), (4, "d"));
+    let resume = request(json!({"cursor":first.next_cursor}));
+    assert!(
+        catalog
+            .search("records", &resume, &["other".to_owned()])
+            .is_err()
+    );
+    // Before any write the cursor runs the listing again at its generation.
+    let second = catalog.search("records", &resume, &team)?;
+    assert_eq!(second.hits[0].id, "c");
+    let third = request(json!({"cursor":second.next_cursor}));
+    // The write stores the full result first, so the following pages do not move.
+    catalog.bulk(
+        "records",
+        &[
+            doc("b", "2", "edited", json!({"x":10}), &["team"]),
+            doc("z", "1", "new", json!({"x":0}), &["team"]),
+        ],
+    )?;
+    let page = catalog.search("records", &third, &team)?;
+    assert_eq!(page.total, 4);
+    assert_eq!(page.hits[0].id, "b");
+    assert_eq!(page.hits[0].revision, "1");
+    let last = catalog.search(
+        "records",
+        &request(json!({"cursor":page.next_cursor})),
+        &team,
+    )?;
+    assert_eq!(last.hits[0].id, "a");
+    assert!(last.next_cursor.is_none());
+    catalog.bulk(
+        "records",
+        &[doc("a", "2", "hidden", json!({"x":1}), &["other"])],
+    )?;
+    assert!(catalog.search("records", &third, &team).is_err());
+    Ok(())
+}
+
+#[test]
+fn expired_events_leave_no_typed_rows_for_a_reused_row_id() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let catalog = Catalog::open(dir.path().join("catalog.sqlite"))?;
+    catalog.create_index_with_settings(
+        "logs",
+        &json!({"mappings":{"level":"keyword"},"stream":{"timestamp":"at","rollover_seconds":10,"retention_seconds":50,"automatic":false}}),
+    )?;
+    catalog.bulk(
+        "logs",
+        &[doc("old", "1", "", json!({"at":0,"level":"error"}), &[])],
+    )?;
+    catalog.expire_stream("logs", 1_000)?;
+    // The freed row ID goes to the next document written.
+    catalog.bulk(
+        "logs",
+        &[doc("new", "1", "", json!({"at":990,"level":"info"}), &[])],
+    )?;
+    let errors = catalog.search(
+        "logs",
+        &request(json!({"filter":{"op":"eq","field":"level","value":"error"}})),
+        &[],
+    )?;
+    assert_eq!(errors.total, 0);
+    let rows: i64 = rusqlite::Connection::open(dir.path().join("catalog.sqlite"))?.query_row(
+        "SELECT count(*) FROM loci_field_strings WHERE value='error'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(rows, 0);
+    Ok(())
+}

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Exact search answers listings from the typed field indexes. A search with no text, whose filter uses only mapped fields with `eq`, `prefix` and `range` (alone or under `and` and `or`, dates excepted), counts its matches from the indexes and sorts by a mapped single-valued field by walking that field's index, decoding only the documents on the page. On a 100,000-document catalog, a listing sorted by price took 6.4 ms instead of 508 ms, a 40% price range sorted by name 21 ms instead of 221 ms, and the page at offset 50,000 12.9 ms instead of 427 ms. These listings are not capped by `match_limit`: their totals are exact past 100,000 matches and every page can be reached. Their cursors keep the request instead of the whole result, and the first write to the index stores the result before it changes anything, so pages still never shift. A randomized test checks totals and order against the scan.
+- A date field rejects timestamps outside what the field index can store (years -9999 to 9999). They used to be accepted and left out of the index.
+- Expiring stream events removes their typed field rows. A later document that reused an expired document's row ID could inherit its field values in indexed filters.
+
 ## [0.5.2]
 
 Loci Search runs on any machine with its defaults. A new index without a `model` uses hybrid search with `bge-small-en-v1.5`, the setting the published benchmarks measured, where it used to need PostgreSQL and an encoder found by a path on the development machine. `loci serve` keeps each search build on disk, so a restart no longer rebuilds the index and graph. Outsiders can rerun the Elasticsearch comparison with the frozen plans that produced it. Exact search also gains typed field indexes, mapping patterns, and fast ID lookups.

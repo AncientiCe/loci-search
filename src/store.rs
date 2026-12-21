@@ -4,6 +4,7 @@ mod changes;
 mod cursor;
 mod encoded;
 mod fields;
+mod listing;
 mod query;
 pub use encoded::{EncodedPassage, PreparedDocument};
 mod mapping;
@@ -120,6 +121,8 @@ impl Catalog {
                  rowid INTEGER PRIMARY KEY,
                  UNIQUE(idx, id)
              );
+             -- Counts readable documents of an index from the index alone.
+             CREATE INDEX IF NOT EXISTS loci_documents_readers ON loci_documents(idx, readers);
              CREATE TABLE IF NOT EXISTS loci_write_receipts (
                  idx TEXT NOT NULL REFERENCES loci_indexes(name),
                  key TEXT NOT NULL,
@@ -261,6 +264,7 @@ impl Catalog {
                 return Ok(serde_json::from_str(&result)?);
             }
         }
+        self.pin_cursors(&tx, index)?;
         let mut changed = 0;
         let mut typed = fields::Changes::default();
         for mutation in mutations {

@@ -341,6 +341,20 @@ fn compare_field(left: &Document, right: &Document, sort: &Sort, settings: &Valu
     }
 }
 
+/// The scan's order for hits with no search text: each sort key in turn, then the ID.
+pub(super) fn compare_hits(
+    left: &Document,
+    right: &Document,
+    sorts: &[Sort],
+    settings: &Value,
+) -> Ordering {
+    sorts
+        .iter()
+        .map(|sort| compare_field(left, right, sort, settings))
+        .find(|order| *order != Ordering::Equal)
+        .unwrap_or_else(|| left.id.cmp(&right.id))
+}
+
 fn exact_identifier(doc: &Document, text: &str) -> bool {
     doc.id.eq_ignore_ascii_case(text)
         || doc
@@ -662,6 +676,25 @@ impl Snapshot {
     }
 
     pub fn search(&self, request: &SearchRequest, principals: &[String]) -> Result<SearchPage> {
+        self.search_with(request, principals, true)
+    }
+
+    /// The same search without the index-backed listing path, to check one against the other.
+    #[cfg(test)]
+    pub(crate) fn search_by_scan(
+        &self,
+        request: &SearchRequest,
+        principals: &[String],
+    ) -> Result<SearchPage> {
+        self.search_with(request, principals, false)
+    }
+
+    fn search_with(
+        &self,
+        request: &SearchRequest,
+        principals: &[String],
+        listing: bool,
+    ) -> Result<SearchPage> {
         ensure!(
             request.cursor.is_none(),
             "use Catalog::search to resume a cursor"
@@ -671,6 +704,9 @@ impl Snapshot {
         let question = words.len() >= 8;
         ensure!(words.len() <= 128, "at most 128 query terms");
         let settings = self.settings()?;
+        if listing && let Some(page) = self.listing(request, principals, &settings)? {
+            return Ok(page);
+        }
         let mut synonyms: BTreeMap<String, Vec<String>> = settings
             .get("synonyms")
             .cloned()

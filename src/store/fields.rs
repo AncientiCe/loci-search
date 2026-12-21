@@ -337,7 +337,12 @@ fn lookup(filter: &Filter, settings: &Value, params: &mut Vec<Sql>) -> Option<St
             } else {
                 numbers(&name)
             };
-            for (bound, operator) in [(gt, ">="), (gte, ">="), (lt, "<="), (lte, "<=")] {
+            for (bound, strict, loose) in [
+                (gt, ">", ">="),
+                (gte, ">=", ">="),
+                (lt, "<", "<="),
+                (lte, "<=", "<="),
+            ] {
                 let Some(bound) = bound else { continue };
                 let value = match kind {
                     Kind::String => bound.as_str().map(|s| Sql::Text(s.into())),
@@ -345,6 +350,13 @@ fn lookup(filter: &Filter, settings: &Value, params: &mut Vec<Sql>) -> Option<St
                 };
                 let Some(value) = value else {
                     return Some(NONE.into());
+                };
+                // A strict bound is only safe where the stored value compares like the
+                // original: strings, and numbers next to a bound that f64 holds exactly.
+                let operator = if exact_bound(kind, bound) {
+                    strict
+                } else {
+                    loose
                 };
                 sql.push_str(&format!(" AND value{operator}{}", bind(value)));
             }
@@ -371,6 +383,92 @@ fn lookup(filter: &Filter, settings: &Value, params: &mut Vec<Sql>) -> Option<St
         }
         Filter::Not { .. } => None,
     }
+}
+
+/// Integers up to 2^53 are the numbers an `f64` holds exactly, with every neighbour.
+const EXACT_INTEGER: f64 = 9_007_199_254_740_992.0;
+
+/// Whether comparing stored values with `bound` gives the answer [`Filter::matches`] gives.
+/// Mappings type every value on write, so a stored number came from a JSON number, and
+/// below 2^53 its `f64` orders against `bound` as the number itself does.
+fn exact_bound(kind: Kind, bound: &Value) -> bool {
+    match kind {
+        Kind::String | Kind::Boolean => true,
+        Kind::Number => bound.as_f64().is_some_and(|n| n.abs() < EXACT_INTEGER),
+        // A date has several spellings and the index keeps whole seconds.
+        Kind::Date => false,
+    }
+}
+
+/// Whether [`candidates`] for `filter` holds exactly the documents it matches, so counts
+/// and listings can read the index without checking each document's body. Mappings check
+/// every value's type on write, which is what makes a stored row stand for a match.
+pub(super) fn exact(filter: &Filter, settings: &Value) -> bool {
+    match filter {
+        Filter::Eq { field, value } => resolve(settings, field).is_some_and(|(_, kind)| {
+            match kind {
+                Kind::String | Kind::Boolean => true,
+                // A value of another type matches nothing, and the lookup selects nothing.
+                Kind::Number => !value.is_number() || exact_bound(kind, value),
+                Kind::Date => false,
+            }
+        }),
+        Filter::Prefix { field, .. } => resolve(settings, field).is_some(),
+        Filter::Range {
+            field,
+            gt,
+            gte,
+            lt,
+            lte,
+        } => resolve(settings, field).is_some_and(|(_, kind)| {
+            kind != Kind::Date
+                && [gt, gte, lt, lte]
+                    .into_iter()
+                    .flatten()
+                    .all(|bound| exact_bound(kind, bound) || !bound.is_number())
+        }),
+        Filter::And { filters } | Filter::Or { filters } => {
+            filters.iter().all(|f| exact(f, settings))
+        }
+        Filter::Exists { .. } | Filter::Not { .. } => false,
+    }
+}
+
+/// Whether [`candidates`] for `filter` can list a document more than once. `UNION` and
+/// `INTERSECT` over two or more operands drop repeats, and an equality matches one stored value per document; a range
+/// or prefix over an array field can match several of its values.
+pub(super) fn repeats(filter: &Filter, settings: &Value) -> bool {
+    match filter {
+        Filter::Range { field, .. } | Filter::Prefix { field, .. } => resolve(settings, field)
+            .is_some_and(|(name, _)| {
+                mapping::declaration(settings, &name)
+                    .and_then(|d| mapping::kind(d).ok())
+                    .is_some_and(|(_, array)| array)
+            }),
+        // One operand is joined with nothing, so its repeats stay.
+        Filter::And { filters } | Filter::Or { filters } => {
+            matches!(filters.as_slice(), [only] if repeats(only, settings))
+        }
+        _ => false,
+    }
+}
+
+/// The table that orders a sort on `key`, and the field name its rows carry, when every
+/// document holds at most one typed value there. Arrays and unmapped fields return `None`.
+pub(super) fn sort_table(settings: &Value, key: &str) -> Option<(String, &'static str)> {
+    let (name, kind) = resolve(settings, key)?;
+    let (_, array) = mapping::kind(mapping::declaration(settings, &name)?).ok()?;
+    if array {
+        return None;
+    }
+    Some((
+        name,
+        if kind == Kind::String {
+            "loci_field_strings"
+        } else {
+            "loci_field_numbers"
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -559,6 +657,7 @@ mod tests {
         let mut random = Random(0x9E37_79B9_7F4A_7C15);
         // The second round rewrites a third of the documents and deletes a tenth, so rows
         // are diffed against an earlier body instead of written fresh.
+        let mut exact_checked = 0;
         for round in 1..=2 {
             let mut mutations = Vec::new();
             for n in 0..300 {
@@ -609,6 +708,7 @@ mod tests {
             catalog.bulk("items", &mutations)?;
             assert_eq!(stored(&path)?, rebuilt(&path, &settings)?);
             let snapshot = catalog.snapshot("items")?;
+            let counter = rusqlite::Connection::open(&path)?;
             for _ in 0..2000 {
                 let filter = filter(&mut random, 2);
                 let indexed: Vec<_> = snapshot
@@ -624,8 +724,31 @@ mod tests {
                     Ok(())
                 })?;
                 assert_eq!(indexed, scanned, "{}", serde_json::to_string(&filter)?);
+                if super::exact(&filter, &settings) {
+                    let mut params = vec![rusqlite::types::Value::Text("items".into())];
+                    if let Some(sql) = super::candidates(&filter, &settings, &mut params) {
+                        let count: usize = counter.query_row(
+                            &format!(
+                                "SELECT count(DISTINCT doc) FROM ({sql}) WHERE ?1 IS NOT NULL"
+                            ),
+                            rusqlite::params_from_iter(&params),
+                            |r| r.get(0),
+                        )?;
+                        exact_checked += 1;
+                        assert_eq!(
+                            count,
+                            scanned.len(),
+                            "exact {}",
+                            serde_json::to_string(&filter)?
+                        );
+                    }
+                }
             }
         }
+        assert!(
+            exact_checked > 500,
+            "only {exact_checked} exact filters checked"
+        );
         Ok(())
     }
 

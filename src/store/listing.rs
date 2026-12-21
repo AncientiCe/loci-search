@@ -1,0 +1,617 @@
+//! Listings answered from the typed field indexes: a search with no text whose filter the
+//! indexes answer exactly ([`fields::exact`]). The total is a count over index rows, and a
+//! sorted page walks the sort field's index in value order and decodes only the documents
+//! on the page. Everything else falls back to the scan in [`Snapshot::search`].
+//!
+//! The index keeps numbers as `f64` and dates as whole seconds, so two documents can share
+//! a stored key yet differ in the original value. The walk therefore groups rows by stored
+//! key, which orders groups correctly because both conversions are monotone, and orders each
+//! group with the same comparator as the scan.
+use super::fields;
+use super::query::{Direction, SearchPage, SearchRequest, compare_hits};
+use super::{Document, Snapshot};
+use anyhow::Result;
+use rusqlite::params_from_iter;
+use rusqlite::types::Value as Sql;
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+/// How a listing orders its documents.
+enum Order {
+    /// By document ID.
+    Id(Direction),
+    /// By the first sort key's index table, then the full comparator within equal keys.
+    Field { name: String, table: &'static str },
+}
+
+/// The parts of a request the index path can answer, or `None` to scan instead.
+struct Plan {
+    order: Order,
+    /// The filter's candidate row IDs as SQL, if it has a filter.
+    candidates: Option<String>,
+    params: Vec<Sql>,
+}
+
+fn plan(snapshot: &Snapshot, request: &SearchRequest, settings: &Value) -> Result<Option<Plan>> {
+    if !request.text.trim().is_empty()
+        || request.cursor.is_some()
+        || !request.aggregations.is_empty()
+        || !request.facets.is_empty()
+    {
+        return Ok(None);
+    }
+    let mut params = vec![
+        Sql::Text(snapshot.index.clone()),
+        Sql::Null, // the principals, bound per query
+    ];
+    let candidates = match &request.filter {
+        None => None,
+        Some(filter) => {
+            if !fields::exact(filter, settings) {
+                return Ok(None);
+            }
+            let Some(sql) = fields::candidates(filter, settings, &mut params) else {
+                return Ok(None);
+            };
+            Some(sql)
+        }
+    };
+    let order = match request.sort.as_slice() {
+        [] => Order::Id(Direction::Asc),
+        [only] if only.field == "id" => Order::Id(only.direction),
+        [first, ..] => match fields::sort_table(settings, &first.field) {
+            Some((name, table)) => Order::Field { name, table },
+            None => return Ok(None),
+        },
+    };
+    Ok(Some(Plan {
+        order,
+        candidates,
+        params,
+    }))
+}
+
+/// How the sort walk restricts its rows.
+struct Walk<'a> {
+    candidates: Option<&'a str>,
+    restrict: &'a str,
+    access: &'a str,
+    open: bool,
+}
+
+/// Below this many matches, decoding and sorting them all beats walking the sort index.
+const SMALL: usize = 3_000;
+
+/// The same rule as [`super::ACCESS`], with the index's default visibility resolved once
+/// instead of per row. Reader lists are stored sorted, so an empty one is exactly `[]`.
+fn public(settings: &Value) -> bool {
+    settings.get("default_visibility").and_then(Value::as_str) != Some("private")
+}
+
+fn access(settings: &Value, principals: &[String]) -> &'static str {
+    match (public(settings), principals.is_empty()) {
+        (true, true) => " AND d.readers='[]' AND ?2 IS NOT NULL",
+        (true, false) => {
+            " AND (d.readers='[]' OR EXISTS (SELECT 1 FROM json_each(d.readers) AS grantee
+                JOIN json_each(?2) AS principal ON principal.value=grantee.value))"
+        }
+        // ?2 stays bound, so every variant takes the same parameters.
+        (false, true) => " AND ?2 IS NULL",
+        (false, false) => {
+            " AND EXISTS (SELECT 1 FROM json_each(d.readers) AS grantee
+                JOIN json_each(?2) AS principal ON principal.value=grantee.value)"
+        }
+    }
+}
+
+impl Snapshot {
+    /// The page for `request` from the field indexes, or `None` when it needs the scan.
+    pub(super) fn listing(
+        &self,
+        request: &SearchRequest,
+        principals: &[String],
+        settings: &Value,
+    ) -> Result<Option<SearchPage>> {
+        let Some(mut plan) = plan(self, request, settings)? else {
+            return Ok(None);
+        };
+        plan.params[1] = Sql::Text(serde_json::to_string(principals)?);
+        let Plan {
+            order,
+            candidates,
+            params,
+        } = plan;
+        // The unary plus on `d.idx` keeps SQLite from walking the whole index by name and
+        // testing each row against the candidates.
+        let (scope, restrict) = match &candidates {
+            None => ("d.idx=?1", String::new()),
+            Some(sql) => ("+d.idx=?1", format!(" AND d.rowid IN ({sql})")),
+        };
+        // Every document is readable by everyone: the index is public and no document
+        // names readers. Then counts and the sort walk never need the documents table.
+        let open = public(settings)
+            && self
+                .db
+                .query_row(
+                    // Two ranges instead of `<>`, so the readers index is probed, not
+                    // scanned. A stored list that names a reader sorts below `[]`.
+                    "SELECT NOT EXISTS (SELECT 1 FROM loci_documents WHERE idx=?1 AND readers<'[]')
+                        AND NOT EXISTS (SELECT 1 FROM loci_documents WHERE idx=?1 AND readers>'[]')",
+                    [&self.index],
+                    |r| r.get::<_, bool>(0),
+                )?;
+        let access = access(settings, principals);
+        let total: usize = match &candidates {
+            Some(sql) if open => self.db.query_row(
+                &format!(
+                    "SELECT count({}) FROM ({sql}) WHERE ?2 IS NOT NULL",
+                    if request
+                        .filter
+                        .as_ref()
+                        .is_some_and(|f| fields::repeats(f, settings))
+                    {
+                        "DISTINCT doc"
+                    } else {
+                        "*"
+                    }
+                ),
+                params_from_iter(&params),
+                |r| r.get(0),
+            )?,
+            _ => self.db.query_row(
+                &format!("SELECT count(*) FROM loci_documents d WHERE {scope}{restrict}{access}"),
+                params_from_iter(&params),
+                |r| r.get(0),
+            )?,
+        };
+        let start = request.offset.min(total);
+        let end = start.saturating_add(request.limit).min(total);
+        let hits = if start == end {
+            Vec::new()
+        } else {
+            match order {
+                Order::Id(direction) => {
+                    let direction = match direction {
+                        Direction::Asc => "ASC",
+                        Direction::Desc => "DESC",
+                    };
+                    // A large set reads the name index in ID order and stops after the
+                    // page; a small one is sorted after its candidates are read.
+                    let scope = if total <= SMALL { scope } else { "d.idx=?1" };
+                    self.bodies(
+                        &format!(
+                            "SELECT d.body FROM loci_documents d WHERE {scope}{restrict}{access}
+                             ORDER BY d.id {direction} LIMIT {} OFFSET {start}",
+                            end - start
+                        ),
+                        &params,
+                    )?
+                }
+                Order::Field { .. } if total <= SMALL => {
+                    let mut all = self.bodies(
+                        &format!(
+                            "SELECT d.body FROM loci_documents d WHERE {scope}{restrict}{access}"
+                        ),
+                        &params,
+                    )?;
+                    all.sort_by(|a, b| compare_hits(a, b, &request.sort, settings));
+                    all.into_iter().skip(start).take(end - start).collect()
+                }
+                Order::Field { name, table } => self.walk(
+                    request,
+                    settings,
+                    Walk {
+                        candidates: candidates.as_deref(),
+                        restrict: &restrict,
+                        access,
+                        open,
+                    },
+                    params,
+                    &name,
+                    table,
+                    start,
+                    end,
+                )?,
+            }
+        };
+        let highlights = if request.highlight {
+            hits.iter().map(|d| (d.id.clone(), Vec::new())).collect()
+        } else {
+            BTreeMap::new()
+        };
+        Ok(Some(SearchPage {
+            generation: self.generation,
+            total,
+            hits,
+            facets: BTreeMap::new(),
+            aggregations: BTreeMap::new(),
+            highlights,
+            next_cursor: None,
+            exact: true,
+            limit_reason: None,
+        }))
+    }
+
+    fn bodies(&self, sql: &str, params: &[Sql]) -> Result<Vec<Document>> {
+        let mut statement = self.db.prepare(sql)?;
+        let mut rows = statement.query(params_from_iter(params))?;
+        let mut documents = Vec::new();
+        while let Some(row) = rows.next()? {
+            documents.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
+        }
+        Ok(documents)
+    }
+
+    /// Documents `start..end` in sort order. Rows of the first key's index are read in key
+    /// order, by row ID only, until the page and the key group it ends in are complete. Only
+    /// the groups the page touches are decoded and ordered; documents without the field sort
+    /// after every document with it, as they do in the scan.
+    #[allow(clippy::too_many_arguments)]
+    fn walk(
+        &self,
+        request: &SearchRequest,
+        settings: &Value,
+        walk: Walk,
+        mut params: Vec<Sql>,
+        name: &str,
+        table: &str,
+        start: usize,
+        end: usize,
+    ) -> Result<Vec<Document>> {
+        let direction = match request.sort[0].direction {
+            Direction::Asc => "ASC",
+            Direction::Desc => "DESC",
+        };
+        let Walk {
+            candidates,
+            restrict,
+            access,
+            open,
+        } = walk;
+        let scope = if restrict.is_empty() {
+            "d.idx=?1"
+        } else {
+            "+d.idx=?1"
+        };
+        params.push(Sql::Text(name.to_owned()));
+        let field = params.len();
+        let sql = if open {
+            let only = candidates.map_or(String::new(), |sql| format!(" AND f.doc IN ({sql})"));
+            format!(
+                "SELECT f.value, f.doc FROM {table} f
+                 WHERE f.idx=?1 AND f.field=?{field}{only} AND ?2 IS NOT NULL
+                 ORDER BY f.value {direction}"
+            )
+        } else {
+            format!(
+                "SELECT f.value, f.doc FROM {table} f JOIN loci_documents d ON d.rowid=f.doc
+                 WHERE f.idx=?1 AND f.field=?{field} AND +d.idx=?1{restrict}{access}
+                 ORDER BY f.value {direction}"
+            )
+        };
+        let mut statement = self.db.prepare(&sql)?;
+        let mut rows = statement.query(params_from_iter(&params))?;
+        // Groups of row IDs that share a stored key, with the position of each group's first
+        // document; only groups that reach into the page are kept.
+        let mut groups: Vec<(usize, Vec<i64>)> = Vec::new();
+        let mut current: Option<(Sql, usize, Vec<i64>)> = None;
+        let mut seen = 0usize;
+        let mut exhausted = true;
+        while let Some(row) = rows.next()? {
+            let key: Sql = row.get(0)?;
+            let doc: i64 = row.get(1)?;
+            if current.as_ref().is_none_or(|(k, _, _)| *k != key) {
+                if let Some((_, first, ids)) = current.take()
+                    && first + ids.len() > start
+                {
+                    groups.push((first, ids));
+                }
+                if seen >= end {
+                    exhausted = false;
+                    break;
+                }
+                current = Some((key, seen, Vec::new()));
+            }
+            if let Some((_, _, ids)) = current.as_mut() {
+                ids.push(doc);
+            }
+            seen += 1;
+        }
+        if let Some((_, first, ids)) = current.take()
+            && first + ids.len() > start
+        {
+            groups.push((first, ids));
+        }
+        drop(rows);
+        let mut page = Vec::new();
+        for (first, ids) in groups {
+            let mut documents = self.by_rowid(&ids)?;
+            documents.sort_by(|a, b| compare_hits(a, b, &request.sort, settings));
+            let skip = start.saturating_sub(first);
+            let take = end.min(first + documents.len()) - (first + skip);
+            page.extend(documents.into_iter().skip(skip).take(take));
+        }
+        if exhausted && end > seen {
+            // Documents without the field come last, ordered by the remaining keys.
+            let mut rest = self.bodies(
+                &format!(
+                    "SELECT d.body FROM loci_documents d WHERE {scope}{restrict}{access}
+                     AND NOT EXISTS(SELECT 1 FROM {table} f
+                         WHERE f.idx=?1 AND f.field=?{field} AND f.doc=d.rowid)"
+                ),
+                &params,
+            )?;
+            rest.sort_by(|a, b| compare_hits(a, b, &request.sort, settings));
+            let skip = start.saturating_sub(seen);
+            let take = end - seen.max(start);
+            page.extend(rest.into_iter().skip(skip).take(take));
+        }
+        Ok(page)
+    }
+
+    fn by_rowid(&self, ids: &[i64]) -> Result<Vec<Document>> {
+        let mut documents = Vec::with_capacity(ids.len());
+        let mut statement = self
+            .db
+            .prepare_cached("SELECT body FROM loci_documents WHERE rowid=?1")?;
+        for id in ids {
+            let body: String = statement.query_row([id], |r| r.get(0))?;
+            documents.push(serde_json::from_str(&body)?);
+        }
+        Ok(documents)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::store::{Catalog, Document, Mutation, SearchRequest};
+    use serde_json::{Value, json};
+
+    struct Random(u64);
+
+    impl Random {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+
+        fn pick<T: Clone>(&mut self, items: &[T]) -> T {
+            items[self.below(items.len() as u64) as usize].clone()
+        }
+    }
+
+    fn value(random: &mut Random, field: &str) -> Value {
+        match field {
+            "price" => random.pick(&[
+                json!(0),
+                json!(-0.0),
+                json!(1.5),
+                json!(2),
+                json!(9007199254740993u64),
+                json!(9007199254740992u64),
+                json!(-3),
+            ]),
+            "qty" | "stock.a" | "stock.b" => json!(random.below(4) as i64 - 1),
+            "name" => random.pick(&[json!("a"), json!("B"), json!("ab"), json!("é"), json!("")]),
+            "tags" => Value::Array(
+                (0..random.below(3))
+                    .map(|_| random.pick(&[json!("x"), json!("y")]))
+                    .collect(),
+            ),
+            "when" => random.pick(&[
+                json!(0),
+                json!("1970-01-01T00:00:00Z"),
+                json!("1970-01-01T00:00:00.5Z"),
+                json!("1969-12-31T23:59:59.5Z"),
+                json!(86400),
+            ]),
+            _ => json!(random.below(2) == 0),
+        }
+    }
+
+    const FIELDS: [&str; 8] = [
+        "price", "qty", "name", "tags", "when", "open", "stock.a", "stock.b",
+    ];
+
+    fn filter(random: &mut Random, depth: u32) -> Value {
+        let field = random.pick(&FIELDS);
+        let sample = value(random, field);
+        let sample = sample
+            .as_array()
+            .and_then(|a| a.first().cloned())
+            .unwrap_or(sample);
+        match random.below(if depth == 0 { 4 } else { 7 }) {
+            0 | 1 => json!({"op":"eq","field":field,"value":sample}),
+            2 => json!({"op":"prefix","field":field,"value":random.pick(&["", "a", "x"])}),
+            3 => {
+                let mut range = json!({"op":"range","field":field});
+                for bound in ["gt", "gte", "lt", "lte"] {
+                    if random.below(3) == 0 {
+                        range[bound] = value(random, field);
+                    }
+                }
+                range
+            }
+            4 => {
+                json!({"op":"and","filters":(0..random.below(3)).map(|_| filter(random, depth - 1)).collect::<Vec<_>>()})
+            }
+            5 => {
+                json!({"op":"or","filters":(0..random.below(3)).map(|_| filter(random, depth - 1)).collect::<Vec<_>>()})
+            }
+            _ => json!({"op":"not","filter":filter(random, depth - 1)}),
+        }
+    }
+
+    #[test]
+    fn index_listings_return_what_the_scan_returns() -> anyhow::Result<()> {
+        compare_with_scan(true)
+    }
+
+    /// Without readers every document is open to everyone, which takes the shorter queries.
+    #[test]
+    fn open_index_listings_return_what_the_scan_returns() -> anyhow::Result<()> {
+        compare_with_scan(false)
+    }
+
+    fn compare_with_scan(restricted: bool) -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let catalog = Catalog::open(dir.path().join("catalog.sqlite"))?;
+        let settings = json!({"mappings":{
+            "price":"number", "qty":"integer", "name":"keyword", "tags":"keyword[]",
+            "when":"date", "open":"boolean", "stock.*":"integer",
+        }});
+        catalog.create_index_with_settings("items", &settings)?;
+        let mut random = Random(0x2545_F491_4F6C_DD1D);
+        let mut mutations = Vec::new();
+        for n in 0..240 {
+            let mut fields = serde_json::Map::new();
+            for field in FIELDS {
+                if random.below(4) != 0 {
+                    fields.insert(field.into(), value(&mut random, field));
+                }
+            }
+            let readers = match random.below(5) {
+                0 if restricted => vec!["team".to_owned()],
+                1 if restricted => vec!["other".to_owned()],
+                _ => Vec::new(),
+            };
+            mutations.push(Mutation::Upsert {
+                document: Document {
+                    id: format!("d{:03}", (n * 37) % 240),
+                    revision: "1".into(),
+                    text: String::new(),
+                    fields: fields.into_iter().collect(),
+                    readers,
+                    embed: true,
+                },
+            });
+        }
+        catalog.bulk("items", &mutations)?;
+        let snapshot = catalog.snapshot("items")?;
+        let mut indexed = 0;
+        for _ in 0..3000 {
+            let mut request = json!({
+                "offset": random.pick(&[0, 0, 1, 7, 100, 230]),
+                "limit": random.pick(&[1, 3, 10, 50, 1000]),
+            });
+            if random.below(4) != 0 {
+                request["filter"] = filter(&mut random, 2);
+            }
+            let keys = random.below(3);
+            let sort: Vec<_> = (0..keys)
+                .map(|_| {
+                    json!({"field": random.pick(&["price","qty","name","when","open","stock.a","id","tags","fields.qty"]),
+                           "direction": random.pick(&["asc","desc"])})
+                })
+                .collect();
+            request["sort"] = json!(sort);
+            let request: SearchRequest = serde_json::from_value(request)?;
+            let principals = random.pick(&[vec![], vec!["team".to_owned()]]);
+            let scanned = snapshot.search_by_scan(&request, &principals)?;
+            let Some(listed) = snapshot.listing(&request, &principals, &settings)? else {
+                continue;
+            };
+            indexed += 1;
+            let ids = |page: &crate::store::SearchPage| {
+                page.hits.iter().map(|d| d.id.clone()).collect::<Vec<_>>()
+            };
+            let context = serde_json::to_string(&request)?;
+            assert_eq!(listed.total, scanned.total, "{context}");
+            assert_eq!(ids(&listed), ids(&scanned), "{context}");
+        }
+        assert!(
+            indexed > 1000,
+            "only {indexed} requests took the index path"
+        );
+        Ok(())
+    }
+
+    /// `cargo test --release --lib -- --ignored --nocapture time_catalog_listings`
+    #[test]
+    #[ignore = "timing; run on demand in release mode"]
+    fn time_catalog_listings() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let catalog = Catalog::open(dir.path().join("catalog.sqlite"))?;
+        let settings = json!({"mappings":{
+            "brand":"keyword", "price":"number", "name":"keyword", "stock.*":"integer",
+        }});
+        catalog.create_index_with_settings("items", &settings)?;
+        let mut random = Random(0x9E37_79B9_7F4A_7C15);
+        for batch in 0..10 {
+            let mutations: Vec<_> = (0..10_000)
+                .map(|n| {
+                    let id = batch * 10_000 + n;
+                    let fields = json!({
+                        "brand": format!("brand-{}", random.below(200)),
+                        "price": random.below(100_000) as f64 / 100.0,
+                        "name": format!("item {}", random.below(1_000_000)),
+                        "stock.berlin": random.below(20) as i64,
+                    });
+                    Mutation::Upsert {
+                        document: Document {
+                            id: format!("p{id:06}"),
+                            revision: "1".into(),
+                            text: format!("product {id}"),
+                            fields: serde_json::from_value(fields).unwrap(),
+                            readers: Vec::new(),
+                            embed: true,
+                        },
+                    }
+                })
+                .collect();
+            catalog.bulk("items", &mutations)?;
+        }
+        let snapshot = catalog.snapshot("items")?;
+        let cases = [
+            (
+                "all, by price",
+                json!({"limit":24,"sort":[{"field":"price"}]}),
+            ),
+            (
+                "one brand, by price",
+                json!({"limit":24,"sort":[{"field":"price"}],
+                "filter":{"op":"eq","field":"brand","value":"brand-7"}}),
+            ),
+            (
+                "40% price range, by name",
+                json!({"limit":24,"sort":[{"field":"name"}],
+                "filter":{"op":"range","field":"price","gte":100,"lt":500}}),
+            ),
+            (
+                "in stock, newest id first",
+                json!({"limit":24,"sort":[{"field":"id","direction":"desc"}],
+                "filter":{"op":"range","field":"stock.berlin","gte":1}}),
+            ),
+            (
+                "page at offset 50,000, by price",
+                json!({"offset":50000,"limit":24,"sort":[{"field":"price"}]}),
+            ),
+        ];
+        let time = |run: &dyn Fn() -> anyhow::Result<usize>| -> anyhow::Result<(f64, usize)> {
+            let mut samples = Vec::new();
+            let mut total = 0;
+            for _ in 0..5 {
+                let started = std::time::Instant::now();
+                total = run()?;
+                samples.push(started.elapsed().as_secs_f64() * 1000.0);
+            }
+            samples.sort_by(f64::total_cmp);
+            Ok((samples[2], total))
+        };
+        for (name, request) in cases {
+            let request: SearchRequest = serde_json::from_value(request)?;
+            let (indexed, total) = time(&|| Ok(snapshot.search(&request, &[])?.total))?;
+            let (scanned, scan_total) =
+                time(&|| Ok(snapshot.search_by_scan(&request, &[])?.total))?;
+            assert_eq!(total, scan_total, "{name}");
+            println!("{name}: {indexed:.2} ms index, {scanned:.2} ms scan, total {total}");
+        }
+        Ok(())
+    }
+}

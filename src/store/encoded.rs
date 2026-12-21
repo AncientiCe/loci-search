@@ -104,6 +104,7 @@ impl Catalog {
             generation(&tx, index)? == expected,
             "stale generation while upgrading model"
         );
+        self.pin_cursors(&tx, index)?;
         let mut required = HashSet::new();
         {
             let mut stored = tx.prepare("SELECT body FROM loci_documents WHERE idx=?")?;

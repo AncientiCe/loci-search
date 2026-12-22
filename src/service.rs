@@ -1354,13 +1354,17 @@ mod tests {
             ),
             200
         );
+        let kept = json!({"operations":[{"op":"upsert","document":{"id":"kept","revision":"1","text":"kept event","fields":{"time":1}}}]});
         assert_eq!(
-            code(agent
-                .post(format!("{base}/v1/indexes/logs/bulk"))
-                .send_json(json!({"operations":[{"op":"upsert","document":{"id":"kept","revision":"1","text":"kept event","fields":{"time":1}}}]}))),
+            code(
+                agent
+                    .post(format!("{base}/v1/indexes/logs/bulk"))
+                    .send_json(&kept)
+            ),
             200
         );
 
+        // Writes wait for this lock, each holding its worker. Searches would not wait.
         let mut db = rusqlite::Connection::open(data.join("catalog.sqlite")).unwrap();
         let held = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1369,13 +1373,10 @@ mod tests {
         std::thread::scope(|scope| {
             for _ in 0..64 {
                 let statuses = Arc::clone(&statuses);
-                let url = format!("{base}/v1/indexes/logs/search");
+                let url = format!("{base}/v1/indexes/logs/bulk");
+                let kept = &kept;
                 scope.spawn(move || {
-                    let status = code(
-                        ureq::Agent::new_with_defaults()
-                            .post(&url)
-                            .send_json(json!({"text": "kept", "limit": 1})),
-                    );
+                    let status = code(ureq::Agent::new_with_defaults().post(&url).send_json(kept));
                     statuses.lock().unwrap().push(status);
                 });
             }

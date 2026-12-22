@@ -56,7 +56,7 @@ All four listings return the same totals and facet counts on both engines. Loci'
 Loci matches Elasticsearch on relevance, is close on text search, and is faster on the deep page:
 
 - **Text search is 1.5 times slower at p50 and 2 times at p99.** Loci keeps scored postings: for every word, the documents holding it with the word's weighted frequency in each, updated on every write. A search reads its words' postings, scores every match from them, and reads only the page's products. Elasticsearch also skips postings blocks that cannot reach the top 10; Loci scores every match, which keeps its totals exact.
-- **Filtered listings and the text search with a facet are 2 to 9 times slower.** They count from the field indexes rather than by a scan. The table is from before [facet counting got faster](#facet-counting).
+- **Filtered listings and the text search with a facet are 2 to 9 times slower.** They counted from the field indexes rather than by a scan. The table is from before [facet counting got faster](#facet-counting).
 
 Building the indexes took 38 s for Loci and 8.5 s for Elasticsearch, including its merge to one segment. Without postings, Loci took 25 s on the same day, and its database was 483 MB instead of 503 MB.
 
@@ -89,23 +89,23 @@ Loading took 2,025 s for Loci and 194 s for Elasticsearch. Load time and size ar
 
 ### Facet counting
 
-The tables above are from before facets were counted from the matching documents when few match, and by an in-memory check of the field index otherwise. The same listings, timed in process on the same databases, old and new code in turn, median of 11, with identical pages and counts:
+The tables above are from before two changes to how facets are counted. First, a facet over few matches began to be counted from the matching documents, and a larger one by an in-memory check of the field index. Then keyword, boolean and integer fields got columns, which hold each document's values as small numbers by row ID, and larger facets are now counted from those. The same listings, timed in process on the same databases, median of 11, with identical pages and counts:
 
-| Listing | Matches | Before | After |
-| --- | ---: | ---: | ---: |
-| ESCI, Amazon Basics by ID, color facet | 2,652 | 105 ms | 20 ms |
-| ESCI, all products by ID, offset 5,000, brand facet | 1,215,854 | 158 ms | 149 ms |
-| ESCI, "usb c cable", brand facet | 88,149 | 223 ms | 122 ms |
-| ESCI, "pokemon", brand facet | 1,592 | 130 ms | 5.8 ms |
-| ESCI, Nike, color and brand facets | 6,160 | 245 ms | 38 ms |
-| ESCI, color Black, brand facet | 125,446 | 233 ms | 146 ms |
-| ESCI, "red dress", brand and color facets | 100,000 (limit) | 1,006 ms | 378 ms |
-| WANDS, Area Rugs by rating, category facet | 1,316 | 15 ms | 13 ms |
-| WANDS, rating ≥ 4.5 by reviews, class facet | 28,399 | 14 ms | 12 ms |
-| WANDS, all products by rating count, offset 5,000, class facet | 42,994 | 5.3 ms | 5.3 ms |
-| WANDS, "wood coffee table", class facet | 22,223 | 14 ms | 8.4 ms |
+| Listing | Matches | Before | From documents | With columns |
+| --- | ---: | ---: | ---: | ---: |
+| ESCI, Amazon Basics by ID, color facet | 2,652 | 105 ms | 20 ms | 21 ms |
+| ESCI, all products by ID, offset 5,000, brand facet | 1,215,854 | 158 ms | 149 ms | 61 ms |
+| ESCI, "usb c cable", brand facet | 88,149 | 223 ms | 122 ms | 39 ms |
+| ESCI, "pokemon", brand facet | 1,592 | 130 ms | 5.8 ms | 5.6 ms |
+| ESCI, Nike, color and brand facets | 6,160 | 245 ms | 38 ms | 39 ms |
+| ESCI, color Black, brand facet | 125,446 | 233 ms | 146 ms | 56 ms |
+| ESCI, "red dress", brand and color facets | 100,000 (limit) | 1,006 ms | 378 ms | 233 ms |
+| WANDS, Area Rugs by rating, category facet | 1,316 | 15 ms | 13 ms | 7.5 ms |
+| WANDS, rating ≥ 4.5 by reviews, class facet | 28,399 | 14 ms | 12 ms | 8.3 ms |
+| WANDS, all products by rating count, offset 5,000, class facet | 42,994 | 5.3 ms | 5.3 ms | 2.2 ms |
+| WANDS, "wood coffee table", class facet | 22,223 | 14 ms | 8.4 ms | 4.5 ms |
 
-Elasticsearch was not timed again. A facet over many matches still walks every row of the field's index, more than a million for ESCI's brands, where Elasticsearch reads a column by document.
+Elasticsearch was not timed again. ESCI's two columns take about 19 MB. Loading its first 50,000 products took 21.9 s with columns and 21.0 s without, and the database was 297 MB instead of 295 MB. Adding one product took 17 ms either way, and changing the color of 100 took 66 ms, against 65 ms.
 
 ### Through the HTTP search call
 

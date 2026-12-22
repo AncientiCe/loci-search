@@ -555,6 +555,7 @@ mod tests {
             }
             let snapshot = catalog.snapshot("shop")?;
             crate::store::postings::verify(&snapshot.db, "shop")?;
+            crate::store::columns::verify(&snapshot.db, "shop")?;
             // The document count kept with the index answers an unfiltered listing's total.
             let everything = SearchRequest::default();
             assert_eq!(

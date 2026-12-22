@@ -2,6 +2,7 @@
 
 mod analysis;
 mod changes;
+mod columns;
 mod cursor;
 mod encoded;
 mod fields;
@@ -166,6 +167,7 @@ impl Catalog {
         cursor::initialize(&db)?;
         encoded::initialize(&db)?;
         fields::initialize(&db)?;
+        columns::initialize(&db)?;
         postings::initialize(&db)?;
         stream::initialize(&db)?;
         undo::initialize(&db)?;

@@ -305,6 +305,7 @@ mod tests {
                         assert_eq!(&comparable(&restored), page, "{request:?}");
                     }
                     crate::store::postings::verify(&rewound.snapshot.db, "shop")?;
+                    crate::store::columns::verify(&rewound.snapshot.db, "shop")?;
                     continue;
                 }
                 for page in &expected[1..] {
@@ -326,6 +327,7 @@ mod tests {
             assert_eq!(now.generation, after.generation);
             assert_eq!(now.documents(&[])?, after.documents(&[])?);
             crate::store::postings::verify(&now.db, "shop")?;
+            crate::store::columns::verify(&now.db, "shop")?;
         }
         Ok(())
     }

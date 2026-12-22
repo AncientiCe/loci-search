@@ -1,9 +1,10 @@
 //! Facet counts over a set of matches, read whichever way touches less.
 //!
-//! The field index lists a field's rows by value, so counting from it walks every row of
-//! the field, however few documents match. A small set of matches is counted from its own
-//! documents instead, decoding only the faceted field. Both give the same rows, because the
-//! index holds what [`fields::stored`] makes of each document.
+//! A small set of matches is counted from its own documents, decoding only the faceted
+//! field. A larger one is counted from the field's column ([`columns`]), or, when the facet
+//! is nested or over a text field, by walking every row of the field index. All give the
+//! same counts, because all hold what [`fields::stored`] makes of each document.
+use super::columns;
 use super::fields::{self, Cell};
 use super::{Document, Snapshot};
 use anyhow::Result;
@@ -14,8 +15,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 
-/// Reading a document costs about as much as walking this many index rows.
+/// Reading a document costs about as much as walking this many index rows, ...
 const ROWS_PER_DOCUMENT: usize = 64;
+/// ... reading a column's entries for this many documents, ...
+const COLUMN_PER_DOCUMENT: usize = 600;
+/// ... or looking up this many of a column's distinct values.
+const VALUES_PER_DOCUMENT: usize = 40;
 
 /// Row IDs of matching documents, in ascending order.
 pub(super) struct Matches(Vec<i64>);
@@ -44,14 +49,14 @@ impl Matches {
     }
 }
 
-enum Members {
+pub(super) enum Members {
     Few(HashSet<i64>),
     /// The first row ID, and a bit for it and every one after it.
     Many(i64, Vec<u64>),
 }
 
 impl Members {
-    fn contains(&self, rowid: i64) -> bool {
+    pub(super) fn contains(&self, rowid: i64) -> bool {
         match self {
             Self::Few(set) => set.contains(&rowid),
             Self::Many(first, bits) => {
@@ -86,25 +91,42 @@ impl Snapshot {
         settings: &Value,
         matches: Option<&Matches>,
     ) -> Result<Counts> {
-        let Some(matches) = matches else {
-            return self.tally_index(facet, None);
+        let name = facet.names.0;
+        let column = facet.names.1.is_none() && fields::has_column(settings, name);
+        let from_column = || {
+            let members = matches.map(Matches::members);
+            columns::tally(&self.db, &self.index, name, members.as_ref())
         };
         #[cfg(all(test, debug_assertions))]
         {
-            assert_eq!(
-                self.tally_documents(facet, settings, matches)?,
-                self.tally_index(facet, Some(matches))?,
-            );
+            let walked = self.tally_index(facet, matches)?;
+            if column {
+                assert_eq!(from_column()?, walked);
+            }
+            if let Some(matches) = matches {
+                assert_eq!(self.tally_documents(facet, settings, matches)?, walked);
+            }
         }
-        let documents: usize = self.db.query_row(
-            "SELECT documents FROM loci_indexes WHERE name=?1",
-            [&self.index],
-            |r| r.get(0),
-        )?;
-        if matches.0.len().saturating_mul(ROWS_PER_DOCUMENT) < documents {
-            self.tally_documents(facet, settings, matches)
+        if let Some(matches) = matches {
+            let documents: usize = self.db.query_row(
+                "SELECT documents FROM loci_indexes WHERE name=?1",
+                [&self.index],
+                |r| r.get(0),
+            )?;
+            let worth = if column {
+                let values = columns::numbered(&self.db, &self.index, name)? as usize;
+                documents / COLUMN_PER_DOCUMENT + values / VALUES_PER_DOCUMENT
+            } else {
+                documents / ROWS_PER_DOCUMENT
+            };
+            if matches.0.len() < worth {
+                return self.tally_documents(facet, settings, matches);
+            }
+        }
+        if column {
+            from_column()
         } else {
-            self.tally_index(facet, Some(matches))
+            self.tally_index(facet, matches)
         }
     }
 
@@ -195,7 +217,7 @@ impl Snapshot {
     }
 }
 
-fn cell(value: ValueRef) -> Result<Cell> {
+pub(super) fn cell(value: ValueRef) -> Result<Cell> {
     Ok(match value {
         ValueRef::Real(number) => Cell::number(number),
         other => Cell::Text(other.as_str()?.to_owned()),

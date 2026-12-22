@@ -258,7 +258,7 @@ fn apply_word(
     Ok(())
 }
 
-fn varint(bytes: &mut Vec<u8>, mut value: u64) {
+pub(super) fn varint(bytes: &mut Vec<u8>, mut value: u64) {
     loop {
         let byte = (value & 0x7f) as u8;
         value >>= 7;
@@ -299,11 +299,11 @@ fn encode(entries: &[(i64, f64)]) -> Vec<(i64, Vec<u8>)> {
     blocks
 }
 
-fn read_varint(bytes: &[u8], at: &mut usize) -> Result<u64> {
+pub(super) fn read_varint(bytes: &[u8], at: &mut usize) -> Result<u64> {
     let mut value = 0u64;
     let mut shift = 0;
     loop {
-        let byte = *bytes.get(*at).context("truncated postings block")?;
+        let byte = *bytes.get(*at).context("truncated block")?;
         *at += 1;
         value |= u64::from(byte & 0x7f) << shift;
         shift += 7;

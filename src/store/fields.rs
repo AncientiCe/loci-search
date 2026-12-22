@@ -54,7 +54,8 @@ pub(super) fn initialize(db: &Connection) -> Result<()> {
             for (rowid, body) in rows {
                 changes.record(&settings, rowid, None, Some(&body))?;
             }
-            changes.apply(db, &index)?;
+            // The columns are built from these rows afterwards.
+            changes.apply_rows(db, &index)?;
         }
         Ok(())
     })();
@@ -139,6 +140,22 @@ pub(super) enum Cell {
 impl Cell {
     pub(super) fn number(number: f64) -> Self {
         Self::Number(sortable(number))
+    }
+
+    /// The field index table that holds such cells.
+    pub(super) fn table(&self) -> &'static str {
+        match self {
+            Self::Number(_) => "loci_field_numbers",
+            Self::Text(_) => "loci_field_strings",
+        }
+    }
+
+    /// The cell as SQLite stores it.
+    pub(super) fn sql(&self) -> Sql {
+        match self {
+            Self::Number(key) => Sql::Real(unsortable(*key)),
+            Self::Text(text) => Sql::Text(text.clone()),
+        }
     }
 
     /// The facet value this cell stands for.
@@ -262,7 +279,11 @@ fn nested_rows(
 /// order: written one document at a time they land all over the table, which cost more
 /// than the document writes themselves.
 #[derive(Default)]
-pub(super) struct Changes(BTreeMap<(String, Cell, i64), bool>);
+pub(super) struct Changes {
+    rows: BTreeMap<(String, Cell, i64), bool>,
+    /// The changed fields that have a facet column.
+    columns: BTreeSet<String>,
+}
 
 impl Changes {
     /// Record that document `rowid` went from its `old` body to its `new` one; `None`
@@ -279,25 +300,40 @@ impl Changes {
         let removed = old.difference(&new).map(|row| (row, false));
         let added = new.difference(&old).map(|row| (row, true));
         for ((field, cell), insert) in removed.chain(added) {
+            if !self.columns.contains(field) && has_column(settings, field) {
+                self.columns.insert(field.clone());
+            }
             // A later write of the same document decides the row's final state.
-            self.0.insert((field.clone(), cell.clone(), rowid), insert);
+            self.rows
+                .insert((field.clone(), cell.clone(), rowid), insert);
         }
         Ok(())
     }
 
+    /// Write the changes to the field indexes and the facet columns.
     pub(super) fn apply(self, db: &Connection, index: &str) -> Result<()> {
-        for ((field, cell, rowid), insert) in self.0 {
-            let (table, value) = match cell {
-                Cell::Number(key) => ("loci_field_numbers", Sql::Real(unsortable(key))),
-                Cell::Text(text) => ("loci_field_strings", Sql::Text(text)),
-            };
-            let sql = if insert {
+        self.apply_rows(db, index)?;
+        if self.columns.is_empty() {
+            return Ok(());
+        }
+        let changed = self
+            .rows
+            .iter()
+            .filter(|((field, ..), _)| self.columns.contains(field))
+            .map(|((field, cell, rowid), insert)| (field.as_str(), cell, *rowid, *insert));
+        super::columns::apply(db, index, changed)
+    }
+
+    fn apply_rows(&self, db: &Connection, index: &str) -> Result<()> {
+        for ((field, cell, rowid), insert) in &self.rows {
+            let table = cell.table();
+            let sql = if *insert {
                 format!("INSERT OR IGNORE INTO {table}(idx,field,value,doc) VALUES(?1,?2,?3,?4)")
             } else {
                 format!("DELETE FROM {table} WHERE idx=?1 AND field=?2 AND value=?3 AND doc=?4")
             };
             db.prepare_cached(&sql)?
-                .execute(params![index, field, value, rowid])?;
+                .execute(params![index, field, cell.sql(), rowid])?;
         }
         Ok(())
     }
@@ -675,6 +711,14 @@ pub(super) fn facet_table(
     })
 }
 
+/// Whether the values stored under the name `field` also have a facet column. Text fields
+/// have none: their values are long and mostly distinct.
+pub(super) fn has_column(settings: &Value, field: &str) -> bool {
+    mapping::declaration(settings, field)
+        .and_then(|declaration| mapping::kind(declaration).ok())
+        .is_some_and(|(kind, _)| matches!(kind, "keyword" | "boolean" | "integer"))
+}
+
 /// The facet table of `key` when every document holds at most one value there, so its
 /// stored rows also identify each document's group.
 pub(super) fn group_table(
@@ -880,6 +924,7 @@ mod tests {
     /// Every typed row the catalog holds.
     fn stored(path: &std::path::Path) -> anyhow::Result<Rows> {
         let db = rusqlite::Connection::open(path)?;
+        crate::store::columns::verify(&db, "items")?;
         let mut rows = Rows::new();
         let mut numbers = db.prepare("SELECT doc, field, value FROM loci_field_numbers")?;
         for row in numbers.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, f64>(2)?)))? {

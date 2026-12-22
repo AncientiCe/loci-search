@@ -101,10 +101,13 @@ pub(super) struct Rewound {
     pub(super) snapshot: Snapshot,
     /// Documents these principals could read then and cannot now.
     pub(super) hidden: Vec<Document>,
+    /// Declared last, so it ends after the transaction does.
+    _turn: super::turn::Turn,
 }
 
 impl Catalog {
     pub(super) fn rewind(&self, index: &str, to: u64, principals: &[String]) -> Result<Rewound> {
+        let turn = self.turn()?;
         let db = connect(&self.path)?;
         db.execute_batch("BEGIN IMMEDIATE")?;
         ensure!(
@@ -161,6 +164,7 @@ impl Catalog {
         Ok(Rewound {
             snapshot: now,
             hidden,
+            _turn: turn,
         })
     }
 }

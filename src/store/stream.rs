@@ -109,13 +109,15 @@ impl Catalog {
                 self.expire_stream(&name, now)?;
             }
         }
+        let names = self.list_indexes()?;
+        let _turn = self.turn()?;
         let db = connect(&self.path)?;
-        for name in self.list_indexes()? {
-            super::changes::prune(&db, &name)?;
+        for name in &names {
+            super::changes::prune(&db, name)?;
         }
         db.execute("DELETE FROM loci_cursor_results WHERE expires<=?1", [now])?;
-        for name in self.list_indexes()? {
-            super::undo::forget(&db, &name)?;
+        for name in &names {
+            super::undo::forget(&db, name)?;
         }
         db.execute(
             "INSERT INTO loci_fts(loci_fts, rank) VALUES('merge', 32)",
@@ -139,6 +141,7 @@ impl Catalog {
 
     /// Atomically expire eligible events and their lexical entries, typed rows and postings.
     pub fn expire_stream(&self, index: &str, now: i64) -> Result<WriteResult> {
+        let _turn = self.turn()?;
         let mut db = connect(&self.path)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let policy = policy(&tx, index)?.context("index has no stream policy")?;

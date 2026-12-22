@@ -98,6 +98,7 @@ impl Catalog {
         codec: &Embedding,
         docs: &[PreparedDocument],
     ) -> Result<u64> {
+        let _turn = self.turn()?;
         let mut db = connect(&self.path)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         ensure!(

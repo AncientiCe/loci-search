@@ -57,6 +57,7 @@ impl Catalog {
         let Some(end) = more(&page, request) else {
             return Ok(page);
         };
+        let turn = self.turn()?;
         let db = connect(&self.path)?;
         let tx = db.unchecked_transaction()?;
         tx.execute(
@@ -86,12 +87,14 @@ impl Catalog {
         // since the page was read may not have; from now on, all do.
         let covered = undo::covered(&tx, index, page.generation)?;
         tx.commit()?;
+        drop(turn);
         if covered {
             page.next_cursor = Some(token);
             return Ok(page);
         }
         let mut page = self.snapshot(index)?.search(request, &principals)?;
         if let Some(end) = more(&page, request) {
+            let _turn = self.turn()?;
             db.execute(
                 "UPDATE loci_cursor_results SET generation=?2 WHERE result_id=?1",
                 params![result, page.generation],
@@ -135,6 +138,7 @@ impl Catalog {
             rewound.snapshot.search(&request, principals)?
         };
         if let Some(end) = more(&page, &request) {
+            let _turn = self.turn()?;
             page.next_cursor = Some(issue(&db, &result, end)?);
         }
         Ok(page)
@@ -377,6 +381,12 @@ mod tests {
         catalog.create_index("shop")?;
         let load: Vec<_> = (0..200).map(|id| document(id, 0, 0)).collect();
         catalog.bulk("shop", &load)?;
+        // Each write takes long inside its transaction, as on a slow disk, so the writer
+        // holds the lock nearly all the time.
+        crate::store::connect(&catalog.path)?.execute_batch(
+            "CREATE TRIGGER slow AFTER UPDATE OF generation ON loci_indexes
+             BEGIN SELECT length(hex(randomblob(10000000))); END;",
+        )?;
         let done = AtomicBool::new(false);
         std::thread::scope(|scope| {
             let writer = scope.spawn(|| -> anyhow::Result<()> {
@@ -387,10 +397,12 @@ mod tests {
                 }
                 Ok(())
             });
-            let read = (0..30).try_for_each(|_| -> anyhow::Result<()> {
+            let read = (0..5).try_for_each(|_| -> anyhow::Result<()> {
                 // No cursor is live when each search starts, so no write saves for it yet.
+                let turn = catalog.turn()?;
                 crate::store::connect(&catalog.path)?
                     .execute("UPDATE loci_cursor_results SET expires=0", [])?;
+                drop(turn);
                 let request = SearchRequest {
                     text: "red".into(),
                     ..Default::default()

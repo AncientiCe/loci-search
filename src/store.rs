@@ -12,6 +12,7 @@ mod ranked;
 pub use encoded::{EncodedPassage, PreparedDocument};
 mod mapping;
 mod stream;
+mod turn;
 mod undo;
 mod words;
 pub use query::{
@@ -69,11 +70,15 @@ pub struct WriteResult {
 #[derive(Debug, Clone)]
 pub struct Catalog {
     path: PathBuf,
+    turns: std::sync::Arc<turn::Turns>,
 }
+
+/// How long a write waits for others to finish.
+const PATIENCE: Duration = Duration::from_secs(5);
 
 fn connect(path: &Path) -> Result<Connection> {
     let db = Connection::open(path)?;
-    db.busy_timeout(Duration::from_secs(5))?;
+    db.busy_timeout(PATIENCE)?;
     db.pragma_update(None, "foreign_keys", true)?;
     Ok(db)
 }
@@ -165,7 +170,13 @@ impl Catalog {
         undo::initialize(&db)?;
         Ok(Self {
             path: path.to_owned(),
+            turns: turn::Turns::of(path)?,
         })
+    }
+
+    /// Wait for the other writes in this process. Hold the turn until the write commits.
+    fn turn(&self) -> Result<turn::Turn> {
+        self.turns.take(PATIENCE)
     }
 
     /// Returns true only when this call created the index.
@@ -177,6 +188,7 @@ impl Catalog {
         valid_name(name)?;
         ensure!(settings.is_object(), "index settings must be an object");
         mapping::validate_settings(settings)?;
+        let _turn = self.turn()?;
         let mut db = connect(&self.path)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         ensure!(
@@ -206,6 +218,7 @@ impl Catalog {
     /// switch from a finished rebuild's old index to its new one at once.
     pub fn set_alias(&self, alias: &str, index: &str) -> Result<()> {
         valid_name(alias)?;
+        let _turn = self.turn()?;
         let mut db = connect(&self.path)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         generation(&tx, index)?;
@@ -226,6 +239,7 @@ impl Catalog {
 
     /// Remove `alias`; false when there was none.
     pub fn remove_alias(&self, alias: &str) -> Result<bool> {
+        let _turn = self.turn()?;
         let db = connect(&self.path)?;
         Ok(db.execute("DELETE FROM loci_aliases WHERE name=?1", [alias])? == 1)
     }
@@ -300,6 +314,7 @@ impl Catalog {
             key.is_none_or(|k| !k.is_empty() && k.len() <= 256),
             "invalid idempotency key"
         );
+        let _turn = self.turn()?;
         let mut db = connect(&self.path)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let initial = generation(&tx, index)?;

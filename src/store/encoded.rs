@@ -104,7 +104,6 @@ impl Catalog {
             generation(&tx, index)? == expected,
             "stale generation while upgrading model"
         );
-        self.pin_cursors(&tx, index)?;
         let mut required = HashSet::new();
         {
             let mut stored = tx.prepare("SELECT body FROM loci_documents WHERE idx=?")?;
@@ -128,6 +127,10 @@ impl Catalog {
         save(&tx, index, codec, docs)?;
         tx.execute("UPDATE loci_indexes SET settings=json_set(settings,'$.model',?2), generation=generation+1 WHERE name=?1",params![index,model])?;
         let next = generation(&tx, index)?;
+        // No document changed, which the cursors' old copies must say too.
+        if let Some(old) = super::undo::Old::start(&tx, index)? {
+            old.save(&tx, index, next)?;
+        }
         tx.commit()?;
         Ok(next)
     }

@@ -12,6 +12,7 @@ mod ranked;
 pub use encoded::{EncodedPassage, PreparedDocument};
 mod mapping;
 mod stream;
+mod undo;
 mod words;
 pub use query::{
     Bucket, Direction, Filter, Group, Highlight, Metric, MetricKind, NestedFacet, SearchPage,
@@ -161,6 +162,7 @@ impl Catalog {
         fields::initialize(&db)?;
         postings::initialize(&db)?;
         stream::initialize(&db)?;
+        undo::initialize(&db)?;
         Ok(Self {
             path: path.to_owned(),
         })
@@ -338,55 +340,21 @@ impl Catalog {
                 return Ok(serde_json::from_str(&result)?);
             }
         }
-        self.pin_cursors(&tx, index)?;
+        let mut batch = Batch::new(&tx, index, &settings, undo::Old::start(&tx, index)?)?;
         let mut changed = 0;
-        let mut typed = fields::Changes::default();
-        let mut scored = postings::Changes::new(&settings)?;
-        let mut added = 0i64;
         for mutation in mutations {
             changed += match mutation {
                 Mutation::Upsert { document } => {
                     mapping::validate_document(&settings, document)?;
-                    upsert(
-                        &tx,
-                        index,
-                        &settings,
-                        (&mut typed, &mut scored, &mut added),
-                        document,
-                    )?
+                    batch.upsert(document, None)?
                 }
                 Mutation::Delete { id } => {
                     ensure!(!id.trim().is_empty(), "empty document ID");
-                    tx.execute("DELETE FROM loci_fts WHERE rowid=(SELECT rowid FROM loci_documents WHERE idx=?1 AND id=?2)", params![index,id])?;
-                    tx.execute("DELETE FROM loci_analyzed WHERE rowid=(SELECT rowid FROM loci_documents WHERE idx=?1 AND id=?2)", params![index,id])?;
-                    let stored: Option<(i64, String)> = tx
-                        .query_row(
-                            "SELECT rowid, body FROM loci_documents WHERE idx=?1 AND id=?2",
-                            params![index, id],
-                            |r| Ok((r.get(0)?, r.get(1)?)),
-                        )
-                        .optional()?;
-                    if let Some((rowid, body)) = stored {
-                        typed.record(&settings, rowid, Some(&body), None)?;
-                        scored.record(rowid, Some(&body), None)?;
-                    }
-                    let deleted = tx.execute(
-                        "DELETE FROM loci_documents WHERE idx=?1 AND id=?2",
-                        params![index, id],
-                    )?;
-                    added -= deleted as i64;
-                    deleted
+                    batch.delete(id)?
                 }
             };
         }
-        typed.apply(&tx, index)?;
-        scored.apply(&tx, index)?;
-        if added != 0 {
-            tx.execute(
-                "UPDATE loci_indexes SET documents=documents+?2 WHERE name=?1",
-                params![index, added],
-            )?;
-        }
+        let old = batch.finish()?;
         stream::sync(&tx, index, mutations)?;
         if let Some((codec, docs)) = prepared {
             encoded::save(&tx, index, codec, docs)?;
@@ -406,6 +374,9 @@ impl Catalog {
                     Mutation::Delete { id } => id.as_str(),
                 }),
             )?;
+            if let Some(old) = old {
+                old.save(&tx, index, next)?;
+            }
             next
         } else {
             initial
@@ -466,91 +437,171 @@ fn count_documents(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn upsert(
-    db: &Connection,
-    index: &str,
-    settings: &Value,
-    (typed, scored, added): (&mut fields::Changes, &mut postings::Changes, &mut i64),
-    document: &Document,
-) -> Result<usize> {
-    ensure!(
-        !document.id.trim().is_empty() && !document.revision.trim().is_empty(),
-        "document requires an ID and revision"
-    );
-    ensure!(
-        document.readers.iter().all(|r| !r.trim().is_empty()),
-        "empty reader principal"
-    );
-    let mut document = document.clone();
-    document.readers.sort();
-    document.readers.dedup();
-    let body = serde_json::to_string(&document)?;
-    let existing: Option<(String, String)> = db
-        .query_row(
-            "SELECT revision,body FROM loci_documents WHERE idx=?1 AND id=?2",
-            params![index, document.id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    if let Some((revision, previous)) = &existing {
-        if *previous == body {
+/// One transaction's changes to an index's documents and to everything kept about them.
+struct Batch<'a> {
+    db: &'a Connection,
+    index: &'a str,
+    settings: &'a Value,
+    typed: fields::Changes,
+    scored: postings::Changes,
+    /// Documents added, less those deleted.
+    added: i64,
+    /// The changed documents as they were, when a cursor may need them.
+    old: Option<undo::Old>,
+}
+
+impl<'a> Batch<'a> {
+    fn new(
+        db: &'a Connection,
+        index: &'a str,
+        settings: &'a Value,
+        old: Option<undo::Old>,
+    ) -> Result<Self> {
+        Ok(Self {
+            db,
+            index,
+            settings,
+            typed: fields::Changes::default(),
+            scored: postings::Changes::new(settings)?,
+            added: 0,
+            old,
+        })
+    }
+
+    /// Delete the document `id`. Returns how many documents changed.
+    fn delete(&mut self, id: &str) -> Result<usize> {
+        let stored: Option<(i64, String)> = self
+            .db
+            .query_row(
+                "SELECT rowid, body FROM loci_documents WHERE idx=?1 AND id=?2",
+                params![self.index, id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((rowid, body)) = stored else {
             return Ok(0);
+        };
+        self.db
+            .execute("DELETE FROM loci_fts WHERE rowid=?1", [rowid])?;
+        self.db
+            .execute("DELETE FROM loci_analyzed WHERE rowid=?1", [rowid])?;
+        self.typed.record(self.settings, rowid, Some(&body), None)?;
+        self.scored.record(rowid, Some(&body), None)?;
+        self.added -= 1;
+        if let Some(old) = &mut self.old {
+            old.keep(id, Some((rowid, body)));
         }
-        if *revision == document.revision {
-            bail!(
-                "document {} has conflicting content for revision {}",
-                document.id,
-                revision
+        Ok(self
+            .db
+            .execute("DELETE FROM loci_documents WHERE rowid=?1", [rowid])?)
+    }
+
+    /// Bring the field indexes, postings and document count up to date. Returns the old
+    /// documents to save.
+    fn finish(self) -> Result<Option<undo::Old>> {
+        self.typed.apply(self.db, self.index)?;
+        self.scored.apply(self.db, self.index)?;
+        if self.added != 0 {
+            self.db.execute(
+                "UPDATE loci_indexes SET documents=documents+?2 WHERE name=?1",
+                params![self.index, self.added],
+            )?;
+        }
+        Ok(self.old)
+    }
+
+    /// Write `document`, as row `rowid` when it is new and that row is free. Returns how
+    /// many documents changed.
+    fn upsert(&mut self, document: &Document, rowid: Option<i64>) -> Result<usize> {
+        let (db, index, settings) = (self.db, self.index, self.settings);
+        ensure!(
+            !document.id.trim().is_empty() && !document.revision.trim().is_empty(),
+            "document requires an ID and revision"
+        );
+        ensure!(
+            document.readers.iter().all(|r| !r.trim().is_empty()),
+            "empty reader principal"
+        );
+        let mut document = document.clone();
+        document.readers.sort();
+        document.readers.dedup();
+        let body = serde_json::to_string(&document)?;
+        let existing: Option<(i64, String, String)> = db
+            .query_row(
+                "SELECT rowid,revision,body FROM loci_documents WHERE idx=?1 AND id=?2",
+                params![index, document.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((_, revision, previous)) = &existing {
+            if *previous == body {
+                return Ok(0);
+            }
+            if *revision == document.revision {
+                bail!(
+                    "document {} has conflicting content for revision {}",
+                    document.id,
+                    revision
+                );
+            }
+        }
+        if existing.is_none() {
+            self.added += 1;
+        }
+        if let Some(old) = &mut self.old {
+            old.keep(
+                &document.id,
+                existing
+                    .as_ref()
+                    .map(|(rowid, _, body)| (*rowid, body.clone())),
             );
         }
-    }
-    if existing.is_none() {
-        *added += 1;
-    }
-    let changed = db.execute(
-        "INSERT INTO loci_documents(idx,id,revision,body,readers) VALUES(?1,?2,?3,?4,?5)
+        let changed = db.execute(
+        "INSERT INTO loci_documents(idx,id,revision,body,readers,rowid) VALUES(?1,?2,?3,?4,?5,
+             (SELECT ?6 WHERE NOT EXISTS (SELECT 1 FROM loci_documents WHERE rowid=?6)))
          ON CONFLICT(idx,id) DO UPDATE SET revision=excluded.revision,body=excluded.body,readers=excluded.readers",
-        params![index, document.id, document.revision, body, serde_json::to_string(&document.readers)?],
+        params![index, document.id, document.revision, body, serde_json::to_string(&document.readers)?, rowid],
     )?;
-    let rowid: i64 = db.query_row(
-        "SELECT rowid FROM loci_documents WHERE idx=?1 AND id=?2",
-        params![index, document.id],
-        |r| r.get(0),
-    )?;
-    db.execute("DELETE FROM loci_fts WHERE rowid=?1", [rowid])?;
-    let previous = existing.as_ref().map(|(_, body)| body.as_str());
-    typed.record(settings, rowid, previous, Some(&body))?;
-    scored.record(rowid, previous, Some(&document))?;
-    let mut identifiers = document.id.clone();
-    if let Some(sku) = document.fields.get("sku").and_then(Value::as_str) {
-        identifiers.push(' ');
-        identifiers.push_str(sku);
-    }
-    let mut attributes = String::new();
-    for (name, value) in &document.fields {
-        if matches!(name.as_str(), "sku" | "title") {
-            continue;
-        }
-        let values = value
-            .as_array()
-            .map_or(std::slice::from_ref(value), Vec::as_slice);
-        for value in values.iter().filter_map(Value::as_str) {
-            attributes.push_str(value);
-            attributes.push(' ');
-        }
-    }
-    db.execute("INSERT INTO loci_fts(rowid,idx,doc_id,identifiers,title,text,attributes) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-        params![rowid, index, document.id, identifiers, document.fields.get("title").and_then(Value::as_str).unwrap_or(""), document.text, attributes])?;
-    db.execute("DELETE FROM loci_analyzed WHERE rowid=?1", [rowid])?;
-    let words = analysis::words(settings, &document.fields)?;
-    if !words.is_empty() {
-        let words: Vec<String> = words.into_iter().collect();
-        db.execute(
-            "INSERT INTO loci_analyzed(rowid, words) VALUES(?1, ?2)",
-            params![rowid, words.join(" ")],
+        let rowid: i64 = db.query_row(
+            "SELECT rowid FROM loci_documents WHERE idx=?1 AND id=?2",
+            params![index, document.id],
+            |r| r.get(0),
         )?;
+        db.execute("DELETE FROM loci_fts WHERE rowid=?1", [rowid])?;
+        let previous = existing.as_ref().map(|(_, _, body)| body.as_str());
+        self.typed.record(settings, rowid, previous, Some(&body))?;
+        self.scored.record(rowid, previous, Some(&document))?;
+        let mut identifiers = document.id.clone();
+        if let Some(sku) = document.fields.get("sku").and_then(Value::as_str) {
+            identifiers.push(' ');
+            identifiers.push_str(sku);
+        }
+        let mut attributes = String::new();
+        for (name, value) in &document.fields {
+            if matches!(name.as_str(), "sku" | "title") {
+                continue;
+            }
+            let values = value
+                .as_array()
+                .map_or(std::slice::from_ref(value), Vec::as_slice);
+            for value in values.iter().filter_map(Value::as_str) {
+                attributes.push_str(value);
+                attributes.push(' ');
+            }
+        }
+        db.execute("INSERT INTO loci_fts(rowid,idx,doc_id,identifiers,title,text,attributes) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![rowid, index, document.id, identifiers, document.fields.get("title").and_then(Value::as_str).unwrap_or(""), document.text, attributes])?;
+        db.execute("DELETE FROM loci_analyzed WHERE rowid=?1", [rowid])?;
+        let words = analysis::words(settings, &document.fields)?;
+        if !words.is_empty() {
+            let words: Vec<String> = words.into_iter().collect();
+            db.execute(
+                "INSERT INTO loci_analyzed(rowid, words) VALUES(?1, ?2)",
+                params![rowid, words.join(" ")],
+            )?;
+        }
+        Ok(changed)
     }
-    Ok(changed)
 }
 
 pub struct Snapshot {

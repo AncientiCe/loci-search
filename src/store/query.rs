@@ -822,6 +822,66 @@ pub(super) fn saturate(weight: f64) -> f64 {
 /// What [`saturate`] approaches and never reaches.
 pub(super) const SATURATION: f64 = 2.2;
 
+/// Add the words that the index's and the request's synonyms give each query word.
+fn add_synonyms(
+    words: &mut BTreeSet<String>,
+    request: &SearchRequest,
+    settings: &Value,
+) -> Result<()> {
+    let mut synonyms: BTreeMap<String, Vec<String>> = settings
+        .get("synonyms")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default();
+    synonyms.extend(request.synonyms.clone());
+    // Query words have no accents, so the words synonyms are listed under lose theirs.
+    let synonyms: BTreeMap<String, Vec<String>> = synonyms
+        .into_iter()
+        .map(|(word, alternatives)| {
+            let mut folded = super::words::words(&word);
+            match (folded.next(), folded.next()) {
+                (Some(only), None) => (only, alternatives),
+                _ => (word.clone(), alternatives),
+            }
+        })
+        .collect();
+    for origin in words.clone() {
+        if let Some(alternatives) = synonyms.get(&origin) {
+            for alternative in alternatives {
+                words.extend(super::words::words(alternative));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether `document` may match the text of `request`: false only when it surely does not.
+/// Text that matches more than its own words may match any document.
+pub(super) fn may_match_text(
+    document: &Document,
+    request: &SearchRequest,
+    settings: &Value,
+) -> Result<bool> {
+    let text = request.text.trim();
+    let mut words: BTreeSet<String> = super::words::words(text).collect();
+    if words.is_empty()
+        || words.len() >= 8
+        || request.prefix
+        || request.fuzzy
+        || settings.get("fuzzy").and_then(Value::as_bool) == Some(true)
+        || !super::analysis::query(settings, text)?.is_empty()
+    {
+        return Ok(true);
+    }
+    add_synonyms(&mut words, request, settings)?;
+    let mut found = exact_identifier(document, text);
+    visit_words(document, &BTreeMap::new(), |word, _| {
+        found |= words.contains(&word)
+    });
+    Ok(found)
+}
+
 fn rank_candidates(
     matches: &mut [(Document, f64)],
     words: &BTreeSet<String>,
@@ -965,24 +1025,6 @@ impl Snapshot {
             return Ok(page);
         }
         let analyzed = super::analysis::query(&settings, text)?;
-        let mut synonyms: BTreeMap<String, Vec<String>> = settings
-            .get("synonyms")
-            .cloned()
-            .map(serde_json::from_value)
-            .transpose()?
-            .unwrap_or_default();
-        synonyms.extend(request.synonyms.clone());
-        // Query words have no accents, so the words synonyms are listed under lose theirs.
-        let synonyms: BTreeMap<String, Vec<String>> = synonyms
-            .into_iter()
-            .map(|(word, alternatives)| {
-                let mut folded = super::words::words(&word);
-                match (folded.next(), folded.next()) {
-                    (Some(only), None) => (only, alternatives),
-                    _ => (word.clone(), alternatives),
-                }
-            })
-            .collect();
         let mut boosts: BTreeMap<String, f64> = settings
             .get("boosts")
             .cloned()
@@ -996,13 +1038,7 @@ impl Snapshot {
                 .all(|x| x.is_finite() && *x > 0.0 && *x <= 100.0),
             "invalid field boost"
         );
-        for origin in words.clone() {
-            if let Some(alternatives) = synonyms.get(&origin) {
-                for alternative in alternatives {
-                    words.extend(super::words::words(alternative));
-                }
-            }
-        }
+        add_synonyms(&mut words, request, &settings)?;
         let fuzzy = request.fuzzy || settings.get("fuzzy").and_then(Value::as_bool) == Some(true);
         if listing
             && !text.is_empty()

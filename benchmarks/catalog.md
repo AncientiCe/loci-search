@@ -87,6 +87,19 @@ They now score from postings like every other search. Timed once each on the sam
 
 Loading took 2,025 s for Loci and 194 s for Elasticsearch. Loci's database is 7.3 GB, against 1.4 GB for Elasticsearch's index: Loci stores each product's JSON uncompressed (1.5 GB), SQLite's full-text index keeps a second copy of the text, and the postings take 0.3 GB.
 
+### Through the HTTP search call
+
+The benchmark times the search engine itself. The HTTP API makes one more call around it, which issues the cursor for the next page. Timed on the ESCI catalog in process, without HTTP itself, twice per search:
+
+| Search, first page of 10 | Matches | Engine | With its cursor | With its cursor, before |
+| --- | ---: | ---: | ---: | ---: |
+| "usb c cable" | 88,149 | 13 ms | 12, 13 ms | 11,594, 2,055 ms |
+| "pokémon cards black and white" | 100,000 (limit) | 100 ms | 107, 105 ms | 11,872, 2,504 ms |
+| "red dress" | 100,000 (limit) | 14 ms | 14, 15 ms | 10,179, 2,248 ms |
+| "iphone 12 case" | 100,000 (limit) | 19 ms | 20, 22 ms | 7,657, 2,291 ms |
+
+Before, each of these searches loaded every match and stored the whole result for paging. Now the cursor stores the request, and writes keep the old copies of the documents they change while a cursor is live. With 200 live cursors, rewriting 100 products took 43 ms, against 47 ms with none. The second page of "red dress" took 18 ms when nothing had changed, 119 ms after 101 products had, and 470 ms after 951.
+
 ### Earlier runs
 
 Before scored postings, Loci found each word's matches in SQLite's full-text index and read products in order of a bound on their score. On 2026-12-21 that gave text search 19 ms at p50, 56 ms at p95 and 90 ms at p99, and "wood coffee table" with its facet 71 ms. Its nDCG@10 was 0.6880, because the full-text index splits a few non-ASCII words differently from Loci's scoring; postings split words as scoring does, so they give the same 0.6884 as reading every match.

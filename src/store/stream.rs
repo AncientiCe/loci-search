@@ -114,6 +114,9 @@ impl Catalog {
             super::changes::prune(&db, &name)?;
         }
         db.execute("DELETE FROM loci_cursor_results WHERE expires<=?1", [now])?;
+        for name in self.list_indexes()? {
+            super::undo::forget(&db, &name)?;
+        }
         db.execute(
             "INSERT INTO loci_fts(loci_fts, rank) VALUES('merge', 32)",
             [],
@@ -142,7 +145,7 @@ impl Catalog {
         let cutoff = now
             .checked_sub(policy.retention_seconds)
             .context("retention cutoff outside supported range")?;
-        self.pin_cursors(&tx, index)?;
+        let mut old = super::undo::Old::start(&tx, index)?;
         // Drop the typed rows of the expiring documents too: a freed row ID can be reused
         // by a later document, which must not inherit them.
         let settings: Value = serde_json::from_str(&tx.query_row(
@@ -154,7 +157,7 @@ impl Catalog {
         let mut scored = super::postings::Changes::new(&settings)?;
         {
             let mut expiring = tx.prepare(
-                "SELECT d.rowid, d.body FROM loci_events e JOIN loci_documents d ON d.idx=e.idx AND d.id=e.id
+                "SELECT d.rowid, d.body, d.id FROM loci_events e JOIN loci_documents d ON d.idx=e.idx AND d.id=e.id
                  WHERE e.idx=?1 AND e.occurred<?2",
             )?;
             let mut rows = expiring.query(params![index, cutoff])?;
@@ -162,6 +165,9 @@ impl Catalog {
                 let body: String = row.get(1)?;
                 typed.record(&settings, row.get(0)?, Some(&body), None)?;
                 scored.record(row.get(0)?, Some(&body), None)?;
+                if let Some(old) = &mut old {
+                    old.keep(&row.get::<_, String>(2)?, Some((row.get(0)?, body)));
+                }
             }
         }
         typed.apply(&tx, index)?;
@@ -176,6 +182,11 @@ impl Catalog {
             )?;
         }
         let generation = generation(&tx, index)?;
+        if changed > 0
+            && let Some(old) = old
+        {
+            old.save(&tx, index, generation)?;
+        }
         tx.commit()?;
         Ok(WriteResult {
             generation,

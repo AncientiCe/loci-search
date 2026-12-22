@@ -34,7 +34,9 @@ loci model-install multilingual-e5-small --data loci-data --source /path/to/veri
 
 When every worker is already busy, the service answers `429` and does not start that request. A request that already holds a worker still commits or rolls back as one generation.
 
-The service runs maintenance about once a minute. It deletes expired cursor pages, merges lexical segments, and expires events on indexes whose stream policy has `"automatic": true`. `POST /v1/indexes/{name}/expire` applies the same retention cutoff at a caller-supplied timestamp, which is how the log fixture checks a fixed day.
+An exact search with more results than its page returns `next_cursor`; sending `{"cursor": "..."}` returns the next page for five minutes. Every page comes from the generation the first one read, so writes never shift, repeat or drop a hit. A search computes only its own page, and its cursor stores only the request. While a cursor is live, each write keeps the old copies of the documents it changes, and a later page puts them back in a transaction that is never committed, which holds the write lock while the page is computed. A cursor fails with a `stale cursor` error, and the client searches again, once more than 1,000 documents have changed since its first page, or when a document that may match was deleted or hidden from the reader.
+
+The service runs maintenance about once a minute. It deletes expired cursors and the old documents kept for them, merges lexical segments, and expires events on indexes whose stream policy has `"automatic": true`. `POST /v1/indexes/{name}/expire` applies the same retention cutoff at a caller-supplied timestamp, which is how the log fixture checks a fixed day.
 
 ```sh
 loci import --index manuals notes.md records.jsonl

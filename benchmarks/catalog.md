@@ -62,30 +62,30 @@ Building the indexes took 38 s for Loci and 8.5 s for Elasticsearch, including i
 
 ## ESCI results
 
-Run on 2026-12-22 on the same machine and Elasticsearch, with one timed pass over the 8,956 queries.
+Run on 2026-12-22 on the same machine and Elasticsearch, with one timed pass over the 8,956 queries. The run used commit f130c54 and indexes loaded earlier that day.
 
 | Relevance | Loci | Elasticsearch |
 | --- | ---: | ---: |
 | nDCG@10 | 0.229 | 0.191 |
-| Top 10 judged E | 14.6% | 12.2% |
+| Top 10 judged E | 14.7% | 12.2% |
 | Top 10 with no judgement | 74.7% | 78.6% |
 
 Loci minus Elasticsearch nDCG@10 is +0.039, with a 95% paired bootstrap interval of +0.035 to +0.042: Loci ranks better. ESCI judges about 20 products per query, chosen from what Amazon's own search returned, so three quarters of either engine's top 10 is unjudged and counts as a miss. The figures are lower than reranking studies on ESCI report, because those rank only the judged products.
 
 | Latency, p50 / p95 ms | Loci | Elasticsearch wall | Elasticsearch `took` |
 | --- | ---: | ---: | ---: |
-| Text search, top 10, 8,956 queries | 19 / 204 | 11 / 95 | 10 / 93 |
-| Amazon Basics by ID, color facet (2,652 matches) | 170 / 181 | 6.2 / 7.5 | 3 / 4 |
-| All products by ID, offset 5,000, brand facet | 279 / 292 | 163 / 174 | 134 / 142 |
-| "usb c cable", top 20, brand facet | 375 / 390 | 77 / 81 | 50 / 53 |
+| Text search, top 10, 8,956 queries | 11 / 108 | 8.3 / 61 | 7 / 60 |
+| Amazon Basics by ID, color facet (2,652 matches) | 106 / 136 | 6.8 / 9.2 | 4 / 6 |
+| All products by ID, offset 5,000, brand facet | 162 / 167 | 118 / 127 | 97 / 106 |
+| "usb c cable", top 20, brand facet | 225 / 233 | 56 / 59 | 37 / 39 |
 
-Loci's text search p99 is 486 ms, against 132 ms. Its five slowest queries took 4 to 62 seconds each. Four hold words with accents, such as "pokémon cards black and white", and the fifth is a question of eight words whose borrowed words have accents. Those searches fell back to reading every match, which on 1.2 million products takes seconds.
+Loci's text search p99 is 230 ms, against 83 ms, and its slowest query took 0.87 s, against 0.18 s.
 
-They now score from postings like every other search. Timed once each on the same database, the slowest of the five went from 62 s to 0.54 s, "pokémon cards black and white" from 36 s to 0.13 s, and the slowest of the 47 queries with a non-ASCII character took 0.40 s. The tables above are from before this change: the full ESCI run has not been repeated since.
+An earlier run that day, before words with and without accents became one word, gave Loci 19 ms at p50, 204 ms at p95 and 486 ms at p99, and its five slowest queries took 4 to 62 s each because their accented words made it read every match. The computer was restarted between the two runs, and Elasticsearch, where nothing had changed, was faster in the second one too: 11 ms at p50 and 132 ms at p99 before, 8.3 and 83 ms after. So part of Loci's gain is the machine's. Against Elasticsearch, Loci's p50 went from 1.7 to 1.3 times slower and its p99 from 3.7 to 2.8 times. Relevance did not change.
 
-"usb c cable" matches 88,121 products in Loci and 86,067 in Elasticsearch, so their brand facets differ. The two split text into words differently: Elasticsearch's `standard` analyzer follows Unicode word boundaries, while Loci splits at every character that is not a letter or digit. Which products account for the difference has not been traced.
+"usb c cable" matches 88,149 products in Loci and 86,067 in Elasticsearch, so their brand facets differ. The two split text into words differently: Elasticsearch's `standard` analyzer follows Unicode word boundaries, while Loci splits at every character that is not a letter or digit. Which products account for the difference has not been traced.
 
-Loading took 2,025 s for Loci and 194 s for Elasticsearch. Loci's database is 7.3 GB, against 1.4 GB for Elasticsearch's index: Loci stores each product's JSON uncompressed (1.5 GB), SQLite's full-text index keeps a second copy of the text, and the postings take 0.3 GB.
+Loading took 2,025 s for Loci and 194 s for Elasticsearch. Load time and size are from the earlier run and were not measured again. Loci's database was 7.3 GB, against 1.4 GB for Elasticsearch's index: Loci stores each product's JSON uncompressed (1.5 GB), SQLite's full-text index keeps a second copy of the text, and the postings take 0.3 GB.
 
 ### Through the HTTP search call
 

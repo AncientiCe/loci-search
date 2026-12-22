@@ -315,6 +315,11 @@ pub(super) fn read_varint(bytes: &[u8], at: &mut usize) -> Result<u64> {
 
 pub(super) fn decode(bytes: &[u8]) -> Result<Vec<(i64, f64)>> {
     let mut entries = Vec::with_capacity(bytes.len() / 2);
+    decode_into(bytes, &mut entries)?;
+    Ok(entries)
+}
+
+fn decode_into(bytes: &[u8], entries: &mut Vec<(i64, f64)>) -> Result<()> {
     let mut previous = 0i64;
     let mut at = 0;
     while at < bytes.len() {
@@ -329,7 +334,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Vec<(i64, f64)>> {
         };
         entries.push((previous, weight));
     }
-    Ok(entries)
+    Ok(())
 }
 
 /// The documents holding `term` in `index` with their weights, in row ID order.
@@ -339,7 +344,7 @@ pub(super) fn read(db: &Connection, index: &str, term: &str) -> Result<Vec<(i64,
     let mut rows = statement.query(params![index, term])?;
     let mut entries = Vec::new();
     while let Some(row) = rows.next()? {
-        entries.extend(decode(row.get_ref(0)?.as_blob()?)?);
+        decode_into(row.get_ref(0)?.as_blob()?, &mut entries)?;
     }
     Ok(entries)
 }

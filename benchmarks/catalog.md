@@ -55,7 +55,7 @@ All four listings return the same totals and facet counts on both engines. Loci'
 
 Loci matches Elasticsearch on relevance and is close to it on speed. Elasticsearch's wall time includes an HTTP round trip that Loci's does not, so where the two are close, compare with `took` as well:
 
-- **Text search is close at p50 and 1.5 times slower at p99.** Loci keeps scored postings: for every word, the documents holding it with the word's weighted frequency in each, updated on every write. A search reads its words' postings, scores every match from them, and reads only the page's products. Elasticsearch also skips postings blocks that cannot reach the top 10; Loci scores every match, which keeps its totals exact.
+- **Text search was close at p50 and 1.5 times slower at p99.** The table is from before [text scoring got faster](#text-scoring). Loci keeps scored postings: for every word, the documents holding it with the word's weighted frequency in each, updated on every write. A search reads its words' postings, scores every match from them, and reads only the page's products. Elasticsearch also skips postings blocks that cannot reach the top 10; Loci scores every match, which keeps its totals exact.
 - **The deep page is about 10 times faster, and the text search with a facet is on par.** Facets over many matches are counted from [columns](#facet-counting).
 - **The small filtered listing is still about twice as slow.** Loci decodes its sort field from each matching product.
 
@@ -82,7 +82,7 @@ Loci minus Elasticsearch nDCG@10 is +0.039, with a 95% paired bootstrap interval
 
 Loci's text search p99 is 235 ms, against 91 ms, and its slowest query took 0.57 s, against 0.21 s.
 
-Two earlier runs that day used older code. The first, before words with and without accents became one word, gave Loci's text search 19 ms at p50 and 486 ms at p99, and its slowest query took 62 s. The second, before facets were counted from documents and columns, gave the three listings 106, 162 and 225 ms, against 6.8, 118 and 56 ms for Elasticsearch. Text search has not changed since the second run, and relevance not at all.
+Two earlier runs that day used older code. The first, before words with and without accents became one word, gave Loci's text search 19 ms at p50 and 486 ms at p99, and its slowest query took 62 s. The second, before facets were counted from documents and columns, gave the three listings 106, 162 and 225 ms, against 6.8, 118 and 56 ms for Elasticsearch. Relevance was the same in the last two runs. Text search has [got faster](#text-scoring) since the last one.
 
 "usb c cable" matches 88,149 products in Loci and 86,067 in Elasticsearch, so their brand facets differ. The two split text into words differently: Elasticsearch's `standard` analyzer follows Unicode word boundaries, while Loci splits at every character that is not a letter or digit. Which products account for the difference has not been traced.
 
@@ -120,6 +120,19 @@ The benchmark times the search engine itself. The HTTP API makes one more call a
 | "iphone 12 case" | 100,000 (limit) | 19 ms | 20, 22 ms | 7,657, 2,291 ms |
 
 Before, each of these searches loaded every match and stored the whole result for paging. Now the cursor stores the request, and writes keep the old copies of the documents they change while a cursor is live. With 200 live cursors, rewriting 100 products took 43 ms, against 47 ms with none. The second page of "red dress" took 18 ms when nothing had changed, 119 ms after 101 products had, and 470 ms after 951.
+
+### Text scoring
+
+After the runs above, on 2026-12-22, the scoring of matches changed. Loci still scores every match, but it adds the scores up in an array with a slot per product instead of a hash table. It also finds products whose ID or SKU is the search text, and the products a question of eight or more words borrows, from the postings instead of the full-text index. Loci's text search was timed again alone, on the same databases and without Elasticsearch running, with one untimed pass first on WANDS and none on ESCI:
+
+| Text search, ms | p50 | p95 | p99 | Slowest |
+| --- | ---: | ---: | ---: | ---: |
+| WANDS before | 1.8 | 4.9 | 7.2 | 11 |
+| WANDS after | 1.0 | 1.8 | 2.1 | 3.5 |
+| ESCI before | 11 | 103 | 235 | 571 |
+| ESCI after | 8.0 | 29 | 48 | 123 |
+
+The ESCI pass had five more queries than the 8,956 of the benchmark. The old and new code returned the same pages and totals for the 480 WANDS queries and 752 ESCI queries, so relevance has not changed. Elasticsearch, in the runs above, had a p99 of 4.8 ms on WANDS and 91 ms on ESCI.
 
 ### Earlier runs
 

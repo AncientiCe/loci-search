@@ -31,7 +31,7 @@ impl Matches {
         Self(rowids)
     }
 
-    fn members(&self) -> Members {
+    pub(super) fn members(&self) -> Members {
         let (Some(first), Some(last)) = (self.0.first(), self.0.last()) else {
             return Members::Few(HashSet::new());
         };

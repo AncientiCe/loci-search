@@ -16,19 +16,27 @@ use super::postings;
 use super::query::{
     SearchPage, SearchRequest, evidence_terms, exact_identifier, idf, offsets, saturate,
 };
+use super::scores::Scores;
 use super::tally;
 use super::{Document, Snapshot};
 use anyhow::Result;
 use rusqlite::types::Value as Sql;
 use serde_json::Value;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(test)]
 thread_local! {
     /// Searches this path answered, and questions among them.
     pub(super) static ANSWERED: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
 }
+
+/// Up to this many documents are read to see whether their ID or SKU is the search text;
+/// few in tests, so that they also reach the full-text lookup used beyond it.
+const IDENTIFIED: usize = if cfg!(test) { 2 } else { 64 };
+
+/// How many documents a question borrows.
+const BORROWED: usize = 24;
 
 /// The matches of a set of words: each word's postings kept to the readable documents, and
 /// the documents matched by ID or SKU.
@@ -39,20 +47,50 @@ struct Matches {
 }
 
 impl Matches {
-    /// Every match's score among `population` documents. Each word adds its part in word
-    /// order, the order in which the scan adds them.
-    fn scores(&self, population: usize) -> HashMap<i64, f64> {
-        let mut scores = HashMap::<i64, f64>::new();
-        for list in &self.lists {
-            let weight = idf(population, list.len());
-            for (rowid, frequency) in list {
-                *scores.entry(*rowid).or_insert(0.0) += weight * saturate(*frequency);
+    /// Every match's score among `population` documents, which include `added` whatever
+    /// their words. Each word adds its part in word order, the order in which the scan adds
+    /// them.
+    fn scores(&self, population: usize, added: &[i64]) -> Scores {
+        let weights: Vec<f64> = self
+            .lists
+            .iter()
+            .map(|list| idf(population, list.len()))
+            .collect();
+        let also: Vec<i64> = self.identifiers.keys().chain(added).copied().collect();
+        Scores::new(
+            &self.lists,
+            |at, frequency| weights[at] * saturate(frequency),
+            &also,
+        )
+    }
+
+    /// The row IDs of the documents whose ID or SKU may be `text`: those holding all its
+    /// words, each with at least the weight of an ID or SKU. `None` when they are too many
+    /// to read, or when a word has no list.
+    fn identified(&self, text: &str, boosts: &BTreeMap<String, f64>) -> Option<Vec<i64>> {
+        let boost = |name: &str| boosts.get(name).copied().unwrap_or(4.0);
+        let least = boost("id").min(boost("sku"));
+        let own: BTreeSet<String> = super::words::words(text).collect();
+        let mut lists = own
+            .iter()
+            .map(|word| Some(&self.lists[self.words.iter().position(|w| w == word)?]))
+            .collect::<Option<Vec<_>>>()?;
+        lists.sort_by_key(|list| list.len());
+        let (shortest, others) = lists.split_first()?;
+        let mut found = Vec::new();
+        for (rowid, weight) in *shortest {
+            let holds = |list: &&Vec<(i64, f64)>| {
+                list.binary_search_by_key(rowid, |(rowid, _)| *rowid)
+                    .is_ok_and(|at| list[at].1 >= least)
+            };
+            if *weight >= least && others.iter().all(holds) {
+                if found.len() == IDENTIFIED {
+                    return None;
+                }
+                found.push(*rowid);
             }
         }
-        for rowid in self.identifiers.keys() {
-            scores.entry(*rowid).or_insert(0.0);
-        }
-        scores
+        Some(found)
     }
 }
 
@@ -101,7 +139,7 @@ impl Snapshot {
         };
         // Postings hold this index's documents; a filter or restricted readers narrow them
         // to the stored selection.
-        let readable: Option<HashSet<i64>> = match &selection.candidates {
+        let readable = match &selection.candidates {
             None => None,
             Some(sql) => {
                 let mut statement = self.db.prepare(&format!(
@@ -109,7 +147,7 @@ impl Snapshot {
                 ))?;
                 let rows = statement
                     .query_map(rusqlite::params_from_iter(&selection.params), |r| r.get(0))?;
-                Some(rows.collect::<rusqlite::Result<_>>()?)
+                Some(tally::Matches::new(rows.collect::<rusqlite::Result<_>>()?).members())
             }
         };
         let list = |word: &String, keep: &dyn Fn(i64) -> bool| -> Result<Vec<(i64, f64)>> {
@@ -117,45 +155,54 @@ impl Snapshot {
             list.retain(|(rowid, _)| keep(*rowid));
             Ok(list)
         };
-        let keep = |rowid: i64| readable.as_ref().is_none_or(|r| r.contains(&rowid));
+        let own = |word: &String| match &readable {
+            Some(readable) => list(word, &|rowid| readable.contains(rowid)),
+            None => postings::read(&self.db, &self.index, word),
+        };
         let mut matches = Matches {
             words: words.clone(),
-            lists: words
-                .iter()
-                .map(|w| list(w, &keep))
-                .collect::<Result<_>>()?,
+            lists: words.iter().map(own).collect::<Result<_>>()?,
             identifiers: BTreeMap::new(),
         };
         // A document whose ID or SKU is the text ranks first even without a word match.
-        let mut statement = self.db.prepare(&format!(
-            "SELECT d.rowid, d.body FROM loci_documents d
+        // The lists already keep to the filter and the readers.
+        if let Some(found) = matches.identified(text, &postings::boosts(settings)?) {
+            for (rowid, document) in found.iter().zip(self.by_rowid(&found)?) {
+                if exact_identifier(&document, text) {
+                    matches.identifiers.insert(*rowid, document);
+                }
+            }
+        } else {
+            let mut statement = self.db.prepare(&format!(
+                "SELECT d.rowid, d.body FROM loci_documents d
              WHERE d.rowid IN (SELECT rowid FROM loci_fts WHERE loci_fts MATCH ?3)
              AND +d.idx=?1{ACCESS}
              AND (d.id=?4 COLLATE NOCASE OR json_extract(d.body,'$.fields.sku')=?4 COLLATE NOCASE)"
-        ))?;
-        let mut rows = statement.query(rusqlite::params![
-            self.index,
-            serde_json::to_string(principals)?,
-            format!("identifiers : \"{}\"", text.replace('"', "\"\"")),
-            text
-        ])?;
-        while let Some(row) = rows.next()? {
-            let document: Document = serde_json::from_str(&row.get::<_, String>(1)?)?;
-            if request
-                .filter
-                .as_ref()
-                .is_none_or(|f| f.matches(&document, settings))
-            {
-                matches.identifiers.insert(row.get(0)?, document);
+            ))?;
+            let mut rows = statement.query(rusqlite::params![
+                self.index,
+                serde_json::to_string(principals)?,
+                format!("identifiers : \"{}\"", text.replace('"', "\"\"")),
+                text
+            ])?;
+            while let Some(row) = rows.next()? {
+                let document: Document = serde_json::from_str(&row.get::<_, String>(1)?)?;
+                if request
+                    .filter
+                    .as_ref()
+                    .is_none_or(|f| f.matches(&document, settings))
+                {
+                    matches.identifiers.insert(row.get(0)?, document);
+                }
             }
+            drop(rows);
+            drop(statement);
         }
-        drop(rows);
-        drop(statement);
-        let mut scores = matches.scores(selection.total);
+        let mut scores = matches.scores(selection.total, &[]);
         // A question borrows up to four long words from its best match, adds up to 24
         // documents holding them, and ranks every match again with them, as the scan does.
         let mut asked = false;
-        if question && !scores.is_empty() {
+        if question && scores.len() > 0 {
             let best = self.top(&scores, &matches.identifiers, text, (1, false))?;
             let top = match best.first() {
                 Some(rowid) => self.by_rowid(&[*rowid])?.pop(),
@@ -168,71 +215,95 @@ impl Snapshot {
                 .collect();
             if !extra.is_empty() {
                 asked = true;
-                let mut universe: HashSet<i64> = scores.keys().copied().collect();
-                let expression = extra
-                    .iter()
-                    .map(|term| format!("\"{term}\""))
-                    .collect::<Vec<_>>()
-                    .join(" OR ");
-                let mut statement = self.db.prepare(&format!(
-                    "SELECT d.rowid, d.body FROM loci_fts
+                // Every document is readable, so the extra words' postings start with the
+                // ones to borrow; otherwise the full-text index finds readable ones.
+                let mut borrowed: Vec<Vec<(i64, f64)>> = Vec::new();
+                let mut candidates: Vec<(i64, Option<Document>)> = Vec::new();
+                if open {
+                    for word in &extra {
+                        borrowed.push(postings::read(&self.db, &self.index, word)?);
+                    }
+                    let first: BTreeSet<i64> = borrowed
+                        .iter()
+                        .flat_map(|list| list.iter().take(BORROWED))
+                        .map(|(rowid, _)| *rowid)
+                        .collect();
+                    candidates.extend(first.into_iter().take(BORROWED).map(|rowid| (rowid, None)));
+                } else {
+                    let expression = extra
+                        .iter()
+                        .map(|term| format!("\"{term}\""))
+                        .collect::<Vec<_>>()
+                        .join(" OR ");
+                    let mut statement = self.db.prepare(&format!(
+                        "SELECT d.rowid, d.body FROM loci_fts
                      JOIN loci_documents d ON d.rowid = loci_fts.rowid
                      WHERE loci_fts MATCH ?3 AND d.idx=?1{ACCESS}
-                     LIMIT 24"
-                ))?;
-                let mut rows = statement.query(rusqlite::params![
-                    self.index,
-                    serde_json::to_string(principals)?,
-                    expression
-                ])?;
+                     LIMIT {BORROWED}"
+                    ))?;
+                    let mut rows = statement.query(rusqlite::params![
+                        self.index,
+                        serde_json::to_string(principals)?,
+                        expression
+                    ])?;
+                    while let Some(row) = rows.next()? {
+                        let document = serde_json::from_str(&row.get::<_, String>(1)?)?;
+                        candidates.push((row.get(0)?, Some(document)));
+                    }
+                }
                 let mut added = Vec::new();
-                while let Some(row) = rows.next()? {
-                    let rowid: i64 = row.get(0)?;
-                    if universe.contains(&rowid) {
+                for (rowid, document) in candidates {
+                    if scores.get(rowid).is_some() {
                         continue;
                     }
-                    let document: Document = serde_json::from_str(&row.get::<_, String>(1)?)?;
-                    if request
-                        .filter
-                        .as_ref()
-                        .is_none_or(|f| f.matches(&document, settings))
-                    {
+                    let matching = match (&request.filter, document) {
+                        (None, _) => true,
+                        (Some(filter), Some(document)) => filter.matches(&document, settings),
+                        (Some(filter), None) => self
+                            .by_rowid(&[rowid])?
+                            .iter()
+                            .all(|document| filter.matches(document, settings)),
+                    };
+                    if matching {
                         added.push(rowid);
                     }
                 }
-                drop(rows);
-                drop(statement);
-                universe.extend(&added);
                 let all: BTreeSet<String> = matches.words.union(&extra).cloned().collect();
-                let within = |rowid: i64| universe.contains(&rowid);
+                let within = |rowid: i64| scores.get(rowid).is_some() || added.contains(&rowid);
+                let mut borrowed = borrowed.into_iter();
                 let mut lists = Vec::with_capacity(all.len());
                 for word in &all {
                     lists.push(match matches.words.iter().position(|w| w == word) {
                         Some(at) => std::mem::take(&mut matches.lists[at]),
-                        None => list(word, &within)?,
+                        // The extra words come in the order of their lists.
+                        None => match borrowed.next() {
+                            Some(mut list) => {
+                                list.retain(|(rowid, _)| within(*rowid));
+                                list
+                            }
+                            None => list(word, &within)?,
+                        },
                     });
                 }
                 matches.words = all;
                 matches.lists = lists;
-                scores = matches.scores(universe.len().max(1));
                 // A borrowed document stays a match even if postings list none of its
                 // words, as the scan keeps it.
-                for rowid in added {
-                    scores.entry(rowid).or_insert(0.0);
-                }
+                scores = matches.scores(scores.len() + added.len(), &added);
             }
         }
         // Past `match_limit`, the scan keeps the first matches in ranking order and counts
         // only those, so the total, the facets and the pages do too.
         let cap = request.match_limit.clamp(1, 100_000);
         let exact = scores.len() <= cap;
-        if !exact && !request.facets.is_empty() {
-            self.keep(&mut scores, &matches.identifiers, text, cap)?;
-        }
         let total = scores.len().min(cap);
         let mut facets = BTreeMap::new();
         if !request.facets.is_empty() {
-            let matching = tally::Matches::new(scores.keys().copied().collect());
+            let matching = tally::Matches::new(if exact {
+                scores.rowids()
+            } else {
+                self.kept(&scores, &matches.identifiers, text, cap)?
+            });
             for key in &request.facets {
                 let Some(buckets) = self.facet(key, settings, Some(&matching))? else {
                     return Ok(None);
@@ -277,60 +348,43 @@ impl Snapshot {
         }))
     }
 
-    /// Drop every match but the first `cap` in ranking order, as [`Self::top`] orders them.
-    /// Their order is not needed, so IDs are read only for the matches tied at the cut.
-    fn keep(
+    /// The row IDs of the first `cap` matches in ranking order, as [`Self::top`] orders them,
+    /// but in no order: IDs are read only for the matches tied at the cut.
+    fn kept(
         &self,
-        scores: &mut HashMap<i64, f64>,
+        scores: &Scores,
         identifiers: &BTreeMap<i64, Document>,
         text: &str,
         cap: usize,
-    ) -> Result<()> {
-        let first: HashSet<i64> = identifiers
-            .iter()
-            .filter(|(_, document)| exact_identifier(document, text))
-            .map(|(rowid, _)| *rowid)
-            .collect();
-        let mut rest: Vec<f64> = scores
-            .iter()
-            .filter(|(rowid, _)| !first.contains(rowid))
-            .map(|(_, score)| *score)
-            .collect();
+    ) -> Result<Vec<i64>> {
+        let first = identified_by(identifiers, text);
         let need = cap.saturating_sub(first.len());
-        if need == 0 || need >= rest.len() {
-            // Only a tiny limit or no limit at all gets here.
-            let kept: HashSet<i64> = self
-                .top(scores, identifiers, text, (cap, true))?
-                .into_iter()
-                .collect();
-            scores.retain(|rowid, _| kept.contains(rowid));
-            return Ok(());
-        }
-        let edge = *rest
-            .select_nth_unstable_by(need - 1, |a, b| b.total_cmp(a))
-            .1;
-        let mut above = 0;
+        let Some(edge) = scores.edge(need, &first) else {
+            // Only a tiny limit gets here.
+            return self.top(scores, identifiers, text, (cap, true));
+        };
+        let mut kept = first.clone();
         let mut tied = Vec::new();
+        scores.each(|rowid, score| {
+            if score >= edge && !first.contains(&rowid) {
+                if score > edge {
+                    kept.push(rowid);
+                } else {
+                    tied.push(rowid);
+                }
+            }
+        });
         let mut ids = self
             .db
             .prepare_cached("SELECT id FROM loci_documents WHERE rowid=?1")?;
-        for (rowid, score) in scores.iter().filter(|(rowid, _)| !first.contains(rowid)) {
-            if *score > edge {
-                above += 1;
-            } else if *score == edge {
-                let id: String = ids.query_row([rowid], |r| r.get(0))?;
-                tied.push((id, *rowid));
-            }
-        }
-        tied.sort_unstable();
-        let tied: HashSet<i64> = tied
+        let mut tied = tied
             .into_iter()
-            .take(need - above)
-            .map(|(_, rowid)| rowid)
-            .collect();
-        scores
-            .retain(|rowid, score| first.contains(rowid) || *score > edge || tied.contains(rowid));
-        Ok(())
+            .map(|rowid| Ok((ids.query_row([rowid], |r| r.get(0))?, rowid)))
+            .collect::<Result<Vec<(String, i64)>>>()?;
+        tied.sort_unstable();
+        let left = cap - kept.len();
+        kept.extend(tied.into_iter().take(left).map(|(_, rowid)| rowid));
+        Ok(kept)
     }
 
     /// The row IDs of the first `wanted` matches in ranking order: ID or SKU matches first
@@ -338,7 +392,7 @@ impl Snapshot {
     /// the matches scoring at least the last wanted score, the ones a tie can reorder.
     fn top(
         &self,
-        scores: &HashMap<i64, f64>,
+        scores: &Scores,
         identifiers: &BTreeMap<i64, Document>,
         text: &str,
         (wanted, identifiers_first): (usize, bool),
@@ -346,27 +400,20 @@ impl Snapshot {
         if wanted == 0 {
             return Ok(Vec::new());
         }
-        let first: BTreeSet<i64> = if identifiers_first {
-            identifiers
-                .iter()
-                .filter(|(_, document)| exact_identifier(document, text))
-                .map(|(rowid, _)| *rowid)
-                .collect()
+        let first = if identifiers_first {
+            identified_by(identifiers, text)
         } else {
-            BTreeSet::new()
+            Vec::new()
         };
-        let mut rest: Vec<(f64, i64)> = scores
-            .iter()
-            .filter(|(rowid, _)| !first.contains(rowid))
-            .map(|(rowid, score)| (*score, *rowid))
-            .collect();
         let need = wanted.saturating_sub(first.len());
-        if need == 0 {
-            rest.clear();
-        } else if need < rest.len() {
-            rest.select_nth_unstable_by(need - 1, |a, b| b.0.total_cmp(&a.0));
-            let edge = rest[need - 1].0;
-            rest.retain(|(score, _)| *score >= edge);
+        let mut rest: Vec<(f64, i64)> = Vec::new();
+        if need > 0 {
+            let edge = scores.edge(need, &first).unwrap_or(0.0);
+            scores.each(|rowid, score| {
+                if score >= edge && !first.contains(&rowid) {
+                    rest.push((score, rowid));
+                }
+            });
         }
         let mut ids = self
             .db
@@ -374,7 +421,7 @@ impl Snapshot {
         let mut ranked = Vec::with_capacity(first.len() + rest.len());
         let candidates = first
             .iter()
-            .map(|rowid| (true, scores.get(rowid).copied().unwrap_or(0.0), *rowid))
+            .map(|rowid| (true, scores.get(*rowid).unwrap_or(0.0), *rowid))
             .chain(rest.into_iter().map(|(score, rowid)| (false, score, rowid)));
         for (identifier, score, rowid) in candidates {
             let id: String = ids.query_row([rowid], |r| r.get(0))?;
@@ -388,6 +435,15 @@ impl Snapshot {
         ranked.truncate(wanted);
         Ok(ranked.into_iter().map(|(_, _, _, rowid)| rowid).collect())
     }
+}
+
+/// The row IDs of the documents whose ID or SKU is `text`.
+fn identified_by(identifiers: &BTreeMap<i64, Document>, text: &str) -> Vec<i64> {
+    identifiers
+        .iter()
+        .filter(|(_, document)| exact_identifier(document, text))
+        .map(|(rowid, _)| *rowid)
+        .collect()
 }
 
 #[cfg(test)]

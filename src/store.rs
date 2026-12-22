@@ -10,6 +10,7 @@ mod listing;
 mod postings;
 mod query;
 mod ranked;
+mod scores;
 pub use encoded::{EncodedPassage, PreparedDocument};
 mod mapping;
 mod stream;

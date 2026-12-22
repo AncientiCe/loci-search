@@ -1587,3 +1587,38 @@ fn analyzed_fields_find_prefixes_typos_and_folded_letters() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn accents_change_neither_what_matches_nor_its_score() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let catalog = Catalog::open(dir.path().join("catalog.sqlite"))?;
+    catalog.create_index_with_settings("shop", &json!({"synonyms": {"canapé": ["sofa"]}}))?;
+    catalog.bulk(
+        "shop",
+        &[
+            doc("composed", "1", "Pok\u{e9}mon cards", json!({}), &[]),
+            doc("decomposed", "1", "Poke\u{301}mon cards", json!({}), &[]),
+            doc("plain", "1", "POKEMON cards", json!({}), &[]),
+            doc("couch", "1", "a red sofa", json!({}), &[]),
+        ],
+    )?;
+    let search =
+        |request: Value| catalog.search("shop", &serde_json::from_value(request).unwrap(), &[]);
+    for text in ["pokemon", "pok\u{e9}mon", "POKE\u{301}MON"] {
+        for extra in [json!({}), json!({"boosts": {"color": 2.0}})] {
+            // Request boosts read every match; without them, postings answer.
+            let mut request = json!({"text": text, "highlight": true});
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let page = search(request)?;
+            let ids: Vec<_> = page.hits.iter().map(|d| d.id.as_str()).collect();
+            assert_eq!(ids, ["composed", "decomposed", "plain"], "{text} {extra}");
+            assert!(page.highlights.values().all(|marks| marks.len() == 1));
+        }
+    }
+    assert_eq!(search(json!({"text": "canape"}))?.hits[0].id, "couch");
+    assert_eq!(search(json!({"text": "canap\u{e9}"}))?.hits[0].id, "couch");
+    Ok(())
+}

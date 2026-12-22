@@ -47,16 +47,25 @@ pub(super) fn initialize(db: &Connection) -> Result<()> {
             .collect::<rusqlite::Result<_>>()?;
         for (index, settings) in indexes {
             let settings: Value = serde_json::from_str(&settings)?;
-            let mut rows =
-                db.prepare("SELECT rowid, body FROM loci_documents WHERE idx=?1 ORDER BY rowid")?;
-            let rows: Vec<(i64, String)> = rows
-                .query_map([&index], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?;
-            for chunk in rows.chunks(1000) {
+            // The unary plus has SQLite walk the documents by row ID, a chunk at a time.
+            let mut chunk = db.prepare(
+                "SELECT rowid, body FROM loci_documents WHERE +idx=?1 AND rowid>?2
+                 ORDER BY rowid LIMIT 1000",
+            )?;
+            let mut last = i64::MIN;
+            loop {
                 let mut changes = Changes::new(&settings)?;
-                for (rowid, body) in chunk {
-                    let document: Document = serde_json::from_str(body)?;
-                    changes.record(*rowid, None, Some(&document))?;
+                let mut rows = chunk.query(params![index, last])?;
+                let mut read = 0;
+                while let Some(row) = rows.next()? {
+                    last = row.get(0)?;
+                    let document: Document = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
+                    changes.record(last, None, Some(&document))?;
+                    read += 1;
+                }
+                drop(rows);
+                if read == 0 {
+                    break;
                 }
                 changes.apply(db, &index)?;
             }

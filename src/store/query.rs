@@ -704,24 +704,12 @@ fn metric(matches: &[(Document, f64)], spec: &Metric) -> Result<Value> {
 }
 
 pub(super) fn offsets(text: &str, terms: &BTreeSet<String>, prefixes: &[String]) -> Vec<Highlight> {
-    let mut result = Vec::new();
-    let mut start = None;
-    for (end, ch) in text
-        .char_indices()
-        .chain(std::iter::once((text.len(), ' ')))
-    {
-        if ch.is_alphanumeric() {
-            start.get_or_insert(end);
-        } else if let Some(start) = start.take()
-            && {
-                let word = text[start..end].to_lowercase();
-                terms.contains(&word) || prefixes.iter().any(|p| word.starts_with(p.as_str()))
-            }
-        {
-            result.push(Highlight { start, end });
-        }
-    }
-    result
+    super::words::spans(text)
+        .filter(|(_, _, word)| {
+            terms.contains(word) || prefixes.iter().any(|p| word.starts_with(p.as_str()))
+        })
+        .map(|(start, end, _)| Highlight { start, end })
+        .collect()
 }
 
 // Score within the authorized query scope. SQLite's shared FTS table supplies
@@ -730,7 +718,7 @@ pub(super) fn offsets(text: &str, terms: &BTreeSet<String>, prefixes: &[String])
 /// Terms from the best hit that can pull a second document into a long question.
 /// Short queries stay exact: a SKU or an identifier must not grow a new candidate set.
 pub(super) fn evidence_terms(top: &Document, query: &BTreeSet<String>) -> Vec<String> {
-    let mut terms: Vec<String> = crate::terms(&top.text)
+    let mut terms: Vec<String> = super::words::words(&top.text)
         .filter(|term| term.chars().count() >= 5 && !query.contains(term))
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -747,7 +735,7 @@ pub(super) fn evidence_terms(top: &Document, query: &BTreeSet<String>) -> Vec<St
 fn visit_words(doc: &Document, boosts: &BTreeMap<String, f64>, mut visit: impl FnMut(String, f64)) {
     let mut add = |name: &str, text: &str, default: f64| {
         let weight = boosts.get(name).copied().unwrap_or(default);
-        for term in crate::terms(text) {
+        for term in super::words::words(text) {
             visit(term, weight);
         }
     };
@@ -962,11 +950,11 @@ impl Snapshot {
             "use Catalog::search to resume a cursor"
         );
         let text = request.text.trim();
-        let mut words: BTreeSet<_> = crate::terms(text).collect();
+        let mut words: BTreeSet<_> = super::words::words(text).collect();
         // The word being typed: the last one, unless the text already ends with a space.
         let prefixes: Vec<String> =
             if request.prefix && !request.text.ends_with(char::is_whitespace) {
-                crate::terms(text).last().into_iter().collect()
+                super::words::words(text).last().into_iter().collect()
             } else {
                 Vec::new()
             };
@@ -984,6 +972,17 @@ impl Snapshot {
             .transpose()?
             .unwrap_or_default();
         synonyms.extend(request.synonyms.clone());
+        // Query words have no accents, so the words synonyms are listed under lose theirs.
+        let synonyms: BTreeMap<String, Vec<String>> = synonyms
+            .into_iter()
+            .map(|(word, alternatives)| {
+                let mut folded = super::words::words(&word);
+                match (folded.next(), folded.next()) {
+                    (Some(only), None) => (only, alternatives),
+                    _ => (word.clone(), alternatives),
+                }
+            })
+            .collect();
         let mut boosts: BTreeMap<String, f64> = settings
             .get("boosts")
             .cloned()
@@ -1000,7 +999,7 @@ impl Snapshot {
         for origin in words.clone() {
             if let Some(alternatives) = synonyms.get(&origin) {
                 for alternative in alternatives {
-                    words.extend(crate::terms(alternative));
+                    words.extend(super::words::words(alternative));
                 }
             }
         }
@@ -1022,10 +1021,10 @@ impl Snapshot {
                     .as_ref()
                     .is_none_or(|f| f.matches(&doc, &settings))
                 {
-                    vocabulary.extend(crate::terms(&doc.text));
+                    vocabulary.extend(super::words::words(&doc.text));
                     for name in ["title", "sku", "name"] {
                         if let Some(s) = doc.fields.get(name).and_then(Value::as_str) {
-                            vocabulary.extend(crate::terms(s));
+                            vocabulary.extend(super::words::words(s));
                         }
                     }
                 }

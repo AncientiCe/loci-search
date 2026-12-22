@@ -7,9 +7,9 @@
 //! numbers. Only the page's documents are read, and IDs only for the scores at the page's
 //! edge, to break ties. A question's borrowed words are scored the same way.
 //!
-//! The postings split words as scoring does ([`crate::terms`]), and the scan finds its
-//! matches through SQLite's full-text index, whose tokenizer folds accents. For ASCII text
-//! the two find the same documents, and the path only takes ASCII query words.
+//! The postings hold words as scoring sees them ([`super::words`]), folded as SQLite's
+//! full-text index folds them, so the scan, which finds its matches through that index,
+//! finds the same documents.
 use super::ACCESS;
 use super::fields;
 use super::postings;
@@ -27,13 +27,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 thread_local! {
     /// Searches this path answered, and questions among them.
     pub(super) static ANSWERED: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
-}
-
-fn plain(words: &BTreeSet<String>) -> bool {
-    words.iter().all(|w| {
-        w.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-    })
 }
 
 /// The matches of a set of words: each word's postings kept to the readable documents, and
@@ -74,7 +67,6 @@ impl Snapshot {
     ) -> Result<Option<SearchPage>> {
         let text = request.text.trim();
         if words.is_empty()
-            || !plain(words)
             // The stored weights hold the index's boosts, not a request's.
             || !request.boosts.is_empty()
             || !request.sort.is_empty()
@@ -174,9 +166,6 @@ impl Snapshot {
                 .into_iter()
                 .collect();
             if !extra.is_empty() {
-                if !plain(&extra) {
-                    return Ok(None);
-                }
                 asked = true;
                 let mut universe: HashSet<i64> = scores.keys().copied().collect();
                 let expression = extra
@@ -394,9 +383,30 @@ mod tests {
         }
     }
 
-    const WORDS: [&str; 19] = [
-        "oak", "table", "chair", "lamp", "red", "Blue", "wood", "coffee", "sofa", "couch", "desk",
-        "small", "p7", "acme", "walnut", "marble", "velvet", "drawer", "cushion",
+    const WORDS: [&str; 23] = [
+        "oak",
+        "table",
+        "chair",
+        "lamp",
+        "red",
+        "Blue",
+        "wood",
+        "coffee",
+        "sofa",
+        "couch",
+        "desk",
+        "small",
+        "Pokémon",
+        "pokemon",
+        "cafe\u{301}",
+        "тёмный",
+        "p7",
+        "acme",
+        "walnut",
+        "marble",
+        "velvet",
+        "drawer",
+        "cushion",
     ];
 
     #[test]

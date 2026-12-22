@@ -12,6 +12,7 @@ mod ranked;
 pub use encoded::{EncodedPassage, PreparedDocument};
 mod mapping;
 mod stream;
+mod words;
 pub use query::{
     Bucket, Direction, Filter, Group, Highlight, Metric, MetricKind, NestedFacet, SearchPage,
     SearchRequest, Sort,

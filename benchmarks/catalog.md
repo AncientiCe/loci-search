@@ -37,11 +37,11 @@ Run on 2026-12-22 with Elasticsearch 8.19.25 on Windows 11 (16 CPUs). Elasticsea
 
 | Relevance | Loci | Elasticsearch |
 | --- | ---: | ---: |
-| nDCG@10 | 0.688 | 0.697 |
-| Top 10 judged Exact | 36.2% | 33.2% |
+| nDCG@10 | 0.689 | 0.697 |
+| Top 10 judged Exact | 36.4% | 33.2% |
 | Top 10 with no judgement | 19.3% | 13.0% |
 
-Loci minus Elasticsearch nDCG@10 is −0.008, with a 95% paired bootstrap interval of −0.029 to +0.012: no significant difference. Loci's top 10 holds more unjudged products, which count as misses, so its true figure can only be higher than measured.
+Loci minus Elasticsearch nDCG@10 is −0.008, with a 95% paired bootstrap interval of −0.029 to +0.012: no significant difference. These figures were measured again after words with and without accents became one word; the latencies below are from before. Loci's top 10 holds more unjudged products, which count as misses, so its true figure can only be higher than measured.
 
 | Latency, p50 / p95 ms | Loci | Elasticsearch wall | Elasticsearch `took` |
 | --- | ---: | ---: | ---: |
@@ -79,7 +79,9 @@ Loci minus Elasticsearch nDCG@10 is +0.039, with a 95% paired bootstrap interval
 | All products by ID, offset 5,000, brand facet | 279 / 292 | 163 / 174 | 134 / 142 |
 | "usb c cable", top 20, brand facet | 375 / 390 | 77 / 81 | 50 / 53 |
 
-Loci's text search p99 is 486 ms, against 132 ms. Its five slowest queries took 4 to 62 seconds each. Four hold words with accents, such as "pokémon cards black and white", and the fifth is a question of eight words whose borrowed words have accents. Those searches fall back to reading every match, which on 1.2 million products takes seconds.
+Loci's text search p99 is 486 ms, against 132 ms. Its five slowest queries took 4 to 62 seconds each. Four hold words with accents, such as "pokémon cards black and white", and the fifth is a question of eight words whose borrowed words have accents. Those searches fell back to reading every match, which on 1.2 million products takes seconds.
+
+They now score from postings like every other search. Timed once each on the same database, the slowest of the five went from 62 s to 0.54 s, "pokémon cards black and white" from 36 s to 0.13 s, and the slowest of the 47 queries with a non-ASCII character took 0.40 s. The tables above are from before this change: the full ESCI run has not been repeated since.
 
 "usb c cable" matches 88,121 products in Loci and 86,067 in Elasticsearch, so their brand facets differ. The two split text into words differently: Elasticsearch's `standard` analyzer follows Unicode word boundaries, while Loci splits at every character that is not a letter or digit. Which products account for the difference has not been traced.
 

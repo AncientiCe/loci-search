@@ -116,20 +116,22 @@ enum Command {
         #[arg(long)]
         index: String,
     },
-    /// Compare catalog search with Elasticsearch on the WANDS product set: nDCG@10 on its
-    /// judged queries, text search latency, and filtered, sorted, faceted listings.
+    /// Compare catalog search with Elasticsearch on the WANDS or ESCI product set: nDCG@10 on
+    /// its judged queries, text search latency, and filtered, sorted, faceted listings.
     CatalogBench {
-        /// Folder holding WANDS `product.csv`, `query.csv` and `label.csv`.
+        /// Folder holding WANDS `product.csv`, `query.csv` and `label.csv`, or ESCI's
+        /// `shopping_queries_dataset_products.parquet` and `..._examples.parquet`.
         #[arg(long)]
         dataset: PathBuf,
-        /// Loci database; the products are loaded into its `wands` index when it is missing.
+        /// Loci database; the products are loaded into its `wands` or `esci` index when it is
+        /// missing.
         #[arg(long)]
         db: PathBuf,
         #[arg(long)]
         elastic_url: String,
-        /// Elasticsearch index; created and loaded when it is missing.
-        #[arg(long, default_value = "wands")]
-        elastic_index: String,
+        /// Elasticsearch index, `wands` or `esci` when unset; created and loaded when missing.
+        #[arg(long)]
+        elastic_index: Option<String>,
         /// Timed passes over the judged queries, after one scored warm-up pass.
         #[arg(long, default_value_t = 5)]
         rounds: usize,
@@ -654,7 +656,7 @@ fn main() -> Result<()> {
                 dataset: &dataset,
                 db: &db,
                 elastic_url: &elastic_url,
-                elastic_index: &elastic_index,
+                elastic_index: elastic_index.as_deref(),
                 rounds,
             })?;
             write_json(&out, &report)?;

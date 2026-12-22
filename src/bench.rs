@@ -16,6 +16,7 @@ use std::{
 mod catalog;
 mod filtered;
 mod native;
+mod parquet;
 mod pruning;
 mod recall;
 mod route;

@@ -1,26 +1,37 @@
 # Catalog search against Elasticsearch
 
-`loci catalog-bench` compares Loci's exact search with Elasticsearch on [WANDS](https://github.com/wayfair/WANDS), Wayfair's public product search set (MIT): 42,994 products, 480 queries and 233,448 graded judgements. It measures two things:
+`loci catalog-bench` compares Loci's exact search with Elasticsearch on two public product search sets:
 
-- **Relevance.** nDCG@10 on every judged query, with the WANDS gains: Exact 1, Partial 0.5, Irrelevant 0. Products nobody judged count 0.
+- [WANDS](https://github.com/wayfair/WANDS), Wayfair's set (MIT): 42,994 products, 480 queries and 233,448 graded judgements.
+- [ESCI](https://github.com/amazon-science/esci-data), Amazon's shopping queries set (Apache-2.0). The benchmark takes its 1,215,854 English products and the 8,956 English test queries of its small version, the set ESCI's ranking task scores.
+
+It measures two things:
+
+- **Relevance.** nDCG@10 on every judged query. WANDS gains are Exact 1, Partial 0.5 and Irrelevant 0. ESCI gains are those of its ranking task: E (exact) 1, S (substitute) 0.1, C (complement) 0.01 and I (irrelevant) 0. Products nobody judged count 0.
 - **Latency.** Text search over the 480 queries, plus four listings that filter, sort and count a facet.
 
-Both engines get the same products and the same fields. The product name is `title`, which both engines count twice. The description is the document text. The features, class and category are searched as text. Class and category are also keywords for filters and facets. The ratings and review counts are numbers. Elasticsearch searches with a `multi_match` of type `most_fields` over the same five fields, with the name boosted 2, and its default `standard` analyzer. Loci searches with its defaults. Neither engine is tuned.
+Both engines get the same products and the same fields. The product name is `title`, which both engines count twice. The description is the document text. In WANDS the features, class and category are searched as text, class and category are also keywords for filters and facets, and the ratings and review counts are numbers. In ESCI the bullet points, brand and color are searched as text, and brand and color are also keywords. Elasticsearch searches with a `multi_match` of type `most_fields` over the same five fields, with the name boosted 2, and its default `standard` analyzer. Loci searches with its defaults. Neither engine is tuned.
 
 ## Run it
 
 ```sh
-# Download product.csv, query.csv and label.csv from https://github.com/wayfair/WANDS/tree/main/dataset
+# WANDS: download product.csv, query.csv and label.csv from https://github.com/wayfair/WANDS/tree/main/dataset
+# ESCI: download shopping_queries_dataset_products.parquet and shopping_queries_dataset_examples.parquet
+#   from https://github.com/amazon-science/esci-data/tree/main/shopping_queries_dataset
 docker run -d --name catalog-es -p 127.0.0.1:9200:9200 -e discovery.type=single-node \
   -e xpack.security.enabled=false -e ES_JAVA_OPTS="-Xms4g -Xmx4g" \
   docker.elastic.co/elasticsearch/elasticsearch:8.19.25
 loci catalog-bench --dataset wands/ --db runs/catalog-wands/loci.sqlite \
   --elastic-url http://127.0.0.1:9200/ --rounds 3 --out runs/catalog-wands/report.json
+loci catalog-bench --dataset esci/ --db runs/catalog-esci/loci.sqlite \
+  --elastic-url http://127.0.0.1:9200/ --rounds 1 --out runs/catalog-esci/report.json
 ```
 
-The command loads each index when it is missing, merges the Elasticsearch index to one segment, scores one pass over the queries, then times `--rounds` more passes. Each listing runs `20 × rounds` times on each engine. The report also checks that both engines return the same total and the same facet counts for every listing.
+The dataset is recognized by its files, and each one gets its own index, `wands` or `esci`, in both engines.
 
-## Results
+The command loads each index when it is missing, streaming the products to both engines in batches of 1,000, and merges the Elasticsearch index to one segment. It scores one pass over the queries, then times `--rounds` more passes. Each listing runs `20 × rounds` times on each engine. The report also checks whether both engines return the same total and the same first 100 facet buckets for every listing.
+
+## WANDS results
 
 Run on 2026-12-22 with Elasticsearch 8.19.25 on Windows 11 (16 CPUs). Elasticsearch ran in a Docker Desktop VM with a 4 GB heap. Loci ran in process on the host, while Elasticsearch was reached over HTTP. Elasticsearch's own `took` therefore appears beside its wall time; `took` leaves out the HTTP round trip.
 
@@ -48,6 +59,31 @@ Loci matches Elasticsearch on relevance, is close on text search, and is faster 
 - **Filtered listings and the text search with a facet are 2 to 9 times slower.** They count from the field indexes rather than by a scan, but facets still join the field index with the matches in SQLite.
 
 Building the indexes took 38 s for Loci and 8.5 s for Elasticsearch, including its merge to one segment. Without postings, Loci took 25 s on the same day, and its database was 483 MB instead of 503 MB.
+
+## ESCI results
+
+Run on 2026-12-22 on the same machine and Elasticsearch, with one timed pass over the 8,956 queries.
+
+| Relevance | Loci | Elasticsearch |
+| --- | ---: | ---: |
+| nDCG@10 | 0.229 | 0.191 |
+| Top 10 judged E | 14.6% | 12.2% |
+| Top 10 with no judgement | 74.7% | 78.6% |
+
+Loci minus Elasticsearch nDCG@10 is +0.039, with a 95% paired bootstrap interval of +0.035 to +0.042: Loci ranks better. ESCI judges about 20 products per query, chosen from what Amazon's own search returned, so three quarters of either engine's top 10 is unjudged and counts as a miss. The figures are lower than reranking studies on ESCI report, because those rank only the judged products.
+
+| Latency, p50 / p95 ms | Loci | Elasticsearch wall | Elasticsearch `took` |
+| --- | ---: | ---: | ---: |
+| Text search, top 10, 8,956 queries | 19 / 204 | 11 / 95 | 10 / 93 |
+| Amazon Basics by ID, color facet (2,652 matches) | 170 / 181 | 6.2 / 7.5 | 3 / 4 |
+| All products by ID, offset 5,000, brand facet | 279 / 292 | 163 / 174 | 134 / 142 |
+| "usb c cable", top 20, brand facet | 375 / 390 | 77 / 81 | 50 / 53 |
+
+Loci's text search p99 is 486 ms, against 132 ms. Its five slowest queries took 4 to 62 seconds each. Four hold words with accents, such as "pokémon cards black and white", and the fifth is a question of eight words whose borrowed words have accents. Those searches fall back to reading every match, which on 1.2 million products takes seconds.
+
+"usb c cable" matches 88,121 products in Loci and 86,067 in Elasticsearch, so their brand facets differ. The two split text into words differently: Elasticsearch's `standard` analyzer follows Unicode word boundaries, while Loci splits at every character that is not a letter or digit. Which products account for the difference has not been traced.
+
+Loading took 2,025 s for Loci and 194 s for Elasticsearch. Loci's database is 7.3 GB, against 1.4 GB for Elasticsearch's index: Loci stores each product's JSON uncompressed (1.5 GB), SQLite's full-text index keeps a second copy of the text, and the postings take 0.3 GB.
 
 ### Earlier runs
 

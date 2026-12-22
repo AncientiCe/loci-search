@@ -1,28 +1,35 @@
-//! Catalog search against Elasticsearch on the WANDS product set: graded relevance on its
+//! Catalog search against Elasticsearch on public product sets: graded relevance on their
 //! judged queries, and the latency of text search and of filtered, sorted, faceted listings.
-use super::{Interval, bootstrap};
-use crate::store::{Catalog, Document, Filter, Mutation, SearchRequest, Sort};
+//!
+//! [WANDS](https://github.com/wayfair/WANDS) is Wayfair's set of 42,994 products and 480
+//! queries. [ESCI](https://github.com/amazon-science/esci-data) is Amazon's shopping queries
+//! set; the benchmark takes its English products and the English test queries of its small
+//! version, the set its ranking task scores.
+use super::{Interval, bootstrap, parquet};
+use crate::store::{Catalog, Direction, Document, Filter, Mutation, SearchRequest, Sort};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 use ureq::{Agent, http::Uri};
 
-/// The Loci index and the Elasticsearch index the benchmark builds and searches.
-const INDEX: &str = "wands";
-/// Fields searched by text on both engines, with the product name counted twice.
-const SEARCHED: [&str; 5] = ["title^2", "description", "features", "class", "category"];
+/// Products written to each engine per request.
+const BATCH: usize = 1000;
+
+/// Facet buckets compared between the engines, in their shared order: count, then value.
+const COMPARED_BUCKETS: usize = 100;
 
 pub struct Settings<'a> {
     pub dataset: &'a Path,
     pub db: &'a Path,
     pub elastic_url: &'a str,
-    pub elastic_index: &'a str,
+    /// The Elasticsearch index; the dataset's own name when unset.
+    pub elastic_index: Option<&'a str>,
     pub rounds: usize,
 }
 
@@ -51,7 +58,7 @@ struct Build {
 #[derive(Debug, Serialize)]
 struct Quality {
     ndcg10: f64,
-    /// Share of the top 10 judged Exact.
+    /// Share of the top 10 with the highest grade: Exact in WANDS, E in ESCI.
     exact_precision10: f64,
     /// Share of the top 10 with no judgement at all.
     unjudged10: f64,
@@ -77,6 +84,7 @@ struct Listing {
     description: &'static str,
     loci_total: usize,
     elastic_total: usize,
+    /// Whether the first [`COMPARED_BUCKETS`] facet buckets are the same on both engines.
     facets_agree: bool,
     loci: Latency,
     elastic: Latency,
@@ -101,21 +109,138 @@ struct Scenario {
     facet: &'static str,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Wands,
+    Esci,
+}
+
+/// A product set in a folder, recognized by its files.
+struct Dataset {
+    kind: Kind,
+    folder: PathBuf,
+}
+
+impl Dataset {
+    fn open(folder: &Path) -> Result<Self> {
+        let kind = if folder.join("product.csv").is_file() {
+            Kind::Wands
+        } else if folder
+            .join("shopping_queries_dataset_products.parquet")
+            .is_file()
+        {
+            Kind::Esci
+        } else {
+            bail!(
+                "{} holds neither WANDS product.csv nor ESCI shopping_queries_dataset_products.parquet",
+                folder.display()
+            );
+        };
+        Ok(Self {
+            kind,
+            folder: folder.to_owned(),
+        })
+    }
+
+    fn name(&self) -> &'static str {
+        match self.kind {
+            Kind::Wands => "WANDS",
+            Kind::Esci => "ESCI",
+        }
+    }
+
+    /// The Loci index, and the default Elasticsearch index.
+    fn index(&self) -> &'static str {
+        match self.kind {
+            Kind::Wands => "wands",
+            Kind::Esci => "esci",
+        }
+    }
+
+    /// Fields searched by text on Elasticsearch, with the product name counted twice as Loci
+    /// counts `title`.
+    fn searched(&self) -> &'static [&'static str] {
+        match self.kind {
+            Kind::Wands => &["title^2", "description", "features", "class", "category"],
+            Kind::Esci => &["title^2", "description", "bullets", "brand", "color"],
+        }
+    }
+
+    fn loci_settings(&self) -> Value {
+        match self.kind {
+            Kind::Wands => json!({"mappings": {
+                "title": "text", "features": "text", "class": "keyword", "category": "keyword",
+                "rating_count": "number", "average_rating": "number", "review_count": "number"
+            }}),
+            Kind::Esci => json!({"mappings": {
+                "title": "text", "bullets": "text", "brand": "keyword", "color": "keyword"
+            }}),
+        }
+    }
+
+    fn elastic_properties(&self) -> Value {
+        let searchable = json!({"type": "text", "fields": {"raw": {"type": "keyword"}}});
+        match self.kind {
+            Kind::Wands => json!({
+                "title": {"type": "text"}, "description": {"type": "text"},
+                "features": {"type": "text"}, "class": searchable, "category": searchable,
+                "rating_count": {"type": "double"}, "average_rating": {"type": "double"},
+                "review_count": {"type": "double"}
+            }),
+            Kind::Esci => json!({
+                "product_id": {"type": "keyword"}, "title": {"type": "text"},
+                "description": {"type": "text"}, "bullets": {"type": "text"},
+                "brand": searchable, "color": searchable
+            }),
+        }
+    }
+
+    fn judged(&self) -> Result<Vec<Judged>> {
+        match self.kind {
+            Kind::Wands => wands_judgements(
+                &self.folder.join("query.csv"),
+                &self.folder.join("label.csv"),
+            ),
+            Kind::Esci => esci_judgements(
+                &self
+                    .folder
+                    .join("shopping_queries_dataset_examples.parquet"),
+            ),
+        }
+    }
+
+    fn products(&self, visit: &mut dyn FnMut(Product) -> Result<()>) -> Result<()> {
+        match self.kind {
+            Kind::Wands => wands_products(&self.folder.join("product.csv"), visit),
+            Kind::Esci => esci_products(
+                &self
+                    .folder
+                    .join("shopping_queries_dataset_products.parquet"),
+                visit,
+            ),
+        }
+    }
+
+    fn scenarios(&self) -> Vec<Scenario> {
+        match self.kind {
+            Kind::Wands => wands_scenarios(),
+            Kind::Esci => esci_scenarios(),
+        }
+    }
+}
+
 pub fn run(settings: &Settings) -> Result<CatalogReport> {
-    let products = read_products(&settings.dataset.join("product.csv"))?;
-    let judged = read_judgements(
-        &settings.dataset.join("query.csv"),
-        &settings.dataset.join("label.csv"),
-    )?;
-    eprintln!(
-        "WANDS: {} products, {} judged queries",
-        products.len(),
-        judged.len()
-    );
+    let dataset = Dataset::open(settings.dataset)?;
+    let judged = dataset.judged()?;
+    eprintln!("{}: {} judged queries", dataset.name(), judged.len());
     let catalog = Catalog::open(settings.db)?;
-    let loci_seconds = load_loci(&catalog, &products)?;
-    let elastic = Elastic::new(settings.elastic_url, settings.elastic_index)?;
-    let elastic_seconds = elastic.load(&products)?;
+    let elastic = Elastic::new(
+        settings.elastic_url,
+        settings.elastic_index.unwrap_or(dataset.index()),
+    )?;
+    let (documents, build) = load(&dataset, &catalog, &elastic)?;
+    eprintln!("{}: {documents} products in both engines", dataset.name());
+    let index = dataset.index();
 
     let mut quality = BTreeMap::new();
     let mut per_query = BTreeMap::<&'static str, Vec<f64>>::new();
@@ -136,10 +261,11 @@ pub fn run(settings: &Settings) -> Result<CatalogReport> {
                         limit: 10,
                         ..SearchRequest::default()
                     };
-                    let page = catalog.snapshot(INDEX)?.search(&request, &[])?;
+                    let page = catalog.snapshot(index)?.search(&request, &[])?;
                     (page.hits.into_iter().map(|d| d.id).collect(), None)
                 } else {
-                    let response = elastic.search(&text_query(&judged.query, 10))?;
+                    let response =
+                        elastic.search(&text_query(dataset.searched(), &judged.query, 10))?;
                     (hit_ids(&response)?, response["took"].as_f64())
                 };
                 let elapsed = milliseconds(started);
@@ -176,6 +302,7 @@ pub fn run(settings: &Settings) -> Result<CatalogReport> {
         let mut medians: Vec<(String, f64)> = judged
             .iter()
             .zip(&mut times)
+            .filter(|(_, times)| !times.is_empty())
             .map(|(judged, times)| (judged.query.clone(), percentile(times, 0.5)))
             .collect();
         medians.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -193,38 +320,40 @@ pub fn run(settings: &Settings) -> Result<CatalogReport> {
         .collect();
 
     let mut listings = Vec::new();
-    for scenario in scenarios() {
-        let snapshot = catalog.snapshot(INDEX)?;
+    for scenario in dataset.scenarios() {
+        let snapshot = catalog.snapshot(index)?;
         let page = snapshot.search(&scenario.loci, &[])?;
         let response = elastic.search(&scenario.elastic)?;
         let elastic_total = response["hits"]["total"]["value"]
             .as_u64()
             .context("missing Elasticsearch total")? as usize;
-        let loci_facet = page
+        let loci_facet: Vec<(String, usize)> = page
             .facets
             .get(scenario.facet)
             .map(|buckets| {
                 buckets
                     .iter()
+                    .take(COMPARED_BUCKETS)
                     .map(|b| (b.value.as_str().unwrap_or_default().to_owned(), b.count))
-                    .collect::<BTreeMap<_, _>>()
+                    .collect()
             })
             .unwrap_or_default();
-        let elastic_facet = response["aggregations"]["facet"]["buckets"]
+        let elastic_facet: Vec<(String, usize)> = response["aggregations"]["facet"]["buckets"]
             .as_array()
             .context("missing Elasticsearch facet")?
             .iter()
+            .take(COMPARED_BUCKETS)
             .map(|b| {
                 (
                     b["key"].as_str().unwrap_or_default().to_owned(),
                     b["doc_count"].as_u64().unwrap_or_default() as usize,
                 )
             })
-            .collect::<BTreeMap<_, _>>();
+            .collect();
         let (mut loci_wall, mut elastic_wall, mut took) = (Vec::new(), Vec::new(), Vec::new());
         for _ in 0..settings.rounds * 20 {
             let started = Instant::now();
-            catalog.snapshot(INDEX)?.search(&scenario.loci, &[])?;
+            catalog.snapshot(index)?.search(&scenario.loci, &[])?;
             loci_wall.push(milliseconds(started));
             let started = Instant::now();
             let response = elastic.search(&scenario.elastic)?;
@@ -243,14 +372,11 @@ pub fn run(settings: &Settings) -> Result<CatalogReport> {
     }
 
     Ok(CatalogReport {
-        dataset: "WANDS",
-        documents: products.len(),
+        dataset: dataset.name(),
+        documents,
         queries: judged.len(),
         elastic_version: elastic.version()?,
-        build: Build {
-            loci_seconds,
-            elastic_seconds,
-        },
+        build,
         quality,
         ndcg10_difference: bootstrap(&differences),
         text_latency,
@@ -259,8 +385,101 @@ pub fn run(settings: &Settings) -> Result<CatalogReport> {
     })
 }
 
+/// Load the products into whichever engine lacks them, reading the dataset once, then check
+/// both engines hold the same number.
+fn load(dataset: &Dataset, catalog: &Catalog, elastic: &Elastic) -> Result<(usize, Build)> {
+    let index = dataset.index();
+    let loci_held = if catalog.list_indexes()?.iter().any(|name| name == index) {
+        Some(documents(catalog, index)?)
+    } else {
+        None
+    };
+    let elastic_held = elastic.count()?;
+    if let (Some(loci), Some(held)) = (loci_held, elastic_held) {
+        ensure!(
+            loci == held,
+            "Loci holds {loci} products and Elasticsearch {held}; remove one to reload it"
+        );
+        return Ok((
+            loci,
+            Build {
+                loci_seconds: None,
+                elastic_seconds: None,
+            },
+        ));
+    }
+    if loci_held.is_none() {
+        catalog.create_index_with_settings(index, &dataset.loci_settings())?;
+    }
+    if elastic_held.is_none() {
+        elastic.create(&dataset.elastic_properties())?;
+    }
+    let (mut loci_time, mut elastic_time) = (Duration::ZERO, Duration::ZERO);
+    let mut read = 0;
+    let mut batch = Vec::with_capacity(BATCH);
+    let mut flush = |batch: &mut Vec<Product>| -> Result<()> {
+        if loci_held.is_none() {
+            let started = Instant::now();
+            let mutations: Vec<Mutation> = batch
+                .iter()
+                .map(|p| Mutation::Upsert {
+                    document: p.document.clone(),
+                })
+                .collect();
+            catalog.bulk(index, &mutations)?;
+            loci_time += started.elapsed();
+        }
+        if elastic_held.is_none() {
+            let started = Instant::now();
+            elastic.bulk(batch)?;
+            elastic_time += started.elapsed();
+        }
+        batch.clear();
+        Ok(())
+    };
+    dataset.products(&mut |product| {
+        batch.push(product);
+        read += 1;
+        if batch.len() == BATCH {
+            flush(&mut batch)?;
+            if read % 100_000 == 0 {
+                eprintln!("Loaded {read} products");
+            }
+        }
+        Ok(())
+    })?;
+    flush(&mut batch)?;
+    if elastic_held.is_none() {
+        let started = Instant::now();
+        elastic.finish()?;
+        elastic_time += started.elapsed();
+    }
+    let loci = documents(catalog, index)?;
+    let held = elastic.count()?.context("missing Elasticsearch index")?;
+    ensure!(
+        loci == read && held == read,
+        "read {read} products, but Loci holds {loci} and Elasticsearch {held}"
+    );
+    let seconds = |time: Duration, loaded: bool| loaded.then_some(time.as_secs_f64());
+    Ok((
+        read,
+        Build {
+            loci_seconds: seconds(loci_time, loci_held.is_none()),
+            elastic_seconds: seconds(elastic_time, elastic_held.is_none()),
+        },
+    ))
+}
+
+fn documents(catalog: &Catalog, index: &str) -> Result<usize> {
+    let everything = SearchRequest {
+        limit: 0,
+        ..SearchRequest::default()
+    };
+    Ok(catalog.snapshot(index)?.search(&everything, &[])?.total)
+}
+
 /// Products from WANDS `product.csv`: tab-separated, one product per line, with a header.
-fn read_products(path: &Path) -> Result<Vec<Product>> {
+fn wands_products(path: &Path, visit: &mut dyn FnMut(Product) -> Result<()>) -> Result<()> {
     let raw = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     let mut lines = raw.lines();
     let header = lines.next().context("empty product file")?;
@@ -270,53 +489,59 @@ fn read_products(path: &Path) -> Result<Vec<Product>> {
                 product_features\trating_count\taverage_rating\treview_count",
         "unexpected WANDS product header"
     );
-    lines
-        .map(|line| {
-            let columns: Vec<&str> = line.split('\t').collect();
-            ensure!(columns.len() == 9, "a WANDS product row needs 9 columns");
-            let id = columns[0].to_owned();
-            let mut fields = BTreeMap::new();
-            for (name, value) in [
-                ("title", columns[1]),
-                ("class", columns[2]),
-                ("category", columns[3]),
-                ("features", columns[5]),
-            ] {
-                if !value.trim().is_empty() {
-                    fields.insert(name.to_owned(), json!(value.trim()));
-                }
+    for line in lines {
+        let columns: Vec<&str> = line.split('\t').collect();
+        ensure!(columns.len() == 9, "a WANDS product row needs 9 columns");
+        let mut fields = BTreeMap::new();
+        for (name, value) in [
+            ("title", columns[1]),
+            ("class", columns[2]),
+            ("category", columns[3]),
+            ("features", columns[5]),
+        ] {
+            if !value.trim().is_empty() {
+                fields.insert(name.to_owned(), json!(value.trim()));
             }
-            for (name, value) in [
-                ("rating_count", columns[6]),
-                ("average_rating", columns[7]),
-                ("review_count", columns[8]),
-            ] {
-                if !value.trim().is_empty() {
-                    let number: f64 = value.trim().parse().context("WANDS number")?;
-                    fields.insert(name.to_owned(), json!(number));
-                }
+        }
+        for (name, value) in [
+            ("rating_count", columns[6]),
+            ("average_rating", columns[7]),
+            ("review_count", columns[8]),
+        ] {
+            if !value.trim().is_empty() {
+                let number: f64 = value.trim().parse().context("WANDS number")?;
+                fields.insert(name.to_owned(), json!(number));
             }
-            let description = columns[4].trim().to_owned();
-            let mut elastic = Value::Object(fields.clone().into_iter().collect());
-            elastic["description"] = json!(description);
-            Ok(Product {
-                document: Document {
-                    id,
-                    revision: "1".into(),
-                    text: description,
-                    fields,
-                    readers: Vec::new(),
-                    embed: false,
-                },
-                elastic,
-            })
-        })
-        .collect()
+        }
+        visit(product(columns[0], columns[4].trim(), fields, false))?;
+    }
+    Ok(())
+}
+
+/// A product for both engines: the description is Loci's document text and Elasticsearch's
+/// `description` field. ESCI products also carry their ID as a keyword to sort by.
+fn product(id: &str, description: &str, fields: BTreeMap<String, Value>, keyed: bool) -> Product {
+    let mut elastic = Value::Object(fields.clone().into_iter().collect());
+    elastic["description"] = json!(description);
+    if keyed {
+        elastic["product_id"] = json!(id);
+    }
+    Product {
+        document: Document {
+            id: id.to_owned(),
+            revision: "1".into(),
+            text: description.to_owned(),
+            fields,
+            readers: Vec::new(),
+            embed: false,
+        },
+        elastic,
+    }
 }
 
 /// Queries and their graded labels: Exact counts 1, Partial 0.5 and Irrelevant 0, the
 /// gains the WANDS authors use for nDCG.
-fn read_judgements(queries: &Path, labels: &Path) -> Result<Vec<Judged>> {
+fn wands_judgements(queries: &Path, labels: &Path) -> Result<Vec<Judged>> {
     let mut text = BTreeMap::new();
     for line in fs::read_to_string(queries)?.lines().skip(1) {
         let mut columns = line.split('\t');
@@ -348,6 +573,87 @@ fn read_judgements(queries: &Path, labels: &Path) -> Result<Vec<Judged>> {
         .collect())
 }
 
+/// The English test queries of ESCI's small version with their graded labels. Gains follow
+/// the ESCI ranking task: E (exact) 1, S (substitute) 0.1, C (complement) 0.01 and
+/// I (irrelevant) 0.
+fn esci_judgements(path: &Path) -> Result<Vec<Judged>> {
+    let mut queries = BTreeMap::<i64, Judged>::new();
+    parquet::rows(
+        path,
+        &[
+            "example_id",
+            "query",
+            "query_id",
+            "product_id",
+            "product_locale",
+            "esci_label",
+            "small_version",
+            "large_version",
+            "split",
+        ],
+        &mut |row| {
+            if row.string(4)? != Some("us")
+                || row.number(6)? != Some(1)
+                || row.string(8)? != Some("test")
+            {
+                return Ok(());
+            }
+            let gain = match row.string(5)? {
+                Some("E") => 1.0,
+                Some("S") => 0.1,
+                Some("C") => 0.01,
+                Some("I") => 0.0,
+                other => bail!("unknown ESCI label {other:?}"),
+            };
+            let query = row.string(1)?.unwrap_or_default();
+            let judged = queries
+                .entry(row.number(2)?.context("ESCI query ID")?)
+                .or_insert_with(|| Judged {
+                    query: query.trim().to_owned(),
+                    gains: HashMap::new(),
+                });
+            judged
+                .gains
+                .insert(row.string(3)?.context("ESCI product ID")?.to_owned(), gain);
+            Ok(())
+        },
+    )?;
+    Ok(queries.into_values().collect())
+}
+
+/// ESCI's English products. The title, bullet points, brand and color are fields; the
+/// description is the document text.
+fn esci_products(path: &Path, visit: &mut dyn FnMut(Product) -> Result<()>) -> Result<()> {
+    parquet::rows(
+        path,
+        &[
+            "product_id",
+            "product_title",
+            "product_description",
+            "product_bullet_point",
+            "product_brand",
+            "product_color",
+            "product_locale",
+        ],
+        &mut |row| {
+            if row.string(6)? != Some("us") {
+                return Ok(());
+            }
+            let mut fields = BTreeMap::new();
+            for (name, column) in [("title", 1), ("bullets", 3), ("brand", 4), ("color", 5)] {
+                if let Some(value) = row.string(column)?.map(str::trim)
+                    && !value.is_empty()
+                {
+                    fields.insert(name.to_owned(), json!(value));
+                }
+            }
+            let id = row.string(0)?.context("ESCI product ID")?;
+            let description = row.string(2)?.unwrap_or_default().trim();
+            visit(product(id, description, fields, true))
+        },
+    )
+}
+
 fn ndcg10(ids: &[String], gains: &HashMap<String, f64>) -> f64 {
     let discounted = |gain: f64, rank: usize| gain / ((rank + 2) as f64).log2();
     let dcg: f64 = ids
@@ -367,42 +673,9 @@ fn ndcg10(ids: &[String], gains: &HashMap<String, f64>) -> f64 {
     if best == 0.0 { 0.0 } else { dcg / best }
 }
 
-/// Load the products into a fresh Loci index unless it already holds all of them.
-fn load_loci(catalog: &Catalog, products: &[Product]) -> Result<Option<f64>> {
-    if catalog.list_indexes()?.iter().any(|name| name == INDEX) {
-        let held = catalog.snapshot(INDEX)?.documents(&[])?.len();
-        ensure!(
-            held == products.len(),
-            "the Loci index {INDEX} holds {held} products, not {}; remove the database to reload",
-            products.len()
-        );
-        return Ok(None);
-    }
-    let started = Instant::now();
-    catalog.create_index_with_settings(
-        INDEX,
-        &json!({"mappings": {
-            "title": "text", "features": "text", "class": "keyword", "category": "keyword",
-            "rating_count": "number", "average_rating": "number", "review_count": "number"
-        }}),
-    )?;
-    for chunk in products.chunks(1000) {
-        let mutations = chunk
-            .iter()
-            .map(|p| Mutation::Upsert {
-                document: p.document.clone(),
-            })
-            .collect::<Vec<_>>();
-        catalog.bulk(INDEX, &mutations)?;
-    }
-    let seconds = started.elapsed().as_secs_f64();
-    eprintln!("Loaded Loci in {seconds:.1} s");
-    Ok(Some(seconds))
-}
-
-fn text_query(text: &str, size: usize) -> Value {
+fn text_query(searched: &[&str], text: &str, size: usize) -> Value {
     json!({"size": size, "_source": false, "track_total_hits": true,
-        "query": {"multi_match": {"query": text, "type": "most_fields", "fields": SEARCHED}}})
+        "query": {"multi_match": {"query": text, "type": "most_fields", "fields": searched}}})
 }
 
 fn hit_ids(response: &Value) -> Result<Vec<String>> {
@@ -419,14 +692,23 @@ fn hit_ids(response: &Value) -> Result<Vec<String>> {
         .collect()
 }
 
-fn scenarios() -> Vec<Scenario> {
-    let terms = |facet: &str| json!({"facet": {"terms": {"field": format!("{facet}.raw"), "size": 10_000}}});
-    let sort = |field: &str| {
-        vec![Sort {
-            field: field.into(),
-            direction: crate::store::Direction::Desc,
-        }]
-    };
+fn terms(facet: &str) -> Value {
+    json!({"facet": {"terms": {"field": format!("{facet}.raw"), "size": 10_000}}})
+}
+
+fn descending(field: &str) -> Vec<Sort> {
+    vec![Sort {
+        field: field.into(),
+        direction: Direction::Desc,
+    }]
+}
+
+fn wands_scenarios() -> Vec<Scenario> {
+    let searched = Dataset {
+        kind: Kind::Wands,
+        folder: PathBuf::new(),
+    }
+    .searched();
     vec![
         Scenario {
             name: "class-by-rating",
@@ -436,7 +718,7 @@ fn scenarios() -> Vec<Scenario> {
                     field: "class".into(),
                     value: json!("Area Rugs"),
                 }),
-                sort: sort("average_rating"),
+                sort: descending("average_rating"),
                 limit: 20,
                 facets: vec!["category".into()],
                 ..SearchRequest::default()
@@ -458,7 +740,7 @@ fn scenarios() -> Vec<Scenario> {
                     lt: None,
                     lte: None,
                 }),
-                sort: sort("review_count"),
+                sort: descending("review_count"),
                 limit: 20,
                 facets: vec!["class".into()],
                 ..SearchRequest::default()
@@ -473,7 +755,7 @@ fn scenarios() -> Vec<Scenario> {
             name: "deep-page",
             description: "every product sorted by rating count, 20 from offset 5,000, class facet",
             loci: SearchRequest {
-                sort: sort("rating_count"),
+                sort: descending("rating_count"),
                 offset: 5000,
                 limit: 20,
                 facets: vec!["class".into()],
@@ -495,11 +777,76 @@ fn scenarios() -> Vec<Scenario> {
                 ..SearchRequest::default()
             },
             elastic: {
-                let mut body = text_query("wood coffee table", 20);
+                let mut body = text_query(searched, "wood coffee table", 20);
                 body["aggs"] = terms("class");
                 body
             },
             facet: "class",
+        },
+    ]
+}
+
+fn esci_scenarios() -> Vec<Scenario> {
+    let searched = Dataset {
+        kind: Kind::Esci,
+        folder: PathBuf::new(),
+    }
+    .searched();
+    let by_id = vec![Sort {
+        field: "id".into(),
+        direction: Direction::Asc,
+    }];
+    vec![
+        Scenario {
+            name: "brand-by-id",
+            description: "Amazon Basics products sorted by ID, top 20, color facet",
+            loci: SearchRequest {
+                filter: Some(Filter::Eq {
+                    field: "brand".into(),
+                    value: json!("Amazon Basics"),
+                }),
+                sort: by_id.clone(),
+                limit: 20,
+                facets: vec!["color".into()],
+                ..SearchRequest::default()
+            },
+            elastic: json!({"size": 20, "_source": false, "track_total_hits": true,
+                "query": {"bool": {"filter": [{"term": {"brand.raw": "Amazon Basics"}}]}},
+                "sort": [{"product_id": {"order": "asc"}}],
+                "aggs": terms("color")}),
+            facet: "color",
+        },
+        Scenario {
+            name: "deep-page",
+            description: "every product sorted by ID, 20 from offset 5,000, brand facet",
+            loci: SearchRequest {
+                sort: by_id,
+                offset: 5000,
+                limit: 20,
+                facets: vec!["brand".into()],
+                ..SearchRequest::default()
+            },
+            elastic: json!({"size": 20, "from": 5000, "_source": false,
+                "track_total_hits": true, "query": {"match_all": {}},
+                "sort": [{"product_id": {"order": "asc"}}],
+                "aggs": terms("brand")}),
+            facet: "brand",
+        },
+        Scenario {
+            name: "text-with-facet",
+            description: "text search \"usb c cable\", top 20, brand facet over all matches",
+            loci: SearchRequest {
+                text: "usb c cable".into(),
+                limit: 20,
+                facets: vec!["brand".into()],
+                ..SearchRequest::default()
+            },
+            elastic: {
+                let mut body = text_query(searched, "usb c cable", 20);
+                body["aggs"] = terms("brand");
+                body
+            },
+            facet: "brand",
         },
     ]
 }
@@ -560,7 +907,7 @@ impl Elastic {
             "invalid Elasticsearch index name"
         );
         let agent = Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(600)))
+            .timeout_global(Some(Duration::from_secs(1800)))
             .proxy(None)
             .http_status_as_error(false)
             .build()
@@ -591,64 +938,60 @@ impl Elastic {
         Ok(value)
     }
 
-    /// Create the index with the products unless it already holds all of them, then merge it
-    /// to one segment as the Loci comparisons do.
-    fn load(&self, products: &[Product]) -> Result<Option<f64>> {
-        let count = self
+    /// The documents the index holds, or `None` when there is no index.
+    fn count(&self) -> Result<Option<usize>> {
+        let count: Value = self
             .agent
             .get(format!("{}/_count", self.index))
             .call()?
             .body_mut()
-            .read_json::<Value>()?;
-        if let Some(held) = count["count"].as_u64() {
-            ensure!(
-                held as usize == products.len(),
-                "the Elasticsearch index holds {held} products, not {}; delete it to reload",
-                products.len()
-            );
-            return Ok(None);
-        }
-        let started = Instant::now();
-        let searchable = json!({"type": "text", "fields": {"raw": {"type": "keyword"}}});
+            .read_json()?;
+        Ok(count["count"].as_u64().map(|n| n as usize))
+    }
+
+    /// Create the index with one shard and no refresh until [`Elastic::finish`].
+    fn create(&self, properties: &Value) -> Result<()> {
         let mut response = self.agent.put(&self.index).send_json(json!({
             "settings": {"number_of_shards": 1, "number_of_replicas": 0,
                 "refresh_interval": "-1"},
-            "mappings": {"dynamic": "strict", "properties": {
-                "title": {"type": "text"}, "description": {"type": "text"},
-                "features": {"type": "text"}, "class": searchable, "category": searchable,
-                "rating_count": {"type": "double"}, "average_rating": {"type": "double"},
-                "review_count": {"type": "double"}
-            }}
+            "mappings": {"dynamic": "strict", "properties": properties}
         }))?;
         ensure!(
             response.status().is_success(),
             "create Elasticsearch index: {}",
             response.body_mut().read_to_string()?
         );
-        for chunk in products.chunks(1000) {
-            let mut body = Vec::new();
-            for product in chunk {
-                serde_json::to_writer(&mut body, &json!({"index": {"_id": product.document.id}}))?;
-                body.push(b'\n');
-                serde_json::to_writer(&mut body, &product.elastic)?;
-                body.push(b'\n');
-            }
-            let result: Value = self
-                .agent
-                .post(format!("{}/_bulk", self.index))
-                .header("Content-Type", "application/x-ndjson")
-                .send(&body[..])?
-                .body_mut()
-                .read_json()?;
-            ensure!(
-                result["errors"] == Value::Bool(false),
-                "Elasticsearch bulk failed: {}",
-                result["items"]
-                    .as_array()
-                    .and_then(|items| items.iter().find(|i| i["index"]["error"].is_object()))
-                    .unwrap_or(&Value::Null)
-            );
+        Ok(())
+    }
+
+    fn bulk(&self, products: &[Product]) -> Result<()> {
+        let mut body = Vec::new();
+        for product in products {
+            serde_json::to_writer(&mut body, &json!({"index": {"_id": product.document.id}}))?;
+            body.push(b'\n');
+            serde_json::to_writer(&mut body, &product.elastic)?;
+            body.push(b'\n');
         }
+        let result: Value = self
+            .agent
+            .post(format!("{}/_bulk", self.index))
+            .header("Content-Type", "application/x-ndjson")
+            .send(&body[..])?
+            .body_mut()
+            .read_json()?;
+        ensure!(
+            result["errors"] == Value::Bool(false),
+            "Elasticsearch bulk failed: {}",
+            result["items"]
+                .as_array()
+                .and_then(|items| items.iter().find(|i| i["index"]["error"].is_object()))
+                .unwrap_or(&Value::Null)
+        );
+        Ok(())
+    }
+
+    /// Refresh, merge to one segment as the Loci comparisons do, and turn refresh back on.
+    fn finish(&self) -> Result<()> {
         self.agent
             .post(format!("{}/_refresh", self.index))
             .send_empty()?;
@@ -661,9 +1004,7 @@ impl Elastic {
         self.agent
             .post(format!("{}/_refresh", self.index))
             .send_empty()?;
-        let seconds = started.elapsed().as_secs_f64();
-        eprintln!("Loaded Elasticsearch in {seconds:.1} s");
-        Ok(Some(seconds))
+        Ok(())
     }
 }
 

@@ -33,7 +33,7 @@ The command loads each index when it is missing, streaming the products to both 
 
 ## WANDS results
 
-Run on 2026-12-22 with Elasticsearch 8.19.25 on Windows 11 (16 CPUs). Elasticsearch ran in a Docker Desktop VM with a 4 GB heap. Loci ran in process on the host, while Elasticsearch was reached over HTTP. Elasticsearch's own `took` therefore appears beside its wall time; `took` leaves out the HTTP round trip.
+Run on 2026-12-22 at commit 1c1c716 with Elasticsearch 8.19.25 on Windows 11 (16 CPUs). Elasticsearch ran in a Docker Desktop VM with a 4 GB heap. Loci ran in process on the host, while Elasticsearch was reached over HTTP. Elasticsearch's own `took` therefore appears beside its wall time; `took` leaves out the HTTP round trip.
 
 | Relevance | Loci | Elasticsearch |
 | --- | ---: | ---: |
@@ -41,28 +41,29 @@ Run on 2026-12-22 with Elasticsearch 8.19.25 on Windows 11 (16 CPUs). Elasticsea
 | Top 10 judged Exact | 36.4% | 33.2% |
 | Top 10 with no judgement | 19.3% | 13.0% |
 
-Loci minus Elasticsearch nDCG@10 is −0.008, with a 95% paired bootstrap interval of −0.029 to +0.012: no significant difference. These figures were measured again after words with and without accents became one word; the latencies below are from before. Loci's top 10 holds more unjudged products, which count as misses, so its true figure can only be higher than measured.
+Loci minus Elasticsearch nDCG@10 is −0.008, with a 95% paired bootstrap interval of −0.029 to +0.012: no significant difference. Loci's top 10 holds more unjudged products, which count as misses, so its true figure can only be higher than measured.
 
 | Latency, p50 / p95 ms | Loci | Elasticsearch wall | Elasticsearch `took` |
 | --- | ---: | ---: | ---: |
-| Text search, top 10, 480 queries | 3.0 / 7.7 | 2.1 / 4.1 | 1 / 3 |
-| Area Rugs by rating, category facet (1,316 matches) | 22 / 25 | 2.5 / 3.1 | 0 / 1 |
-| Rating ≥ 4.5 by reviews, class facet (28,399 matches) | 21 / 22 | 8.4 / 9.2 | 3 / 4 |
-| All products by rating count, offset 5,000, class facet | 7.8 / 8.6 | 15.6 / 19.3 | 10 / 13 |
-| "wood coffee table", top 20, class facet (22,223 matches) | 22 / 25 | 8.6 / 9.2 | 4 / 5 |
+| Text search, top 10, 480 queries | 1.8 / 4.9 | 2.4 / 3.9 | 1 / 2 |
+| Area Rugs by rating, category facet (1,316 matches) | 7.2 / 8.1 | 3.2 / 5.3 | 1 / 3 |
+| Rating ≥ 4.5 by reviews, class facet (28,399 matches) | 7.7 / 8.8 | 8.1 / 11.6 | 4 / 7 |
+| All products by rating count, offset 5,000, class facet | 1.6 / 1.9 | 18.8 / 26.7 | 15 / 22 |
+| "wood coffee table", top 20, class facet (22,223 matches) | 3.8 / 4.3 | 6.1 / 7.0 | 3 / 4 |
 
-All four listings return the same totals and facet counts on both engines. Loci's text search p99 is 11 ms, against 5.2 ms for Elasticsearch.
+All four listings return the same totals and facet counts on both engines. Loci's text search p99 is 7.2 ms, against 4.8 ms for Elasticsearch.
 
-Loci matches Elasticsearch on relevance, is close on text search, and is faster on the deep page:
+Loci matches Elasticsearch on relevance and is close to it on speed. Elasticsearch's wall time includes an HTTP round trip that Loci's does not, so where the two are close, compare with `took` as well:
 
-- **Text search is 1.5 times slower at p50 and 2 times at p99.** Loci keeps scored postings: for every word, the documents holding it with the word's weighted frequency in each, updated on every write. A search reads its words' postings, scores every match from them, and reads only the page's products. Elasticsearch also skips postings blocks that cannot reach the top 10; Loci scores every match, which keeps its totals exact.
-- **Filtered listings and the text search with a facet are 2 to 9 times slower.** They counted from the field indexes rather than by a scan. The table is from before [facet counting got faster](#facet-counting).
+- **Text search is close at p50 and 1.5 times slower at p99.** Loci keeps scored postings: for every word, the documents holding it with the word's weighted frequency in each, updated on every write. A search reads its words' postings, scores every match from them, and reads only the page's products. Elasticsearch also skips postings blocks that cannot reach the top 10; Loci scores every match, which keeps its totals exact.
+- **The deep page is about 10 times faster, and the text search with a facet is on par.** Facets over many matches are counted from [columns](#facet-counting).
+- **The small filtered listing is still about twice as slow.** Loci decodes its sort field from each matching product.
 
-Building the indexes took 38 s for Loci and 8.5 s for Elasticsearch, including its merge to one segment. Without postings, Loci took 25 s on the same day, and its database was 483 MB instead of 503 MB.
+Building the indexes, in an earlier run, took 38 s for Loci and 8.5 s for Elasticsearch, including its merge to one segment. Without postings, Loci took 25 s on the same day, and its database was 483 MB instead of 503 MB.
 
 ## ESCI results
 
-Run on 2026-12-22 on the same machine and Elasticsearch, with one timed pass over the 8,956 queries. The run used commit f130c54 and indexes loaded earlier that day.
+Run on 2026-12-22 on the same machine and Elasticsearch, with one timed pass over the 8,956 queries. The run used commit 1c1c716 and indexes loaded earlier that day.
 
 | Relevance | Loci | Elasticsearch |
 | --- | ---: | ---: |
@@ -74,14 +75,14 @@ Loci minus Elasticsearch nDCG@10 is +0.039, with a 95% paired bootstrap interval
 
 | Latency, p50 / p95 ms | Loci | Elasticsearch wall | Elasticsearch `took` |
 | --- | ---: | ---: | ---: |
-| Text search, top 10, 8,956 queries | 11 / 108 | 8.3 / 61 | 7 / 60 |
-| Amazon Basics by ID, color facet (2,652 matches) | 106 / 136 | 6.8 / 9.2 | 4 / 6 |
-| All products by ID, offset 5,000, brand facet | 162 / 167 | 118 / 127 | 97 / 106 |
-| "usb c cable", top 20, brand facet | 225 / 233 | 56 / 59 | 37 / 39 |
+| Text search, top 10, 8,956 queries | 11 / 103 | 8.4 / 65 | 7 / 64 |
+| Amazon Basics by ID, color facet (2,652 matches) | 20 / 20 | 4.9 / 5.7 | 2 / 3 |
+| All products by ID, offset 5,000, brand facet | 65 / 71 | 125 / 136 | 104 / 115 |
+| "usb c cable", top 20, brand facet | 40 / 43 | 57 / 62 | 38 / 41 |
 
-Loci's text search p99 is 230 ms, against 83 ms, and its slowest query took 0.87 s, against 0.18 s.
+Loci's text search p99 is 235 ms, against 91 ms, and its slowest query took 0.57 s, against 0.21 s.
 
-An earlier run that day, before words with and without accents became one word, gave Loci 19 ms at p50, 204 ms at p95 and 486 ms at p99, and its five slowest queries took 4 to 62 s each because their accented words made it read every match. The computer was restarted between the two runs, and Elasticsearch, where nothing had changed, was faster in the second one too: 11 ms at p50 and 132 ms at p99 before, 8.3 and 83 ms after. So part of Loci's gain is the machine's. Against Elasticsearch, Loci's p50 went from 1.7 to 1.3 times slower and its p99 from 3.7 to 2.8 times. Relevance did not change.
+Two earlier runs that day used older code. The first, before words with and without accents became one word, gave Loci's text search 19 ms at p50 and 486 ms at p99, and its slowest query took 62 s. The second, before facets were counted from documents and columns, gave the three listings 106, 162 and 225 ms, against 6.8, 118 and 56 ms for Elasticsearch. Text search has not changed since the second run, and relevance not at all.
 
 "usb c cable" matches 88,149 products in Loci and 86,067 in Elasticsearch, so their brand facets differ. The two split text into words differently: Elasticsearch's `standard` analyzer follows Unicode word boundaries, while Loci splits at every character that is not a letter or digit. Which products account for the difference has not been traced.
 
@@ -89,7 +90,7 @@ Loading took 2,025 s for Loci and 194 s for Elasticsearch. Load time and size ar
 
 ### Facet counting
 
-The tables above are from before two changes to how facets are counted. First, a facet over few matches began to be counted from the matching documents, and a larger one by an in-memory check of the field index. Then keyword, boolean and integer fields got columns, which hold each document's values as small numbers by row ID, and larger facets are now counted from those. The same listings, timed in process on the same databases, median of 11, with identical pages and counts:
+How facets are counted changed twice on 2026-12-22. First, a facet over few matches began to be counted from the matching documents, and a larger one by an in-memory check of the field index. Then keyword, boolean and integer fields got columns, which hold each document's values as small numbers by row ID, and larger facets are now counted from those. The same listings, timed in process on the same databases, median of 11, with identical pages and counts:
 
 | Listing | Matches | Before | From documents | With columns |
 | --- | ---: | ---: | ---: | ---: |
@@ -105,7 +106,7 @@ The tables above are from before two changes to how facets are counted. First, a
 | WANDS, all products by rating count, offset 5,000, class facet | 42,994 | 5.3 ms | 5.3 ms | 2.2 ms |
 | WANDS, "wood coffee table", class facet | 22,223 | 14 ms | 8.4 ms | 4.5 ms |
 
-Elasticsearch was not timed again. ESCI's two columns take about 19 MB. Loading its first 50,000 products took 21.9 s with columns and 21.0 s without, and the database was 297 MB instead of 295 MB. Adding one product took 17 ms either way, and changing the color of 100 took 66 ms, against 65 ms.
+These were timed without Elasticsearch running. ESCI's two columns take about 19 MB. Loading its first 50,000 products took 21.9 s with columns and 21.0 s without, and the database was 297 MB instead of 295 MB. Adding one product took 17 ms either way, and changing the color of 100 took 66 ms, against 65 ms.
 
 ### Through the HTTP search call
 

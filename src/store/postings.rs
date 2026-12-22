@@ -8,7 +8,8 @@
 //! as a varint, as most are. Writes collect their changes per word and rewrite only the
 //! blocks they touch, so a bulk load mostly appends to each word's last block.
 use super::Document;
-use super::query::word_weights;
+use super::fields::after_prefix;
+use super::query::{Edits, word_weights};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
@@ -349,6 +350,87 @@ pub(super) fn read(db: &Connection, index: &str, term: &str) -> Result<Vec<(i64,
     Ok(entries)
 }
 
+/// Visit every word of `index` that starts with `prefix`, in order, with its documents.
+pub(super) fn starting(
+    db: &Connection,
+    index: &str,
+    prefix: &str,
+    mut visit: impl FnMut(&str, Vec<(i64, f64)>),
+) -> Result<()> {
+    let mut statement = db.prepare_cached(
+        "SELECT term, block FROM loci_postings
+         WHERE idx=?1 AND term>=?2 AND (?3 IS NULL OR term<?3) ORDER BY term, last",
+    )?;
+    let mut rows = statement.query(params![index, prefix, after_prefix(prefix)])?;
+    let mut term = String::new();
+    let mut entries = Vec::new();
+    while let Some(row) = rows.next()? {
+        let next = row.get_ref(0)?.as_str()?;
+        if next != term {
+            if !entries.is_empty() {
+                visit(&term, std::mem::take(&mut entries));
+            }
+            next.clone_into(&mut term);
+        }
+        decode_into(row.get_ref(1)?.as_blob()?, &mut entries)?;
+    }
+    if !entries.is_empty() {
+        visit(&term, entries);
+    }
+    Ok(())
+}
+
+/// The words of `index` up to `budget` edits from `query`, which is not among them, with
+/// their edits. Reads a word at a time and jumps over all that start in a way no close word
+/// does.
+pub(super) fn near(
+    db: &Connection,
+    index: &str,
+    query: &[char],
+    budget: usize,
+) -> Result<Vec<(usize, String)>> {
+    let mut statement = db.prepare_cached(
+        "SELECT term FROM loci_postings WHERE idx=?1 AND term>=?2 ORDER BY term LIMIT 1",
+    )?;
+    let mut letters = query.to_vec();
+    letters.sort_unstable();
+    let mut edits = Edits::new(query, budget);
+    let mut found = Vec::new();
+    let mut from = String::new();
+    while let Some(term) = statement
+        .query_row(params![index, from], |r| r.get::<_, String>(0))
+        .optional()?
+    {
+        let shared = term
+            .chars()
+            .zip(edits.word())
+            .take_while(|(a, b)| a == *b)
+            .count();
+        edits.keep(shared);
+        let dead = term.chars().skip(shared).find(|c| !edits.push(*c));
+        from = if let Some(letter) = dead {
+            // Letters that are not in the query do no better here than this one did.
+            let before: String = edits.word()[..edits.word().len() - 1].iter().collect();
+            match letters.iter().find(|next| **next > letter) {
+                Some(next) => format!("{before}{next}"),
+                None => match after_prefix(&before) {
+                    Some(next) => next,
+                    None => break,
+                },
+            }
+        } else {
+            if let Some(distance) = edits.distance().filter(|distance| *distance > 0) {
+                found.push((distance, term.clone()));
+            }
+            term + "\0"
+        };
+        // The letters of a dead start must be read again with the next word.
+        let kept = edits.word().len() - usize::from(dead.is_some());
+        edits.keep(kept);
+    }
+    Ok(found)
+}
+
 /// Check that the stored postings of `index` are what its documents give.
 #[cfg(test)]
 pub(super) fn verify(db: &Connection, index: &str) -> Result<()> {
@@ -390,6 +472,77 @@ pub(super) fn verify(db: &Connection, index: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every close word is found, and the walk reads few of the others.
+    #[test]
+    fn near_finds_every_word_within_the_edits() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE loci_postings (idx TEXT, term TEXT, last INTEGER, block BLOB,
+                 PRIMARY KEY(idx, term, last)) WITHOUT ROWID;",
+        )?;
+        let mut random = 0x2545_F491_4F6C_DD1Du64;
+        let mut word = |longest: u64| -> String {
+            let mut next = |n: u64| {
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                (random >> 20) % n
+            };
+            let letters = ['a', 'b', 'c', 'é', '9', '\u{10FFFF}'];
+            (0..=next(longest))
+                .map(|_| letters[next(6) as usize])
+                .collect()
+        };
+        let words: std::collections::BTreeSet<String> = (0..3_000).map(|_| word(9)).collect();
+        for word in &words {
+            db.execute("INSERT INTO loci_postings VALUES('i', ?1, 1, x'')", [word])?;
+            db.execute(
+                "INSERT INTO loci_postings VALUES('j', ?1||'z', 1, x'')",
+                [word],
+            )?;
+        }
+        let mut close = 0;
+        for budget in [1, 2] {
+            for _ in 0..200 {
+                let query: Vec<char> = word(9).chars().collect();
+                let expected: Vec<(usize, String)> = words
+                    .iter()
+                    .filter_map(|word| {
+                        let distance = distance(&query, &word.chars().collect::<Vec<_>>());
+                        (1..=budget)
+                            .contains(&distance)
+                            .then(|| (distance, word.clone()))
+                    })
+                    .collect();
+                close += expected.len();
+                assert_eq!(near(&db, "i", &query, budget)?, expected, "{query:?}");
+            }
+        }
+        assert!(close > 1_000);
+        Ok(())
+    }
+
+    /// The textbook table of edits, with swaps of neighbours.
+    fn distance(a: &[char], b: &[char]) -> usize {
+        let mut table = vec![vec![0; b.len() + 1]; a.len() + 1];
+        for i in 0..=a.len() {
+            for j in 0..=b.len() {
+                table[i][j] = if i == 0 || j == 0 {
+                    i + j
+                } else {
+                    let mut least = (table[i - 1][j] + 1)
+                        .min(table[i][j - 1] + 1)
+                        .min(table[i - 1][j - 1] + usize::from(a[i - 1] != b[j - 1]));
+                    if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                        least = least.min(table[i - 2][j - 2] + 1);
+                    }
+                    least
+                };
+            }
+        }
+        table[a.len()][b.len()]
+    }
 
     #[test]
     fn blocks_round_trip_and_changes_land_in_order() -> Result<()> {

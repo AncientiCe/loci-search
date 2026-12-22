@@ -14,12 +14,13 @@ use super::ACCESS;
 use super::fields;
 use super::postings;
 use super::query::{
-    SearchPage, SearchRequest, evidence_terms, exact_identifier, idf, offsets, saturate,
+    Asked, SearchPage, SearchRequest, closest, edits, evidence_terms, exact_identifier, idf,
+    offsets, saturate,
 };
-use super::scores::Scores;
+use super::scores::{Scores, Sum};
 use super::tally;
 use super::{Document, Snapshot};
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use rusqlite::types::Value as Sql;
 use serde_json::Value;
 use std::cmp::Ordering;
@@ -95,15 +96,64 @@ impl Matches {
 }
 
 impl Snapshot {
+    /// Every match's score when words that start like `prefix` match too, at half weight.
+    /// Their lists are read and added one at a time, in word order: a short prefix can start
+    /// a tenth of all words.
+    fn typed_scores(
+        &self,
+        matches: &Matches,
+        prefix: &str,
+        readable: Option<&tally::Members>,
+        (population, added): (usize, &[i64]),
+    ) -> Result<Scores> {
+        let ends: (Option<i64>, Option<i64>) = self.db.query_row(
+            "SELECT (SELECT min(rowid) FROM loci_documents), (SELECT max(rowid) FROM loci_documents)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let (Some(first), Some(last)) = ends else {
+            return Ok(matches.scores(population, added));
+        };
+        let mut sum = Sum::over(first, last);
+        let add = |sum: &mut Sum, list: &[(i64, f64)], scale: f64| {
+            let weight = idf(population, list.len());
+            sum.add(list, |frequency| weight * saturate(frequency * scale));
+        };
+        let mut own = matches.words.iter().zip(&matches.lists).peekable();
+        postings::starting(&self.db, &self.index, prefix, |word, mut list| {
+            while let Some((_, list)) = own.next_if(|(own, _)| own.as_str() <= word) {
+                add(&mut sum, list, 1.0);
+            }
+            if matches.words.contains(word) {
+                return;
+            }
+            if let Some(readable) = readable {
+                list.retain(|(rowid, _)| readable.contains(*rowid));
+            }
+            add(&mut sum, &list, 0.5);
+        })?;
+        for (_, list) in own {
+            add(&mut sum, list, 1.0);
+        }
+        let also: Vec<i64> = matches.identifiers.keys().chain(added).copied().collect();
+        Ok(sum.finish(&also))
+    }
+
     /// The page for a relevance-ranked text search, or `None` when it needs the scan. The
-    /// caller has ruled out fuzzy matching, prefixes and analyzed fields.
+    /// caller has ruled out analyzed fields.
     pub(super) fn ranked(
         &self,
         request: &SearchRequest,
         principals: &[String],
         settings: &Value,
-        (words, question): (&BTreeSet<String>, bool),
+        asked: Asked,
     ) -> Result<Option<SearchPage>> {
+        let Asked {
+            words,
+            prefixes,
+            fuzzy,
+            question,
+        } = asked;
         let text = request.text.trim();
         if words.is_empty()
             // The stored weights hold the index's boosts, not a request's.
@@ -159,9 +209,35 @@ impl Snapshot {
             Some(readable) => list(word, &|rowid| readable.contains(rowid)),
             None => postings::read(&self.db, &self.index, word),
         };
+        let mut lists: BTreeMap<String, Vec<(i64, f64)>> = words
+            .iter()
+            .map(|word| Ok((word.clone(), own(word)?)))
+            .collect::<Result<_>>()?;
+        if fuzzy {
+            for word in words {
+                let letters: Vec<char> = word.chars().collect();
+                let budget = edits(&letters);
+                if budget == 0 {
+                    continue;
+                }
+                let mut near = Vec::new();
+                let mut found = BTreeMap::new();
+                for (distance, word) in postings::near(&self.db, &self.index, &letters, budget)? {
+                    let list = own(&word)?;
+                    near.push((distance, list.len(), word.clone()));
+                    found.insert(word, list);
+                }
+                for word in closest(near) {
+                    if let Some(list) = found.remove(&word) {
+                        lists.insert(word, list);
+                    }
+                }
+            }
+            ensure!(lists.len() <= 512, "at most 512 expanded query terms");
+        }
         let mut matches = Matches {
-            words: words.clone(),
-            lists: words.iter().map(own).collect::<Result<_>>()?,
+            words: lists.keys().cloned().collect(),
+            lists: lists.into_values().collect(),
             identifiers: BTreeMap::new(),
         };
         // A document whose ID or SKU is the text ranks first even without a word match.
@@ -198,10 +274,16 @@ impl Snapshot {
             drop(rows);
             drop(statement);
         }
-        let mut scores = matches.scores(selection.total, &[]);
+        let score = |matches: &Matches, population: usize, added: &[i64]| match prefixes {
+            [] => Ok(matches.scores(population, added)),
+            [prefix, ..] => {
+                self.typed_scores(matches, prefix, readable.as_ref(), (population, added))
+            }
+        };
+        let mut scores = score(&matches, selection.total, &[])?;
         // A question borrows up to four long words from its best match, adds up to 24
         // documents holding them, and ranks every match again with them, as the scan does.
-        let mut asked = false;
+        let mut borrowing = false;
         if question && scores.len() > 0 {
             let best = self.top(&scores, &matches.identifiers, text, (1, false))?;
             let top = match best.first() {
@@ -214,7 +296,7 @@ impl Snapshot {
                 .into_iter()
                 .collect();
             if !extra.is_empty() {
-                asked = true;
+                borrowing = true;
                 // Every document is readable, so the extra words' postings start with the
                 // ones to borrow; otherwise the full-text index finds readable ones.
                 let mut borrowed: Vec<Vec<(i64, f64)>> = Vec::new();
@@ -289,7 +371,7 @@ impl Snapshot {
                 matches.lists = lists;
                 // A borrowed document stays a match even if postings list none of its
                 // words, as the scan keeps it.
-                scores = matches.scores(scores.len() + added.len(), &added);
+                scores = score(&matches, scores.len() + added.len(), &added)?;
             }
         }
         // Past `match_limit`, the scan keeps the first matches in ranking order and counts
@@ -320,7 +402,7 @@ impl Snapshot {
         let hits = self.by_rowid(&page)?;
         let highlights = if request.highlight {
             hits.iter()
-                .map(|doc| (doc.id.clone(), offsets(&doc.text, &matches.words, &[])))
+                .map(|doc| (doc.id.clone(), offsets(&doc.text, &matches.words, prefixes)))
                 .collect()
         } else {
             BTreeMap::new()
@@ -328,10 +410,10 @@ impl Snapshot {
         #[cfg(test)]
         ANSWERED.with(|count| {
             let [all, questions] = count.get();
-            count.set([all + 1, questions + usize::from(asked)]);
+            count.set([all + 1, questions + usize::from(borrowing)]);
         });
         #[cfg(not(test))]
-        let _ = asked;
+        let _ = borrowing;
         Ok(Some(SearchPage {
             generation: self.generation,
             total,
@@ -653,6 +735,32 @@ mod tests {
                             json!(WORDS[skip..skip + 8 + random.below(4) as usize].join(" "));
                     }
                     _ => {}
+                }
+                // A word being typed and misspelled words, alone and together.
+                if random.below(3) == 0 {
+                    request["prefix"] = json!(true);
+                    if random.below(2) == 0 {
+                        let mut text = request["text"].as_str().unwrap().trim().to_owned();
+                        for _ in 0..random.below(4) {
+                            text.pop();
+                        }
+                        request["text"] = json!(text);
+                    }
+                }
+                if random.below(3) == 0 {
+                    request["fuzzy"] = json!(true);
+                    let mut text: Vec<char> = request["text"].as_str().unwrap().chars().collect();
+                    for _ in 0..random.below(3) {
+                        let at = random.below(text.len().max(2) as u64 - 1) as usize;
+                        if at + 1 < text.len() {
+                            match random.below(3) {
+                                0 => text.swap(at, at + 1),
+                                1 => drop(text.remove(at)),
+                                _ => text.insert(at, 'e'),
+                            }
+                        }
+                    }
+                    request["text"] = json!(text.into_iter().collect::<String>());
                 }
                 let request: SearchRequest = serde_json::from_value(request)?;
                 let principals = if random.below(2) == 0 {

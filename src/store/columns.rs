@@ -5,14 +5,17 @@
 //! `loci_facet_values` numbers a field's distinct values. `loci_facet_blocks` holds, for
 //! every [`BLOCK`] row IDs in a row, pairs of a document's place in the block and the number
 //! of a value it holds: the place as a varint delta from the previous pair's, then the
-//! number as a varint. A column holds exactly the rows the field index holds for its field,
+//! number as a varint.
+//!
+//! A nested facet has one column for all its names, whose values start with the name
+//! ([`fields::Column`]): one pass over it counts every name's values. A column holds exactly the rows the field index holds for its fields,
 //! and [`super::fields::Changes`] writes both. A value no document holds any more is
 //! dropped; its number is not used again.
-use super::fields::{self, Cell};
+use super::fields::{self, Cell, Column, after_prefix};
 use super::postings::{read_varint, varint};
 use super::tally::{Counts, Matches, cell};
-use anyhow::Result;
-use rusqlite::types::Value as Sql;
+use anyhow::{Context, Result};
+use rusqlite::types::{Value as Sql, ValueRef};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -46,7 +49,16 @@ pub(super) fn initialize(db: &Connection) -> Result<()> {
         if exists {
             // Columns written before values were looked up by number have no such index.
             db.execute_batch(numbers)?;
-            return Ok(());
+            // Nor do older ones have nested columns, which a row under no index marks.
+            let nested: bool = db.query_row(
+                "SELECT count(*) FROM loci_facet_fields WHERE idx='' AND field='nested'",
+                [],
+                |r| r.get(0),
+            )?;
+            if nested {
+                return Ok(());
+            }
+            return build_all(db, true);
         }
         db.execute_batch(
             "CREATE TABLE loci_facet_fields (
@@ -62,13 +74,7 @@ pub(super) fn initialize(db: &Connection) -> Result<()> {
                  PRIMARY KEY(idx, field, block)
              ) WITHOUT ROWID;",
         )?;
-        let mut indexes = db.prepare("SELECT name, settings FROM loci_indexes")?;
-        let indexes: Vec<(String, String)> = indexes
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        for (index, settings) in indexes {
-            build(db, &index, &serde_json::from_str(&settings)?)?;
-        }
+        build_all(db, false)?;
         db.execute_batch(numbers)?;
         Ok(())
     })();
@@ -82,7 +88,23 @@ pub(super) fn initialize(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn build(db: &Connection, index: &str, settings: &Value) -> Result<()> {
+/// Build the columns of every index from its field indexes, or only the nested ones.
+fn build_all(db: &Connection, nested: bool) -> Result<()> {
+    let mut indexes = db.prepare("SELECT name, settings FROM loci_indexes")?;
+    let indexes: Vec<(String, String)> = indexes
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (index, settings) in indexes {
+        build(db, &index, &serde_json::from_str(&settings)?, nested)?;
+    }
+    db.execute(
+        "INSERT INTO loci_facet_fields(idx, field, next) VALUES('', 'nested', 1)",
+        [],
+    )?;
+    Ok(())
+}
+
+fn build(db: &Connection, index: &str, settings: &Value, nested: bool) -> Result<()> {
     for table in ["loci_field_strings", "loci_field_numbers"] {
         let mut after = db.prepare(&format!(
             "SELECT field FROM {table} WHERE idx=?1 AND field>?2 ORDER BY field LIMIT 1"
@@ -93,50 +115,73 @@ fn build(db: &Connection, index: &str, settings: &Value) -> Result<()> {
         let mut value = db.prepare(
             "INSERT INTO loci_facet_values(idx, field, value, number) VALUES(?1, ?2, ?3, ?4)",
         )?;
+        // Each nested column gathers the rows of many fields.
+        let mut gathered = BTreeMap::<String, (u64, Vec<(i64, u64)>)>::new();
         let mut field = String::new();
         while let Some(next) = after
             .query_row([index, &field], |r| r.get::<_, String>(0))
             .optional()?
         {
             field = next;
-            if !fields::has_column(settings, &field) {
+            let Some(column) = fields::column(settings, &field) else {
+                continue;
+            };
+            // A nested column's own name is also its field for an empty label.
+            let own = !column.nested();
+            if own && nested {
                 continue;
             }
-            let mut pairs = Vec::new();
+            let (number, pairs) = gathered.entry(column.name.clone()).or_default();
             let mut last: Option<Sql> = None;
-            let mut number = 0u64;
             let mut found = rows.query([index, &field])?;
             while let Some(row) = found.next()? {
                 if last
                     .as_ref()
                     .is_none_or(|last| row.get_ref(0).ok() != Some(last.into()))
                 {
-                    let new: Sql = row.get(0)?;
-                    number += 1;
-                    value.execute(params![index, field, new, number])?;
-                    last = Some(new);
+                    *number += 1;
+                    let new = column.value(&cell(row.get_ref(0)?)?);
+                    value.execute(params![index, column.name, new, *number])?;
+                    last = Some(row.get(0)?);
                 }
-                pairs.push((row.get::<_, i64>(1)?, number));
+                pairs.push((row.get::<_, i64>(1)?, *number));
             }
             drop(found);
-            pairs.sort_unstable();
-            for block in pairs.chunk_by(|a, b| a.0.div_euclid(BLOCK) == b.0.div_euclid(BLOCK)) {
-                store(
-                    db,
-                    index,
-                    &field,
-                    block[0].0.div_euclid(BLOCK),
-                    block
-                        .iter()
-                        .map(|(doc, number)| (doc.rem_euclid(BLOCK) as u64, *number)),
-                )?;
+            if own && let Some((number, pairs)) = gathered.remove(&field) {
+                finish(db, index, &field, number, pairs)?;
             }
-            db.execute(
-                "INSERT INTO loci_facet_fields(idx, field, next) VALUES(?1, ?2, ?3)",
-                params![index, field, number + 1],
-            )?;
+        }
+        for (name, (number, pairs)) in gathered {
+            finish(db, index, &name, number, pairs)?;
         }
     }
+    Ok(())
+}
+
+/// Write a built column's blocks and how many numbers its values use.
+fn finish(
+    db: &Connection,
+    index: &str,
+    name: &str,
+    number: u64,
+    mut pairs: Vec<(i64, u64)>,
+) -> Result<()> {
+    pairs.sort_unstable();
+    for block in pairs.chunk_by(|a, b| a.0.div_euclid(BLOCK) == b.0.div_euclid(BLOCK)) {
+        store(
+            db,
+            index,
+            name,
+            block[0].0.div_euclid(BLOCK),
+            block
+                .iter()
+                .map(|(doc, number)| (doc.rem_euclid(BLOCK) as u64, *number)),
+        )?;
+    }
+    db.execute(
+        "INSERT INTO loci_facet_fields(idx, field, next) VALUES(?1, ?2, ?3)",
+        params![index, name, number + 1],
+    )?;
     Ok(())
 }
 
@@ -178,9 +223,9 @@ fn read(bytes: &[u8], mut visit: impl FnMut(u64, u64)) -> Result<()> {
     Ok(())
 }
 
-/// One changed row of a field index: the field, the value, the document, and whether the
-/// document now holds the value.
-pub(super) type Change<'a> = (&'a str, &'a Cell, i64, bool);
+/// One changed row of a field index: its column, the field, the value, the document, and
+/// whether the document now holds the value.
+pub(super) type Change<'a> = (&'a Column, &'a str, &'a Cell, i64, bool);
 
 /// Bring the columns up to date with `changes`, which come in field and value order and are
 /// already applied to the field indexes. A change may repeat what a column already holds.
@@ -198,14 +243,15 @@ pub(super) fn apply<'a>(
     let mut next = BTreeMap::<&str, u64>::new();
     let mut blocks = BTreeMap::<(&str, i64), Vec<(u64, u64, bool)>>::new();
     let mut changes = changes.peekable();
-    while let Some(&(field, cell, ..)) = changes.peek() {
+    while let Some(&(column, stored, cell, ..)) = changes.peek() {
+        let field = column.name.as_str();
         let mut documents = Vec::new();
-        while let Some((_, _, doc, holds)) =
-            changes.next_if(|(other, value, ..)| *other == field && *value == cell)
+        while let Some((.., doc, holds)) =
+            changes.next_if(|(_, other, value, ..)| *other == stored && *value == cell)
         {
             documents.push((doc, holds));
         }
-        let value = cell.sql();
+        let value = column.value(cell);
         let known: Option<u64> = lookup
             .query_row(params![index, field, value], |r| r.get(0))
             .optional()?;
@@ -229,10 +275,10 @@ pub(super) fn apply<'a>(
         if documents.iter().any(|(_, holds)| !holds) {
             db.prepare_cached(&format!(
                 "DELETE FROM loci_facet_values WHERE idx=?1 AND field=?2 AND value=?3
-                 AND NOT EXISTS (SELECT 1 FROM {} WHERE idx=?1 AND field=?2 AND value=?3)",
+                 AND NOT EXISTS (SELECT 1 FROM {} WHERE idx=?1 AND field=?4 AND value=?5)",
                 cell.table()
             ))?
-            .execute(params![index, field, value])?;
+            .execute(params![index, field, value, stored, cell.sql()])?;
         }
         for (doc, holds) in documents {
             blocks
@@ -280,12 +326,23 @@ pub(super) fn numbered(db: &Connection, index: &str, field: &str) -> Result<u64>
         .unwrap_or(1))
 }
 
-/// How many of `matches`, or of all documents, hold each value of `field`, in value order.
+/// How a nested column's values are read back as the rows of its fields.
+pub(super) struct Labels<'a> {
+    /// What the stored names of the fields start with, before a name, and end with after it.
+    pub(super) around: (&'a str, &'a str),
+    /// Count the values of this name only.
+    pub(super) only: Option<&'a str>,
+    pub(super) numbers: bool,
+}
+
+/// How many of `matches`, or of all documents, hold each value of `field`, ordered by stored
+/// field name, then value.
 pub(super) fn tally(
     db: &Connection,
     index: &str,
     field: &str,
     matches: Option<&Matches>,
+    labels: Option<&Labels>,
 ) -> Result<Counts> {
     let next = numbered(db, index, field)?;
     let mut array = vec![0u32; if next <= ARRAY { next as usize } else { 0 }];
@@ -362,34 +419,57 @@ pub(super) fn tally(
         None => map.get(&number).map_or(0, |count| *count as usize),
     };
     let mut counts = Counts::new();
-    let name: Rc<str> = field.into();
+    let mut name: Rc<str> = field.into();
+    let mut label = None;
+    let mut push = |value: ValueRef, count: usize| -> Result<()> {
+        let Some(labels) = labels else {
+            counts.push((name.clone(), cell(value)?, count));
+            return Ok(());
+        };
+        let (own, cell) =
+            fields::unlabelled(value.as_str()?, labels.numbers).context("nested facet value")?;
+        // Values come grouped by name.
+        if label.as_deref() != Some(own) {
+            name = format!("{}{own}{}", labels.around.0, labels.around.1).into();
+            label = Some(own.to_owned());
+        }
+        counts.push((name.clone(), cell, count));
+        Ok(())
+    };
+    let only = labels.and_then(|labels| labels.only).map(fields::labelled);
     let found: Vec<u64> = (0u64..)
         .zip(&array)
         .filter(|(_, count)| **count > 0)
         .map(|(number, _)| number)
         .chain(map.keys().copied())
         .collect();
-    if (found.len() * VALUES_PER_LOOKUP) as u64 <= next {
+    if only.is_none() && (found.len() * VALUES_PER_LOOKUP) as u64 <= next {
         let mut value = db.prepare_cached(
             "SELECT value FROM loci_facet_values WHERE idx=?1 AND field=?2 AND number=?3",
         )?;
         for number in found {
-            let value =
-                value.query_row(params![index, field, number], |r| Ok(cell(r.get_ref(0)?)))??;
-            counts.push((name.clone(), value, count(number)));
+            value.query_row(params![index, field, number], |r| {
+                Ok(push(r.get_ref(0)?, count(number)))
+            })??;
         }
         counts.sort_unstable();
         return Ok(counts);
     }
     let mut values = db.prepare_cached(
-        "SELECT number, value FROM loci_facet_values WHERE idx=?1 AND field=?2 ORDER BY value",
+        "SELECT number, value FROM loci_facet_values WHERE idx=?1 AND field=?2
+         AND (?3 IS NULL OR (value>=?3 AND value<?4)) ORDER BY value",
     )?;
-    let mut rows = values.query([index, field])?;
+    let end = only.as_deref().and_then(after_prefix);
+    let mut rows = values.query(params![index, field, only, end])?;
     while let Some(row) = rows.next()? {
         let count = count(row.get(0)?);
         if count > 0 {
-            counts.push((name.clone(), cell(row.get_ref(1)?)?, count));
+            push(row.get_ref(1)?, count)?;
         }
+    }
+    drop(rows);
+    if labels.is_some() {
+        counts.sort_unstable();
     }
     Ok(counts)
 }
@@ -411,8 +491,9 @@ pub(super) fn verify(db: &Connection, index: &str) -> Result<()> {
         let mut rows = rows.query([index])?;
         while let Some(row) = rows.next()? {
             let field: String = row.get(0)?;
-            if fields::has_column(&settings, &field) {
-                expected.insert((field, cell(row.get_ref(1)?)?, row.get::<_, i64>(2)?));
+            if let Some(column) = fields::column(&settings, &field) {
+                let value = column.value(&cell(row.get_ref(1)?)?);
+                expected.insert((column.name, cell((&value).into())?, row.get::<_, i64>(2)?));
             }
         }
     }
@@ -486,8 +567,14 @@ mod tests {
             "stock.berlin": random.below(9) as i64 - 4,
             "sold": random.below(2) == 0,
             "title": "a text field has no column",
+            // One name starts with another, with a digit or the separator after it.
+            "attributes": (0..random.below(4)).map(|_| json!({
+                "name": (["a", "a1", "a\u{1}", "", "é"][random.below(5) as usize]),
+                "value": (["", "1", "x", "\u{1}x"][random.below(4) as usize]),
+                "rank": random.below(5) as i64 - 2,
+            })).collect::<Vec<_>>(),
         });
-        for name in ["brand", "tags", "stock.berlin", "sold"] {
+        for name in ["brand", "tags", "stock.berlin", "sold", "attributes"] {
             if random.below(3) == 0 {
                 fields.as_object_mut().unwrap().remove(name);
             }
@@ -509,14 +596,22 @@ mod tests {
         for index in ["items", "others"] {
             let snapshot = catalog.snapshot(index)?;
             verify(&snapshot.db, index)?;
-            for filter in [json!(null), json!({"op":"eq","field":"sold","value":true})] {
+            for (filter, rank) in [
+                (json!(null), "value"),
+                (json!({"op":"eq","field":"sold","value":true}), "value"),
+                (json!({"op":"eq","field":"sold","value":true}), "rank"),
+            ] {
                 let request: SearchRequest = serde_json::from_value(json!({
                     "limit": 1, "filter": filter,
                     "facets": ["brand", "tags", "stock.berlin", "sold", "title"],
+                    "nested_facets": [{"path": "attributes", "name": "name", "value": rank}],
+                    "facet_filters": {"attributes:a": {"op":"eq","field":"tags","value":"1"}},
                 }))?;
+                let fast = snapshot.search(&request, &[])?;
+                let scan = snapshot.search_by_scan(&request, &[])?;
                 assert_eq!(
-                    serde_json::to_value(snapshot.search(&request, &[])?.facets)?,
-                    serde_json::to_value(snapshot.search_by_scan(&request, &[])?.facets)?,
+                    serde_json::to_value((fast.facets, fast.nested_facets))?,
+                    serde_json::to_value((scan.facets, scan.nested_facets))?,
                 );
             }
         }
@@ -531,6 +626,8 @@ mod tests {
         let settings = json!({"mappings": {
             "brand": "keyword", "tags": "keyword[]", "stock.*": "integer", "sold": "boolean",
             "title": "text",
+            "attributes": {"type": "nested", "properties":
+                {"name": "keyword", "value": "keyword", "rank": "integer"}},
         }});
         for index in ["items", "others"] {
             catalog.create_index_with_settings(index, &settings)?;
@@ -554,6 +651,16 @@ mod tests {
                             "DROP TABLE loci_field_strings; DROP TABLE loci_field_numbers;",
                         )?;
                     }
+                    catalog = Catalog::open(&path)?;
+                    check(&catalog)?;
+                }
+                // One from before nested columns.
+                35 => {
+                    db.execute_batch(
+                        "DELETE FROM loci_facet_fields WHERE idx='' OR instr(field, char(1));
+                         DELETE FROM loci_facet_values WHERE instr(field, char(1));
+                         DELETE FROM loci_facet_blocks WHERE instr(field, char(1));",
+                    )?;
                     catalog = Catalog::open(&path)?;
                     check(&catalog)?;
                 }

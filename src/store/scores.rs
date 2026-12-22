@@ -18,6 +18,49 @@ pub(super) enum Scores {
     Sorted(Vec<(i64, f64)>),
 }
 
+/// Scores added up a list at a time, for more lists than fit in memory together.
+pub(super) struct Sum {
+    first: i64,
+    slots: Vec<f64>,
+    matches: usize,
+}
+
+impl Sum {
+    /// Room for the row IDs from `first` to `last`.
+    pub(super) fn over(first: i64, last: i64) -> Self {
+        Self {
+            first,
+            slots: vec![ABSENT; last.abs_diff(first) as usize + 1],
+            matches: 0,
+        }
+    }
+
+    pub(super) fn add(&mut self, list: &[(i64, f64)], part: impl Fn(f64) -> f64) {
+        for (rowid, weight) in list {
+            let score = part(*weight);
+            let slot = &mut self.slots[(rowid - self.first) as usize];
+            if *slot < 0.0 {
+                self.matches += 1;
+                *slot = score;
+            } else {
+                *slot += score;
+            }
+        }
+    }
+
+    /// The scores, with a score of 0 for the documents `also` that no list holds.
+    pub(super) fn finish(mut self, also: &[i64]) -> Scores {
+        for rowid in also {
+            let slot = &mut self.slots[(rowid - self.first) as usize];
+            if *slot < 0.0 {
+                self.matches += 1;
+                *slot = 0.0;
+            }
+        }
+        Scores::Array(self.first, self.slots, self.matches)
+    }
+}
+
 impl Scores {
     /// Add up `lists`, each in row ID order, after giving each entry its score with `part`.
     /// The documents `also` match too, with a score of 0 unless a list holds them.
@@ -55,28 +98,11 @@ impl Scores {
             });
             return Self::Sorted(parts);
         }
-        let mut slots = vec![ABSENT; span + 1];
-        let mut matches = 0;
+        let mut sum = Sum::over(first, last);
         for (at, list) in lists.iter().enumerate() {
-            for (rowid, weight) in list {
-                let score = part(at, *weight);
-                let slot = &mut slots[(rowid - first) as usize];
-                if *slot < 0.0 {
-                    matches += 1;
-                    *slot = score;
-                } else {
-                    *slot += score;
-                }
-            }
+            sum.add(list, |weight| part(at, weight));
         }
-        for rowid in also {
-            let slot = &mut slots[(rowid - first) as usize];
-            if *slot < 0.0 {
-                matches += 1;
-                *slot = 0.0;
-            }
-        }
-        Self::Array(first, slots, matches)
+        sum.finish(also)
     }
 
     pub(super) fn len(&self) -> usize {

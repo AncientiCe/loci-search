@@ -8,6 +8,7 @@
 //! a stored key yet differ in the original value. The walk therefore groups rows by stored
 //! key, which orders groups correctly because both conversions are monotone, and orders each
 //! group with the same comparator as the scan.
+use super::columns::Labels;
 use super::fields;
 use super::fields::FacetValues;
 use super::query::{
@@ -96,7 +97,8 @@ fn plan(request: &SearchRequest, settings: &Value) -> Result<Option<Plan>> {
     }
     let order = match request.sort.as_slice() {
         [] => Order::Id(Direction::Asc),
-        [only] if only.field == "id" => Order::Id(only.direction),
+        // IDs are unique, so later keys never decide.
+        [first, ..] if first.field == "id" => Order::Id(first.direction),
         [first, ..] => match fields::sort_table(settings, &first.field) {
             Some((name, table)) => Order::Field { name, table },
             None => return Ok(None),
@@ -128,13 +130,14 @@ fn name_of(key: &str) -> String {
 struct Walked {
     /// Row IDs of the matches that share a stored key, with the position of each group's
     /// first match; only the groups that reach into the page.
-    groups: Vec<(usize, Vec<i64>)>,
+    groups: Vec<(Sql, usize, Vec<i64>)>,
     /// How many matches the walk passed.
     seen: usize,
 }
 
-/// Up to this many matches can be read and sorted when walking the sort index takes too long.
-const SMALL: usize = 3_000;
+/// Up to this many matches can be read and sorted when walking the sort index takes too
+/// long; few in tests, so that they also reach the walks used beyond it.
+const SMALL: usize = if cfg!(test) { 100 } else { 3_000 };
 
 /// A walk is given up after this many index rows per match without filling the page. Reading
 /// a match's sort fields costs about ten times that, so a failed walk adds little.
@@ -146,6 +149,9 @@ const ROWS_PER_ID: usize = 2;
 /// A walk that filled the page may take this many times longer to finish the group of equal
 /// keys the page ends in.
 const PATIENCE: usize = 4;
+
+/// Reading a document's sort fields costs about as much as walking this many index rows.
+const ROWS_PER_DOCUMENT: usize = 64;
 
 /// The same rule as [`super::ACCESS`], with the index's default visibility resolved once
 /// instead of per row. Reader lists are stored sorted, so an empty one is exactly `[]`.
@@ -417,9 +423,11 @@ impl Snapshot {
         {
             return Ok(None);
         }
+        // The unary plus keeps SQLite from starting with the candidates, for each of which
+        // it would walk the whole field.
         let only = rows
             .candidates
-            .map_or(String::new(), |sql| format!(" AND f.doc IN ({sql})"));
+            .map_or(String::new(), |sql| format!(" AND +f.doc IN ({sql})"));
         // A document without the field is a group of its own.
         let (distinct, valued): (usize, usize) = self.db.query_row(
             &format!(
@@ -437,16 +445,23 @@ impl Snapshot {
         let mut heads = Vec::new();
         let mut seen = std::collections::HashSet::new();
         if wanted > 0 {
-            self.in_order(request, settings, order, &rows, |document| {
+            let name = name_of(&group.field);
+            let mut body = self
+                .db
+                .prepare_cached("SELECT body FROM loci_documents WHERE rowid=?1")?;
+            self.in_order(request, settings, order, &rows, |rowid| {
+                let document =
+                    body.query_row([rowid], |r| Ok(partial(r.get_ref(0)?.as_str()?, &[&name])))??;
                 let repeat = group_key(&document, &group.field).is_some_and(|k| !seen.insert(k));
                 if !repeat {
-                    heads.push(document);
+                    heads.push(rowid);
                 }
                 Ok(heads.len() < wanted)
             })?;
         }
+        let heads = self.by_rowid(&heads[request.offset.min(heads.len())..])?;
         let mut groups = Vec::new();
-        for head in heads.into_iter().skip(request.offset) {
+        for head in heads {
             let mut others = Vec::new();
             if group.size > 0
                 && let Some(value) = head.fields.get(&name_of(&group.field)).cloned()
@@ -484,14 +499,14 @@ impl Snapshot {
         Ok(Some((hits, inner, total_groups)))
     }
 
-    /// Visit the matches in sort order until `visit` returns false.
+    /// Visit the matches' row IDs in sort order until `visit` returns false.
     fn in_order(
         &self,
         request: &SearchRequest,
         settings: &Value,
         order: &Order,
         rows: &Rows,
-        mut visit: impl FnMut(Document) -> Result<bool>,
+        mut visit: impl FnMut(i64) -> Result<bool>,
     ) -> Result<()> {
         let Rows {
             candidates,
@@ -501,36 +516,39 @@ impl Snapshot {
             params,
             total,
         } = *rows;
-        let every = |documents: Vec<Document>, visit: &mut dyn FnMut(Document) -> Result<bool>| {
-            for document in documents {
-                if !visit(document)? {
+        let mut every = |rowids: Vec<i64>| {
+            for rowid in rowids {
+                if !visit(rowid)? {
                     return Ok(false);
                 }
             }
             Ok::<_, anyhow::Error>(true)
         };
+        if total <= SMALL {
+            let all = self
+                .db
+                .prepare(&format!(
+                    "SELECT d.rowid FROM loci_documents d WHERE {scope}{restrict}{access}"
+                ))?
+                .query_map(params_from_iter(params), |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<i64>>>()?;
+            let page = 0..all.len();
+            every(self.arrange(all, &request.sort, settings, page)?)?;
+            return Ok(());
+        }
         match order {
-            Order::Field { .. } if total <= SMALL => {
-                let mut all = self.bodies(
-                    &format!("SELECT d.body FROM loci_documents d WHERE {scope}{restrict}{access}"),
-                    params,
-                )?;
-                all.sort_by(|a, b| compare_hits(a, b, &request.sort, settings));
-                every(all, &mut visit)?;
-            }
             Order::Id(direction) => {
                 let direction = match direction {
                     Direction::Asc => "ASC",
                     Direction::Desc => "DESC",
                 };
-                let scope = if total <= SMALL { scope } else { "d.idx=?1" };
                 let mut statement = self.db.prepare(&format!(
-                    "SELECT d.body FROM loci_documents d WHERE {scope}{restrict}{access}
+                    "SELECT d.rowid FROM loci_documents d WHERE d.idx=?1{restrict}{access}
                      ORDER BY d.id {direction}"
                 ))?;
-                let mut bodies = statement.query(params_from_iter(params))?;
-                while let Some(row) = bodies.next()? {
-                    if !visit(serde_json::from_str(&row.get::<_, String>(0)?)?)? {
+                let mut found = statement.query(params_from_iter(params))?;
+                while let Some(row) = found.next()? {
+                    if !visit(row.get(0)?)? {
                         break;
                     }
                 }
@@ -543,7 +561,8 @@ impl Snapshot {
                 let mut params = params.to_vec();
                 params.push(Sql::Text(name.clone()));
                 let field = params.len();
-                let only = candidates.map_or(String::new(), |sql| format!(" AND f.doc IN ({sql})"));
+                let only =
+                    candidates.map_or(String::new(), |sql| format!(" AND +f.doc IN ({sql})"));
                 let mut statement = self.db.prepare(&format!(
                     "SELECT f.value, f.doc FROM {table} f
                      WHERE f.idx=?1 AND f.field=?{field}{only} AND ?2 IS NOT NULL
@@ -551,41 +570,176 @@ impl Snapshot {
                 ))?;
                 let mut keyed = statement.query(params_from_iter(&params))?;
                 let mut current: Option<(Sql, Vec<i64>)> = None;
-                let flush = |ids: Vec<i64>, visit: &mut dyn FnMut(Document) -> Result<bool>| {
-                    let mut documents = self.by_rowid(&ids)?;
-                    documents.sort_by(|a, b| compare_hits(a, b, &request.sort, settings));
-                    every(documents, visit)
-                };
                 while let Some(row) = keyed.next()? {
                     let key: Sql = row.get(0)?;
                     let doc: i64 = row.get(1)?;
                     if current.as_ref().is_some_and(|(k, _)| *k != key)
-                        && let Some((_, ids)) = current.take()
-                        && !flush(ids, &mut visit)?
+                        && let Some((key, ids)) = current.take()
                     {
-                        return Ok(());
+                        let page = 0..ids.len();
+                        if !every(self.same_key(&key, ids, &request.sort, settings, page)?)? {
+                            return Ok(());
+                        }
                     }
                     current.get_or_insert_with(|| (key, Vec::new())).1.push(doc);
                 }
-                if let Some((_, ids)) = current.take()
-                    && !flush(ids, &mut visit)?
-                {
-                    return Ok(());
-                }
                 drop(keyed);
-                let mut rest = self.bodies(
-                    &format!(
-                        "SELECT d.body FROM loci_documents d WHERE {scope}{restrict}{access}
-                         AND NOT EXISTS(SELECT 1 FROM {table} f
-                             WHERE f.idx=?1 AND f.field=?{field} AND f.doc=d.rowid)"
-                    ),
-                    &params,
-                )?;
-                rest.sort_by(|a, b| compare_hits(a, b, &request.sort, settings));
-                every(rest, &mut visit)?;
+                if let Some((key, ids)) = current {
+                    let page = 0..ids.len();
+                    if !every(self.same_key(&key, ids, &request.sort, settings, page)?)? {
+                        return Ok(());
+                    }
+                }
+                let rest = self.without(rows, name, table)?;
+                let page = 0..rest.len();
+                every(self.arrange(rest, &request.sort[1..], settings, page)?)?;
             }
         }
         Ok(())
+    }
+
+    /// The row IDs of the matches that have no row for the field `name`.
+    fn without(&self, rows: &Rows, name: &str, table: &str) -> Result<Vec<i64>> {
+        let Rows {
+            restrict,
+            scope,
+            access,
+            params,
+            ..
+        } = *rows;
+        let mut all = self.db.prepare(&format!(
+            "SELECT d.rowid FROM loci_documents d WHERE {scope}{restrict}{access}"
+        ))?;
+        let all = all
+            .query_map(params_from_iter(params), |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut holders = self.db.prepare(&format!(
+            "SELECT doc FROM {table} WHERE idx=?1 AND field=?2"
+        ))?;
+        let holders = holders
+            .query_map([&self.index, name], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let holders = Matches::new(holders).members();
+        let mut rest = Matches::new(all).rowids().to_vec();
+        rest.retain(|rowid| !holders.contains(*rowid));
+        Ok(rest)
+    }
+
+    /// Matches `page` of `rowids`, which share the stored key `key` of the first sort key.
+    fn same_key(
+        &self,
+        key: &Sql,
+        rowids: Vec<i64>,
+        sort: &[Sort],
+        settings: &Value,
+        page: Range<usize>,
+    ) -> Result<Vec<i64>> {
+        if rowids.len() == 1 {
+            return Ok(rowids);
+        }
+        if fields::tied(settings, &sort[0].field, key) {
+            self.arrange(rowids, &sort[1..], settings, page)
+        } else {
+            Ok(self.sorted(&rowids, sort, settings)?[page].to_vec())
+        }
+    }
+
+    /// Matches `page` of `rowids` in the order of `sort`. Many are ordered by walking the
+    /// sort keys' indexes, and only the equal keys that reach into the page go on to the
+    /// next key.
+    fn arrange(
+        &self,
+        rowids: Vec<i64>,
+        sort: &[Sort],
+        settings: &Value,
+        page: Range<usize>,
+    ) -> Result<Vec<i64>> {
+        if page.is_empty() {
+            return Ok(Vec::new());
+        }
+        let first = match sort {
+            [first, ..] if first.field != "id" => first,
+            _ => {
+                let mut id = self
+                    .db
+                    .prepare_cached("SELECT id FROM loci_documents WHERE rowid=?1")?;
+                let mut ids = rowids
+                    .into_iter()
+                    .map(|rowid| Ok((id.query_row([rowid], |r| r.get(0))?, rowid)))
+                    .collect::<Result<Vec<(String, i64)>>>()?;
+                ids.sort_unstable();
+                if let Some(Direction::Desc) = sort.first().map(|key| key.direction) {
+                    ids.reverse();
+                }
+                return Ok(ids[page].iter().map(|(_, rowid)| *rowid).collect());
+            }
+        };
+        let walked = fields::sort_table(settings, &first.field);
+        let documents: usize = self.db.query_row(
+            "SELECT documents FROM loci_indexes WHERE name=?1",
+            [&self.index],
+            |r| r.get(0),
+        )?;
+        let Some((name, table)) = walked.filter(|_| rowids.len() > documents / ROWS_PER_DOCUMENT)
+        else {
+            return Ok(self.sorted(&rowids, sort, settings)?[page].to_vec());
+        };
+        let direction = match first.direction {
+            Direction::Asc => "ASC",
+            Direction::Desc => "DESC",
+        };
+        let all = Matches::new(rowids);
+        let members = all.members();
+        let mut found = Vec::with_capacity(all.rowids().len());
+        let mut groups: Vec<(Option<Sql>, usize)> = Vec::new();
+        let mut statement = self.db.prepare_cached(&format!(
+            "SELECT value, doc FROM {table} WHERE idx=?1 AND field=?2 ORDER BY value {direction}"
+        ))?;
+        let mut rows = statement.query([&self.index, &name])?;
+        while let Some(row) = rows.next()? {
+            let rowid = row.get(1)?;
+            if !members.contains(rowid) {
+                continue;
+            }
+            let key = row.get_ref(0)?;
+            if groups
+                .last()
+                .is_none_or(|(last, _)| last.as_ref().is_none_or(|last| key != last.into()))
+            {
+                if found.len() >= page.end {
+                    break;
+                }
+                groups.push((Some(key.try_into()?), found.len()));
+            }
+            found.push(rowid);
+        }
+        drop(rows);
+        if found.len() < page.end {
+            // Documents without the field come last.
+            let holders = Matches::new(found.clone()).members();
+            groups.push((None, found.len()));
+            found.extend(all.rowids().iter().filter(|id| !holders.contains(**id)));
+        }
+        let ends: Vec<usize> = groups
+            .iter()
+            .skip(1)
+            .map(|(_, start)| *start)
+            .chain([found.len()])
+            .collect();
+        let mut arranged = Vec::with_capacity(page.len());
+        for ((key, start), end) in groups.into_iter().zip(ends) {
+            let within = page.start.max(start)..page.end.min(end);
+            if within.is_empty() {
+                continue;
+            }
+            let group = found[start..end].to_vec();
+            let within = within.start - start..within.end - start;
+            arranged.extend(match key {
+                Some(key) => self.same_key(&key, group, sort, settings, within)?,
+                None => self.arrange(group, &sort[1..], settings, within)?,
+            });
+        }
+        Ok(arranged)
     }
 
     /// Whether every stored value of the field at parameter `field` is an integer that its
@@ -616,7 +770,7 @@ impl Snapshot {
     ) -> Result<Option<Selection>> {
         let mut params = vec![Sql::Text(self.index.clone()), principals.clone()];
         // An `and` of nothing matches everything and lists no candidates.
-        let candidates = filter.and_then(|f| fields::candidates(f, settings, &mut params));
+        let candidates = filter.and_then(|f| fields::matching(f, settings, &mut params));
         let check = access(settings, readers);
         if candidates.is_none() && open {
             // Every document is readable, so the count kept with the index is the total.
@@ -691,7 +845,7 @@ impl Snapshot {
         }
     }
 
-    /// A nested facet counted from its pair rows, or `None` when an integer value is too large
+    /// A nested facet counted from its column, or `None` when an integer value is too large
     /// for its stored `f64` to stand for it alone.
     fn nested_facet(
         &self,
@@ -731,6 +885,14 @@ impl Snapshot {
             table,
             source: &spec.path,
             names: (&from, Some(&to)),
+            nested: Some((
+                fields::nested_column(&spec.path, &spec.name, &spec.value),
+                Labels {
+                    around: (&low, &suffix),
+                    only,
+                    numbers: table == "loci_field_numbers",
+                },
+            )),
         };
         let mut names = BTreeMap::<String, Vec<Bucket>>::new();
         for (field, cell, count) in self.tally(&facet, settings, matches)? {
@@ -772,6 +934,7 @@ impl Snapshot {
             table,
             source: &name,
             names: (&name, None),
+            nested: None,
         };
         let mut buckets = self
             .tally(&facet, settings, matches)?
@@ -803,16 +966,6 @@ impl Snapshot {
         Ok(in_order(keys, sort, settings))
     }
 
-    fn bodies(&self, sql: &str, params: &[Sql]) -> Result<Vec<Document>> {
-        let mut statement = self.db.prepare(sql)?;
-        let mut rows = statement.query(params_from_iter(params))?;
-        let mut documents = Vec::new();
-        while let Some(row) = rows.next()? {
-            documents.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
-        }
-        Ok(documents)
-    }
-
     /// Documents `page` of the matches in sort order. Few matches are read and sorted when
     /// that costs less than walking the sort index to the end of the page.
     fn page(
@@ -826,11 +979,9 @@ impl Snapshot {
     ) -> Result<Vec<Document>> {
         let Rows {
             candidates,
-            restrict,
-            scope,
-            access,
             params,
             total,
+            ..
         } = *rows;
         let limit = if total <= SMALL {
             let documents: usize = self.db.query_row(
@@ -875,7 +1026,7 @@ impl Snapshot {
             }
             Order::Field { name, table } => {
                 params.push(Sql::Text(name.clone()));
-                let only = probed.map_or(String::new(), |sql| format!(" AND f.doc IN ({sql})"));
+                let only = probed.map_or(String::new(), |sql| format!(" AND +f.doc IN ({sql})"));
                 format!(
                     "SELECT f.value, f.doc FROM {table} f
                      WHERE f.idx=?1 AND f.field=?3{only} AND ?2 IS NOT NULL
@@ -925,35 +1076,19 @@ impl Snapshot {
             return self.by_rowid(&rowids[page]);
         };
         let mut rowids = Vec::with_capacity(page.len());
-        for (first, group) in groups {
-            let group = if group.len() > 1 {
-                self.sorted(&group, &request.sort, settings)?
-            } else {
-                group
-            };
-            let from = page.start.saturating_sub(first);
-            let to = group.len().min(page.end - first);
-            rowids.extend_from_slice(&group[from..to]);
+        for (key, first, group) in groups {
+            let within = page.start.saturating_sub(first)..group.len().min(page.end - first);
+            rowids.extend(self.same_key(&key, group, &request.sort, settings, within)?);
         }
-        let mut documents = self.by_rowid(&rowids)?;
-        if let Order::Field { table, .. } = order
+        if let Order::Field { name, table } = order
             && page.end > seen
         {
             // Documents without the field come last, ordered by the remaining keys.
-            let mut rest = self.bodies(
-                &format!(
-                    "SELECT d.body FROM loci_documents d WHERE {scope}{restrict}{access}
-                     AND NOT EXISTS(SELECT 1 FROM {table} f
-                         WHERE f.idx=?1 AND f.field=?3 AND f.doc=d.rowid)"
-                ),
-                &params,
-            )?;
-            rest.sort_by(|a, b| compare_hits(a, b, &request.sort, settings));
-            let skip = page.start.saturating_sub(seen);
-            let take = page.end - seen.max(page.start);
-            documents.extend(rest.into_iter().skip(skip).take(take));
+            let rest = self.without(rows, name, table)?;
+            let within = page.start.saturating_sub(seen)..page.end - seen;
+            rowids.extend(self.arrange(rest, &request.sort[1..], settings, within)?);
         }
-        Ok(documents)
+        self.by_rowid(&rowids)
     }
 
     /// Walk the keys and row IDs `sql` lists in key order until the page, and the group of
@@ -990,7 +1125,7 @@ impl Snapshot {
                 if seen >= page.end {
                     break;
                 }
-                groups.extend(current.take().map(|(_, first, group)| (first, group)));
+                groups.extend(current.take());
                 current = Some((key.try_into()?, seen, Vec::new()));
             }
             if member && let Some((_, first, group)) = current.as_mut() {
@@ -998,8 +1133,8 @@ impl Snapshot {
                 seen = *first + group.len();
             }
         }
-        groups.extend(current.map(|(_, first, group)| (first, group)));
-        groups.retain(|(first, group)| first + group.len() > page.start);
+        groups.extend(current);
+        groups.retain(|(_, first, group)| first + group.len() > page.start);
         Ok(Some(Walked { groups, seen }))
     }
 
@@ -1068,6 +1203,7 @@ mod tests {
                 json!("1970-01-01T00:00:00.5Z"),
                 json!("1969-12-31T23:59:59.5Z"),
                 json!(86400),
+                json!("1970-01-02T00:00:00.5Z"),
             ]),
             _ => json!(random.below(2) == 0),
         }
@@ -1084,6 +1220,9 @@ mod tests {
             .as_array()
             .and_then(|a| a.first().cloned())
             .unwrap_or(sample);
+        if random.below(8) == 0 {
+            return json!({"op":"exists","field":field});
+        }
         match random.below(if depth == 0 { 5 } else { 8 }) {
             // At depth 0 a 4 is always nested: the `and` below needs a level to spend.
             4 | 7 if depth == 0 || random.below(2) == 0 => {
@@ -1138,7 +1277,8 @@ mod tests {
     /// A condition inside one `attributes` object.
     fn inner(random: &mut Random, depth: u32) -> Value {
         let property = random.pick(&["name", "value", "rank", "on"]);
-        match random.below(if depth == 0 { 3 } else { 6 }) {
+        match random.below(if depth == 0 { 4 } else { 7 }) {
+            3 => json!({"op":"exists","field":property}),
             0 => json!({"op":"eq","field":property,"value":attribute(random, property)}),
             1 => json!({"op":"prefix","field":property,"value":random.pick(&["", "r", "s"])}),
             2 => {
@@ -1150,7 +1290,7 @@ mod tests {
                 }
                 range
             }
-            3 | 4 => json!({"op":"and","filters":[
+            4 | 5 => json!({"op":"and","filters":[
                 {"op":"eq","field":"name","value":attribute(random, "name")},
                 inner(random, 0),
             ]}),

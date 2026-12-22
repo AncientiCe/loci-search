@@ -214,6 +214,7 @@
             "type": "integer"
           },
           "fuzzy": {
+            "description": "Exact search only. A word of 4 to 7 letters also matches the catalog's words one edit away, and a longer one those up to two edits away: the eight closest, most common first. A letter added, dropped, changed or swapped with its neighbour is one edit.",
             "type": "boolean"
           },
           "prefix": {

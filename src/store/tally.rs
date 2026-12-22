@@ -1,7 +1,7 @@
 //! Facet counts over a set of matches, read whichever way touches less.
 //!
-//! A field with a column is counted from it ([`columns`]). A nested facet, or one over a
-//! text field, has none: a small set of matches is then counted from its own documents,
+//! A field with a column is counted from it ([`columns`]), and so is a nested facet. A
+//! facet over a text field has none: a small set of matches is then counted from its own documents,
 //! decoding only the faceted field, and a larger one by walking every row of the field
 //! index. All give the same counts, because all hold what [`fields::stored`] makes of each
 //! document.
@@ -79,6 +79,8 @@ pub(super) struct Facet<'a> {
     /// The stored field names counted: from the first up to, not including, the second, or
     /// only the first.
     pub(super) names: (&'a str, Option<&'a str>),
+    /// The column of a nested facet, which holds those of the fields that end as it says.
+    pub(super) nested: Option<(String, columns::Labels<'a>)>,
 }
 
 /// How many documents hold each value, ordered by stored field name, then value.
@@ -93,13 +95,30 @@ impl Snapshot {
         matches: Option<&Matches>,
     ) -> Result<Counts> {
         let name = facet.names.0;
-        let column = facet.names.1.is_none() && fields::has_column(settings, name);
-        let from_column = || columns::tally(&self.db, &self.index, name, matches);
+        let column =
+            facet.nested.is_some() || facet.names.1.is_none() && fields::has_column(settings, name);
+        let from_column = || match &facet.nested {
+            Some((column, labels)) => {
+                columns::tally(&self.db, &self.index, column, matches, Some(labels))
+            }
+            None => columns::tally(&self.db, &self.index, name, matches, None),
+        };
         #[cfg(all(test, debug_assertions))]
         {
             let walked = self.tally_index(facet, matches)?;
             if column {
-                assert_eq!(from_column()?, walked);
+                let mut own = walked.clone();
+                if let Some((_, labels)) = &facet.nested {
+                    let (low, suffix) = labels.around;
+                    own.retain(|(name, ..)| {
+                        name.ends_with(suffix)
+                            // The walk also passes names that start with the wanted one.
+                            && labels
+                                .only
+                                .is_none_or(|only| **name == format!("{low}{only}{suffix}"))
+                    });
+                }
+                assert_eq!(from_column()?, own);
             }
             if let Some(matches) = matches {
                 assert_eq!(self.tally_documents(facet, settings, matches)?, walked);

@@ -118,6 +118,15 @@ fn seconds(value: &Value) -> Option<i64> {
         .map(|t| t.as_second())
 }
 
+/// The seconds of a date that falls on a whole second.
+fn whole_second(value: &Value) -> Option<i64> {
+    let whole = match value.as_str() {
+        Some(text) => text.parse::<jiff::Timestamp>().ok()?.subsec_nanosecond() == 0,
+        None => true,
+    };
+    seconds(value).filter(|_| whole)
+}
+
 /// The number a value of a mapped field is stored and looked up as.
 fn number(kind: Kind, value: &Value) -> Option<f64> {
     let number = match kind {
@@ -286,8 +295,8 @@ fn nested_rows(
 #[derive(Default)]
 pub(super) struct Changes {
     rows: BTreeMap<(String, Cell, i64), bool>,
-    /// The changed fields that have a facet column.
-    columns: BTreeSet<String>,
+    /// The changed fields that are kept in a facet column, with their columns.
+    columns: BTreeMap<String, Column>,
 }
 
 impl Changes {
@@ -305,8 +314,10 @@ impl Changes {
         let removed = old.difference(&new).map(|row| (row, false));
         let added = new.difference(&old).map(|row| (row, true));
         for ((field, cell), insert) in removed.chain(added) {
-            if !self.columns.contains(field) && has_column(settings, field) {
-                self.columns.insert(field.clone());
+            if !self.columns.contains_key(field)
+                && let Some(column) = column(settings, field)
+            {
+                self.columns.insert(field.clone(), column);
             }
             // A later write of the same document decides the row's final state.
             self.rows
@@ -324,8 +335,10 @@ impl Changes {
         let changed = self
             .rows
             .iter()
-            .filter(|((field, ..), _)| self.columns.contains(field))
-            .map(|((field, cell, rowid), insert)| (field.as_str(), cell, *rowid, *insert));
+            .filter_map(|((field, cell, rowid), insert)| {
+                let column = self.columns.get(field)?;
+                Some((column, field.as_str(), cell, *rowid, *insert))
+            });
         super::columns::apply(db, index, changed)
     }
 
@@ -350,7 +363,7 @@ fn nested(sql: String) -> String {
 }
 
 /// The smallest string greater than every string that starts with `prefix`, if any.
-fn after_prefix(prefix: &str) -> Option<String> {
+pub(super) fn after_prefix(prefix: &str) -> Option<String> {
     let mut chars: Vec<char> = prefix.chars().collect();
     while let Some(last) = chars.pop() {
         let mut next = u32::from(last) + 1;
@@ -366,15 +379,31 @@ fn after_prefix(prefix: &str) -> Option<String> {
 }
 
 /// A SQL query selecting `doc` row IDs that include every document `filter` matches, or
-/// `None` when the filter needs a field the index does not hold. Parameters are numbered
-/// from `params.len() + 1`; `?1` must be the index name.
+/// `None` when the filter needs a field the index does not hold, or matches so much that
+/// reading every document is as good. Parameters are numbered from `params.len() + 1`; `?1`
+/// must be the index name.
 pub(super) fn candidates(
     filter: &Filter,
     settings: &Value,
     params: &mut Vec<Sql>,
 ) -> Option<String> {
+    select(filter, settings, params, false)
+}
+
+/// A SQL query selecting the `doc` row IDs of exactly the documents that an [`exact`]
+/// `filter` matches, or `None` when that is every document of the index.
+pub(super) fn matching(filter: &Filter, settings: &Value, params: &mut Vec<Sql>) -> Option<String> {
+    select(filter, settings, params, true)
+}
+
+fn select(
+    filter: &Filter,
+    settings: &Value,
+    params: &mut Vec<Sql>,
+    exactly: bool,
+) -> Option<String> {
     let start = params.len();
-    let sql = lookup(filter, settings, params);
+    let sql = lookup(filter, settings, params, exactly);
     if sql.as_deref().is_none_or(|sql| sql == NONE) {
         // A branch that binds nothing keeps later parameter numbers in step.
         params.truncate(start);
@@ -384,6 +413,9 @@ pub(super) fn candidates(
 
 const NONE: &str = "SELECT doc FROM loci_field_numbers WHERE 0";
 
+/// Every document of the index, listed from its narrowest index.
+const EVERY: &str = "SELECT rowid AS doc FROM loci_documents WHERE idx=?1";
+
 fn numbers(name: &str) -> String {
     format!("SELECT doc FROM loci_field_numbers WHERE idx=?1 AND field={name}")
 }
@@ -392,7 +424,12 @@ fn strings(name: &str) -> String {
     format!("SELECT doc FROM loci_field_strings WHERE idx=?1 AND field={name}")
 }
 
-fn lookup(filter: &Filter, settings: &Value, params: &mut Vec<Sql>) -> Option<String> {
+fn lookup(
+    filter: &Filter,
+    settings: &Value,
+    params: &mut Vec<Sql>,
+    exactly: bool,
+) -> Option<String> {
     let mut bind = |value: Sql| {
         params.push(value);
         format!("?{}", params.len())
@@ -420,7 +457,16 @@ fn lookup(filter: &Filter, settings: &Value, params: &mut Vec<Sql>) -> Option<St
         }
         // Most documents carry most fields, so reading every candidate by row ID would cost
         // more than the scan it replaces.
-        Filter::Exists { .. } => None,
+        Filter::Exists { .. } if !exactly => None,
+        Filter::Exists { field } => {
+            let (name, kind) = resolve(settings, field)?;
+            let name = bind(Sql::Text(name));
+            Some(if kind == Kind::String {
+                strings(&name)
+            } else {
+                numbers(&name)
+            })
+        }
         Filter::Prefix { field, value } => {
             let (name, kind) = resolve(settings, field)?;
             if !matches!(kind, Kind::String | Kind::Date) {
@@ -469,7 +515,7 @@ fn lookup(filter: &Filter, settings: &Value, params: &mut Vec<Sql>) -> Option<St
                 };
                 // A strict bound is only safe where the stored value compares like the
                 // original: strings, and numbers next to a bound that f64 holds exactly.
-                let operator = if exact_bound(kind, bound) {
+                let operator = if exact_bound(kind, bound, matches!(strict, ">" | "<=")) {
                     strict
                 } else {
                     loose
@@ -481,15 +527,30 @@ fn lookup(filter: &Filter, settings: &Value, params: &mut Vec<Sql>) -> Option<St
         Filter::And { filters } => {
             let parts: Vec<_> = filters
                 .iter()
-                .filter_map(|f| candidates(f, settings, params))
+                .filter(|f| !(exactly && matches!(f, Filter::Not { .. })))
+                .filter_map(|f| select(f, settings, params, exactly))
                 .map(nested)
                 .collect();
-            (!parts.is_empty()).then(|| parts.join(" INTERSECT "))
+            let mut sql = (!parts.is_empty()).then(|| parts.join(" INTERSECT "));
+            if exactly {
+                // What the others match, less what each `not` leaves out.
+                for filter in filters {
+                    let Filter::Not { filter } = filter else {
+                        continue;
+                    };
+                    let Some(out) = select(filter, settings, params, true) else {
+                        return Some(NONE.into());
+                    };
+                    let from = sql.unwrap_or_else(|| EVERY.into());
+                    sql = Some(format!("{from} EXCEPT {}", nested(out)));
+                }
+            }
+            sql
         }
         Filter::Or { filters } => {
             let parts = filters
                 .iter()
-                .map(|f| candidates(f, settings, params).map(nested))
+                .map(|f| select(f, settings, params, exactly).map(nested))
                 .collect::<Option<Vec<_>>>()?;
             Some(if parts.is_empty() {
                 NONE.into()
@@ -497,15 +558,19 @@ fn lookup(filter: &Filter, settings: &Value, params: &mut Vec<Sql>) -> Option<St
                 parts.join(" UNION ")
             })
         }
-        Filter::Not { .. } => None,
+        Filter::Not { .. } if !exactly => None,
+        Filter::Not { filter } => Some(match select(filter, settings, params, true) {
+            Some(out) => format!("{EVERY} EXCEPT {}", nested(out)),
+            None => NONE.into(),
+        }),
         Filter::Nested { path, filter } => {
             if let Some((inner, settings)) = pair_lookup(settings, path, filter) {
-                return lookup(&inner, &settings, params);
+                return lookup(&inner, &settings, params, true);
             }
             // Rows of a nested property are stored under `path.property`, without the
             // object they came from, so this selects a superset: every candidate is checked.
             let (inner, settings) = nested_lookup(settings, path, filter)?;
-            lookup(&inner, &settings, params)
+            lookup(&inner, &settings, params, exactly)
         }
     }
 }
@@ -537,13 +602,17 @@ fn pair_lookup(settings: &Value, path: &str, filter: &Filter) -> Option<(Filter,
         let other_field = match other {
             Filter::Eq { field, .. }
             | Filter::Prefix { field, .. }
-            | Filter::Range { field, .. } => field,
+            | Filter::Range { field, .. }
+            | Filter::Exists { field } => field,
             _ => return None,
         };
         if other_field == field {
             return None;
         }
         let declaration = properties.get(other_field)?;
+        if matches!(other, Filter::Exists { .. }) && !single(declaration) {
+            return None;
+        }
         let name = pair_field(path, field, text, other_field);
         let rewritten = rename(other, &name);
         Some((
@@ -573,6 +642,9 @@ fn rename(filter: &Filter, name: &str) -> Filter {
             gte: gte.clone(),
             lt: lt.clone(),
             lte: lte.clone(),
+        },
+        Filter::Exists { .. } => Filter::Exists {
+            field: name.to_owned(),
         },
         other => other.clone(),
     }
@@ -633,16 +705,24 @@ fn prefixed(filter: &Filter, path: &str) -> Filter {
 /// Integers up to 2^53 are the numbers an `f64` holds exactly, with every neighbour.
 const EXACT_INTEGER: f64 = 9_007_199_254_740_992.0;
 
-/// Whether comparing stored values with `bound` gives the answer [`Filter::matches`] gives.
+/// Whether comparing stored values with `bound` gives the answer [`Filter::matches`] gives;
+/// `within` tells that the comparison separates values equal to the bound from later ones.
 /// Mappings type every value on write, so a stored number came from a JSON number, and
 /// below 2^53 its `f64` orders against `bound` as the number itself does.
-fn exact_bound(kind: Kind, bound: &Value) -> bool {
+fn exact_bound(kind: Kind, bound: &Value, within: bool) -> bool {
     match kind {
         Kind::String | Kind::Boolean => true,
         Kind::Number => bound.as_f64().is_some_and(|n| n.abs() < EXACT_INTEGER),
-        // A date has several spellings and the index keeps whole seconds.
-        Kind::Date => false,
+        // The index keeps whole seconds, cut towards 1970, so a whole second after it
+        // separates the stored values as it does the dates, but not `within` that second.
+        Kind::Date => !within && whole_second(bound).is_some_and(|second| second > 0),
     }
+}
+
+/// Whether a field holds one value, so that a document has it exactly when a row does: an
+/// empty list exists and has no row.
+fn single(declaration: &Value) -> bool {
+    mapping::kind(declaration).is_ok_and(|(_, array)| !array)
 }
 
 /// Whether [`candidates`] for `filter` holds exactly the documents it matches, so counts
@@ -654,7 +734,7 @@ pub(super) fn exact(filter: &Filter, settings: &Value) -> bool {
             match kind {
                 Kind::String | Kind::Boolean => true,
                 // A value of another type matches nothing, and the lookup selects nothing.
-                Kind::Number => !value.is_number() || exact_bound(kind, value),
+                Kind::Number => !value.is_number() || exact_bound(kind, value, true),
                 Kind::Date => false,
             }
         }),
@@ -666,12 +746,22 @@ pub(super) fn exact(filter: &Filter, settings: &Value) -> bool {
             lt,
             lte,
         } => resolve(settings, field).is_some_and(|(_, kind)| {
-            kind != Kind::Date
-                && [gt, gte, lt, lte]
-                    .into_iter()
-                    .flatten()
-                    .all(|bound| exact_bound(kind, bound) || !bound.is_number())
+            [(gt, true), (gte, false), (lt, false), (lte, true)]
+                .into_iter()
+                .filter_map(|(bound, within)| Some((bound.as_ref()?, within)))
+                .all(|(bound, within)| {
+                    // A bound of another type matches nothing.
+                    exact_bound(kind, bound, within)
+                        || match kind {
+                            Kind::Date => number(kind, bound).is_none(),
+                            _ => !bound.is_number(),
+                        }
+                })
         }),
+        Filter::Exists { field } => resolve(settings, field)
+            .and_then(|(name, _)| mapping::declaration(settings, &name))
+            .is_some_and(single),
+        Filter::Not { filter } => exact(filter, settings),
         Filter::And { filters } | Filter::Or { filters } => {
             filters.iter().all(|f| exact(f, settings))
         }
@@ -682,11 +772,13 @@ pub(super) fn exact(filter: &Filter, settings: &Value) -> bool {
             }
             matches!(
                 filter.as_ref(),
-                Filter::Eq { .. } | Filter::Prefix { .. } | Filter::Range { .. }
+                Filter::Eq { .. }
+                    | Filter::Prefix { .. }
+                    | Filter::Range { .. }
+                    | Filter::Exists { .. }
             ) && nested_lookup(settings, path, filter)
                 .is_some_and(|(inner, settings)| exact(&inner, &settings))
         }
-        Filter::Exists { .. } | Filter::Not { .. } => false,
     }
 }
 
@@ -713,6 +805,78 @@ pub(super) fn facet_table(
         (Kind::Boolean, _) => (name, "loci_field_numbers", FacetValues::Boolean),
         (Kind::Number, "integer") => (name, "loci_field_numbers", FacetValues::Integer),
         _ => return None,
+    })
+}
+
+/// The facet column that holds the rows of a stored field.
+pub(super) struct Column {
+    pub(super) name: String,
+    /// Which of a nested column's names the rows count values of.
+    label: Option<String>,
+}
+
+impl Column {
+    /// Whether the rows of many fields share the column.
+    pub(super) fn nested(&self) -> bool {
+        self.label.is_some()
+    }
+
+    /// A cell of the field as the column stores it.
+    pub(super) fn value(&self, cell: &Cell) -> Sql {
+        let Some(label) = &self.label else {
+            return cell.sql();
+        };
+        let mut value = labelled(label);
+        match cell {
+            Cell::Text(text) => value.push_str(text),
+            Cell::Number(key) => value.push_str(&format!("{key:016x}")),
+        }
+        Sql::Text(value)
+    }
+}
+
+/// How a nested column's values for the name `label` start. The length keeps a name from
+/// being taken for the start of a longer one.
+pub(super) fn labelled(label: &str) -> String {
+    format!("{}{}{label}", label.len(), mapping::PAIR)
+}
+
+/// The name and the cell that a value of a nested column stands for.
+pub(super) fn unlabelled(value: &str, numbers: bool) -> Option<(&str, Cell)> {
+    let (length, rest) = value.split_once(mapping::PAIR)?;
+    let (label, cell) = rest.split_at_checked(length.parse().ok()?)?;
+    Some((
+        label,
+        if numbers {
+            Cell::Number(u64::from_str_radix(cell, 16).ok()?)
+        } else {
+            Cell::Text(cell.to_owned())
+        },
+    ))
+}
+
+/// The name of the column with the values of property `value` per value of property `name`.
+pub(super) fn nested_column(path: &str, name: &str, value: &str) -> String {
+    let p = mapping::PAIR;
+    format!("{path}{p}{name}{p}{p}{value}")
+}
+
+/// The facet column of the stored field `field`, if it has one: its own, or for the rows of
+/// [`pair_field`] the one all names share.
+pub(super) fn column(settings: &Value, field: &str) -> Option<Column> {
+    if has_column(settings, field) {
+        return Some(Column {
+            name: field.to_owned(),
+            label: None,
+        });
+    }
+    let (path, rest) = field.split_once(mapping::PAIR)?;
+    let (name, rest) = rest.split_once(mapping::PAIR)?;
+    let (label, value) = rest.rsplit_once(mapping::PAIR)?;
+    nested_facet_table(settings, path, name, value)?;
+    Some(Column {
+        name: nested_column(path, name, value),
+        label: Some(label.to_owned()),
     })
 }
 
@@ -770,6 +934,16 @@ pub(super) fn nested_facet_table(
 
 /// The bound beyond which a stored integer may stand for more than one value.
 pub(super) const FACET_INTEGER_LIMIT: f64 = EXACT_INTEGER;
+
+/// Whether documents that share the stored sort key `key` of `field` compare equal by it:
+/// a date keeps whole seconds and a large number loses digits.
+pub(super) fn tied(settings: &Value, field: &str, key: &Sql) -> bool {
+    let Sql::Real(number) = key else {
+        return true;
+    };
+    number.abs() < EXACT_INTEGER
+        && resolve(settings, field).is_some_and(|(_, kind)| kind != Kind::Date)
+}
 
 /// The table that orders a sort on `key`, and the field name its rows carry, when every
 /// document holds at most one typed value there. A collated field is ordered by the rows of
@@ -843,6 +1017,7 @@ mod tests {
             json!(-1),
             json!("1970-01-01T00:00:00Z"),
             json!("1970-01-01T00:00:00.5Z"),
+            json!("1970-01-01T00:00:01.5Z"),
             json!("1969-12-31T23:59:59.5Z"),
             json!("2026-12-08T10:00:00+02:00"),
             json!(1_796_724_000),
@@ -1053,7 +1228,7 @@ mod tests {
                 assert_eq!(indexed, scanned, "{}", serde_json::to_string(&filter)?);
                 if super::exact(&filter, &settings) {
                     let mut params = vec![rusqlite::types::Value::Text("items".into())];
-                    if let Some(sql) = super::candidates(&filter, &settings, &mut params) {
+                    if let Some(sql) = super::matching(&filter, &settings, &mut params) {
                         let count: usize = counter.query_row(
                             &format!(
                                 "SELECT count(DISTINCT doc) FROM ({sql}) WHERE ?1 IS NOT NULL"

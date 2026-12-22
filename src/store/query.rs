@@ -557,29 +557,94 @@ pub(super) fn exact_identifier(doc: &Document, text: &str) -> bool {
             .is_some_and(|sku| sku.eq_ignore_ascii_case(text))
 }
 
-// Levenshtein with a threshold. Stop early once no edit path fits the budget.
+/// A word this long or longer may be spelled wrong, up to a length nobody types.
+const MISSPELLED: std::ops::RangeInclusive<usize> = 4..=64;
+
+/// How many edits a query word may be from a catalog word that stands in for it: none for
+/// a short word, two for a long one.
+pub(super) fn edits(word: &[char]) -> usize {
+    match word.len() {
+        length if !MISSPELLED.contains(&length) => 0,
+        length if length >= 8 => 2,
+        _ => 1,
+    }
+}
+
+/// The catalog words that stand in for one query word: of `(edits, documents, word)`, the
+/// closest, then the ones in most documents.
+pub(super) fn closest(mut words: Vec<(usize, usize, String)>) -> impl Iterator<Item = String> {
+    words.retain(|(_, documents, _)| *documents > 0);
+    words.sort_unstable_by(|a, b| {
+        (a.0, std::cmp::Reverse(a.1), &a.2).cmp(&(b.0, std::cmp::Reverse(b.1), &b.2))
+    });
+    words.into_iter().take(8).map(|(_, _, word)| word)
+}
+
+/// The edits between a query and a catalog word, read one letter of the word at a time: a
+/// letter added, dropped, changed or swapped with the next is one edit.
+pub(super) struct Edits<'a> {
+    query: &'a [char],
+    budget: usize,
+    word: Vec<char>,
+    /// After each letter of the word, the edits to every start of the query.
+    rows: Vec<Vec<usize>>,
+}
+
+impl<'a> Edits<'a> {
+    pub(super) fn new(query: &'a [char], budget: usize) -> Self {
+        Self {
+            query,
+            budget,
+            word: Vec::new(),
+            rows: vec![(0..=query.len()).collect()],
+        }
+    }
+
+    /// Forget all but the first `length` letters.
+    pub(super) fn keep(&mut self, length: usize) {
+        self.word.truncate(length);
+        self.rows.truncate(length + 1);
+    }
+
+    pub(super) fn word(&self) -> &[char] {
+        &self.word
+    }
+
+    /// Add a letter. False when no word starting with these letters is within the budget.
+    pub(super) fn push(&mut self, letter: char) -> bool {
+        let length = self.word.len() + 1;
+        let previous = &self.rows[length - 1];
+        let mut row = Vec::with_capacity(self.query.len() + 1);
+        row.push(length);
+        for (i, a) in self.query.iter().enumerate() {
+            let mut edits = (previous[i + 1] + 1)
+                .min(row[i] + 1)
+                .min(previous[i] + usize::from(*a != letter));
+            if i > 0 && length > 1 && self.query[i - 1] == letter && *a == self.word[length - 2] {
+                edits = edits.min(self.rows[length - 2][i - 1] + 1);
+            }
+            row.push(edits);
+        }
+        let least = |row: &[usize]| row.iter().min().is_some_and(|least| *least <= self.budget);
+        // The next letter may still swap with this one.
+        let alive = least(&row) || previous.iter().any(|edits| *edits < self.budget);
+        self.word.push(letter);
+        self.rows.push(row);
+        alive
+    }
+
+    /// The edits to the whole query, when within the budget.
+    pub(super) fn distance(&self) -> Option<usize> {
+        let edits = self.rows[self.word.len()][self.query.len()];
+        (edits <= self.budget).then_some(edits)
+    }
+}
+
 fn edit_distance(query: &[char], word: &str, budget: usize) -> Option<usize> {
-    let n = word.chars().count();
-    if query.len().abs_diff(n) > budget {
-        return None;
-    }
-    let mut previous: Vec<usize> = (0..=query.len()).collect();
-    let mut current = vec![0; query.len() + 1];
-    for (j, b) in word.chars().enumerate() {
-        current[0] = j + 1;
-        let mut minimum = current[0];
-        for (i, a) in query.iter().enumerate() {
-            current[i + 1] = (previous[i + 1] + 1)
-                .min(current[i] + 1)
-                .min(previous[i] + usize::from(*a != b));
-            minimum = minimum.min(current[i + 1]);
-        }
-        if minimum > budget {
-            return None;
-        }
-        std::mem::swap(&mut previous, &mut current);
-    }
-    (previous[query.len()] <= budget).then_some(previous[query.len()])
+    let mut edits = Edits::new(query, budget);
+    word.chars()
+        .all(|letter| edits.push(letter))
+        .then(|| edits.distance())?
 }
 
 fn field_values(value: &Value) -> &[Value] {
@@ -828,6 +893,15 @@ pub(super) fn saturate(weight: f64) -> f64 {
 /// What [`saturate`] approaches and never reaches.
 pub(super) const SATURATION: f64 = 2.2;
 
+/// What a text search looks for.
+pub(super) struct Asked<'a> {
+    pub(super) words: &'a BTreeSet<String>,
+    /// The word being typed, if any.
+    pub(super) prefixes: &'a [String],
+    pub(super) fuzzy: bool,
+    pub(super) question: bool,
+}
+
 /// Add the words that the index's and the request's synonyms give each query word.
 fn add_synonyms(
     words: &mut BTreeSet<String>,
@@ -1048,46 +1122,47 @@ impl Snapshot {
         let fuzzy = request.fuzzy || settings.get("fuzzy").and_then(Value::as_bool) == Some(true);
         if listing
             && !text.is_empty()
-            && !fuzzy
-            && prefixes.is_empty()
             && analyzed.is_empty()
-            && let Some(page) = self.ranked(request, principals, &settings, (&words, question))?
+            && let Some(page) = self.ranked(
+                request,
+                principals,
+                &settings,
+                Asked {
+                    words: &words,
+                    prefixes: &prefixes,
+                    fuzzy,
+                    question,
+                },
+            )?
         {
             return Ok(page);
         }
         if !words.is_empty() && fuzzy {
-            let mut vocabulary = BTreeSet::new();
-            self.visit_documents(principals, |doc| {
-                if request
-                    .filter
-                    .as_ref()
-                    .is_none_or(|f| f.matches(&doc, &settings))
-                {
-                    vocabulary.extend(super::words::words(&doc.text));
-                    for name in ["title", "sku", "name"] {
-                        if let Some(s) = doc.fields.get(name).and_then(Value::as_str) {
-                            vocabulary.extend(super::words::words(s));
-                        }
-                    }
+            let mut vocabulary = BTreeMap::<String, usize>::new();
+            self.visit_filtered(request.filter.as_ref(), &settings, principals, |doc| {
+                let mut own = BTreeSet::new();
+                visit_words(&doc, &BTreeMap::new(), |word, _| {
+                    own.insert(word);
+                });
+                for word in own {
+                    *vocabulary.entry(word).or_default() += 1;
                 }
                 Ok(())
             })?;
             for origin in words.clone() {
                 let chars: Vec<_> = origin.chars().collect();
-                if !(4..=64).contains(&chars.len()) {
+                let budget = edits(&chars);
+                if budget == 0 {
                     continue;
                 }
-                let limit = if chars.len() >= 8 { 2 } else { 1 };
-                let mut candidates = Vec::new();
-                for v in &vocabulary {
-                    if let Some(distance) = edit_distance(&chars, v, limit)
-                        && distance > 0
-                    {
-                        candidates.push((distance, v));
-                    }
-                }
-                candidates.sort_unstable();
-                words.extend(candidates.into_iter().take(8).map(|(_, v)| v.clone()));
+                let near = vocabulary
+                    .iter()
+                    .filter_map(|(word, documents)| {
+                        let distance = edit_distance(&chars, word, budget)?;
+                        (distance > 0).then(|| (distance, *documents, word.clone()))
+                    })
+                    .collect();
+                words.extend(closest(near));
             }
         }
         ensure!(words.len() <= 512, "at most 512 expanded query terms");

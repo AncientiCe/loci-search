@@ -2,6 +2,7 @@
 
 import argparse
 from collections import deque
+import contextlib
 import json
 from pathlib import Path
 import time
@@ -307,9 +308,9 @@ def measure_log_ingest(server, events=2000):
 def catalog_bytes(data):
     total = 0
     for name in ("catalog.sqlite", "catalog.sqlite-wal", "catalog.sqlite-shm"):
-        path = data / name
-        if path.exists():
-            total += path.stat().st_size
+        # SQLite deletes the last two when the server's last connection closes, at any moment.
+        with contextlib.suppress(FileNotFoundError):
+            total += (data / name).stat().st_size
     return total
 
 

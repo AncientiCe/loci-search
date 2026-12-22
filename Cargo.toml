@@ -56,3 +56,16 @@ regex = "1"
 [features]
 default = ["local-model"]
 local-model = ["dep:ort", "dep:kitoken"]
+
+# The tests spend much of their time in SQLite and JSON decoding. These build quickly when
+# optimized; optimizing this crate too would take longer to compile than it saves. Backtraces
+# keep their line numbers.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package]
+libsqlite3-sys.opt-level = 3
+memchr.opt-level = 3
+rusqlite.opt-level = 3
+serde_core.opt-level = 3
+serde_json.opt-level = 3

@@ -1021,6 +1021,11 @@ mod tests {
             assert_eq!(stored(&path)?, rebuilt(&path, &settings)?);
             let snapshot = catalog.snapshot("items")?;
             let counter = rusqlite::Connection::open(&path)?;
+            let mut documents = Vec::new();
+            snapshot.visit_documents(&[], |d| {
+                documents.push(d);
+                Ok(())
+            })?;
             for _ in 0..2000 {
                 let filter = filter(&mut random, 2);
                 let indexed: Vec<_> = snapshot
@@ -1028,13 +1033,11 @@ mod tests {
                     .into_iter()
                     .map(|d| d.id)
                     .collect();
-                let mut scanned = Vec::new();
-                snapshot.visit_documents(&[], |d| {
-                    if filter.matches(&d, &settings) {
-                        scanned.push(d.id);
-                    }
-                    Ok(())
-                })?;
+                let scanned: Vec<_> = documents
+                    .iter()
+                    .filter(|d| filter.matches(d, &settings))
+                    .map(|d| d.id.clone())
+                    .collect();
                 assert_eq!(indexed, scanned, "{}", serde_json::to_string(&filter)?);
                 if super::exact(&filter, &settings) {
                     let mut params = vec![rusqlite::types::Value::Text("items".into())];

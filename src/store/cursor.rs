@@ -184,7 +184,7 @@ impl Snapshot {
 mod tests {
     use crate::store::{Catalog, Document, Mutation, SearchPage, SearchRequest, Snapshot, undo};
     use serde_json::{Value, json};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     fn document(id: usize, revision: usize, seed: usize) -> Mutation {
         let words = ["red", "caf\u{e9}", "oak", "lamp", "desk", "sofa", "table"];
@@ -384,22 +384,25 @@ mod tests {
         let load: Vec<_> = (0..200).map(|id| document(id, 0, 0)).collect();
         catalog.bulk("shop", &load)?;
         // Each write takes long inside its transaction, as on a slow disk, so the writer
-        // holds the lock nearly all the time.
+        // holds the lock nearly all the time, and a search must not wait for its writes to
+        // pause.
         crate::store::connect(&catalog.path)?.execute_batch(
             "CREATE TRIGGER slow AFTER UPDATE OF generation ON loci_indexes
              BEGIN SELECT length(hex(randomblob(10000000))); END;",
         )?;
         let done = AtomicBool::new(false);
+        let written = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             let writer = scope.spawn(|| -> anyhow::Result<()> {
                 let mut n = 1;
                 while !done.load(Ordering::Relaxed) {
                     catalog.bulk("shop", &[document(200 + n, n, 0)])?;
+                    written.store(n, Ordering::Relaxed);
                     n += 1;
                 }
                 Ok(())
             });
-            let read = (0..5).try_for_each(|_| -> anyhow::Result<()> {
+            let read = (0..10).try_for_each(|_| -> anyhow::Result<()> {
                 // No cursor is live when each search starts, so no write saves for it yet.
                 let turn = catalog.turn()?;
                 crate::store::connect(&catalog.path)?
@@ -409,16 +412,22 @@ mod tests {
                     text: "red".into(),
                     ..Default::default()
                 };
+                let start = written.load(Ordering::Relaxed);
                 let page = catalog.search("shop", &request, &[])?;
+                let passed = written.load(Ordering::Relaxed) - start;
+                // The search takes two turns and waits for one write at each. Writes that
+                // do not take turns pass it by the dozen; the rest is room for a busy machine.
+                // An error, not a panic, so that the writer is told to stop.
+                anyhow::ensure!(passed <= 8, "{passed} writes went before a search");
                 std::thread::sleep(std::time::Duration::from_millis(5));
                 let resume = SearchRequest {
                     cursor: page.next_cursor,
                     ..Default::default()
                 };
                 let second = catalog.search("shop", &resume, &[])?;
-                assert_eq!(
-                    (second.generation, second.total),
-                    (page.generation, page.total)
+                anyhow::ensure!(
+                    (second.generation, second.total) == (page.generation, page.total),
+                    "the second page is of another result"
                 );
                 Ok(())
             });

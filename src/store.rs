@@ -2,6 +2,7 @@
 
 mod analysis;
 mod changes;
+mod collation;
 mod columns;
 mod cursor;
 mod encoded;

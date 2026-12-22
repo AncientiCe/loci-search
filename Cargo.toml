@@ -52,6 +52,8 @@ ureq = { version = "3.5", default-features = false, features = ["json", "rustls"
 postgres = { version = "0.19", features = ["with-serde_json-1"] }
 jiff = "1"
 regex = "1"
+icu_collator = "2.4"
+icu_locale_core = "2.4"
 
 [features]
 default = ["local-model"]

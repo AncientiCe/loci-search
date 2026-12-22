@@ -15,7 +15,7 @@ pub(super) fn kind(declaration: &Value) -> Result<(&str, bool)> {
         ensure!(
             object.keys().all(|k| matches!(
                 k.as_str(),
-                "type" | "array" | "properties" | "analyzer" | "search_analyzer"
+                "type" | "array" | "properties" | "analyzer" | "search_analyzer" | "collation"
             )),
             "unknown field mapping option"
         );
@@ -99,6 +99,7 @@ pub(super) fn validate_settings(settings: &Value) -> Result<()> {
         for (field, declaration) in fields {
             ensure!(!field.is_empty(), "empty mapped field");
             kind(declaration)?;
+            super::collation::validate(declaration)?;
         }
     }
     if let Some(profile) = settings.get("retrieval_profile") {

@@ -511,8 +511,14 @@ fn compare_field(left: &Document, right: &Document, sort: &Sort, settings: &Valu
         b.as_deref().filter(|x| !x.is_null()),
     ) {
         (Some(a), Some(b)) => {
-            let order =
-                compare_typed(a, b, mapped_date(settings, &sort.field)).unwrap_or_else(|| {
+            let collated = || {
+                let name = sort.field.strip_prefix("fields.").unwrap_or(&sort.field);
+                let locale = super::collation::locale(settings, name)?;
+                Some(super::collation::compare(locale, a.as_str()?, b.as_str()?))
+            };
+            let order = collated()
+                .or_else(|| compare_typed(a, b, mapped_date(settings, &sort.field)))
+                .unwrap_or_else(|| {
                     order_key(a)
                         .cmp(&order_key(b))
                         .then_with(|| a.to_string().cmp(&b.to_string()))

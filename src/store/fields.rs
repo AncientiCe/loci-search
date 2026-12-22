@@ -7,6 +7,7 @@
 //! seconds; both conversions are monotone, so a bound converted the same way never
 //! excludes a value that satisfies the exact comparison. Date strings are also stored as
 //! text, for equality with the original string and for prefixes.
+use super::collation;
 use super::mapping;
 use super::query::Filter;
 use anyhow::Result;
@@ -208,6 +209,10 @@ pub(super) fn stored(settings: &Value, field: &str, value: &Value) -> BTreeSet<(
         nested_rows(&mut rows, field, properties, value);
     } else if let Some(kind) = mapped(settings, field) {
         cells(&mut rows, field, kind, value);
+        if let (Some(locale), Some(text)) = (collation::locale(settings, field), value.as_str()) {
+            let key = collation::sort_key(locale, text);
+            rows.insert((collation::key_field(field), Cell::Text(key)));
+        }
     }
     rows
 }
@@ -714,9 +719,11 @@ pub(super) fn facet_table(
 /// Whether the values stored under the name `field` also have a facet column. Text fields
 /// have none: their values are long and mostly distinct.
 pub(super) fn has_column(settings: &Value, field: &str) -> bool {
-    mapping::declaration(settings, field)
-        .and_then(|declaration| mapping::kind(declaration).ok())
-        .is_some_and(|(kind, _)| matches!(kind, "keyword" | "boolean" | "integer"))
+    // A pattern may match the name of rows derived from a field, which no facet reads.
+    !field.contains(mapping::PAIR)
+        && mapping::declaration(settings, field)
+            .and_then(|declaration| mapping::kind(declaration).ok())
+            .is_some_and(|(kind, _)| matches!(kind, "keyword" | "boolean" | "integer"))
 }
 
 /// The facet table of `key` when every document holds at most one value there, so its
@@ -765,13 +772,18 @@ pub(super) fn nested_facet_table(
 pub(super) const FACET_INTEGER_LIMIT: f64 = EXACT_INTEGER;
 
 /// The table that orders a sort on `key`, and the field name its rows carry, when every
-/// document holds at most one typed value there. Arrays and unmapped fields return `None`.
+/// document holds at most one typed value there. A collated field is ordered by the rows of
+/// its sort keys. Arrays and unmapped fields return `None`.
 pub(super) fn sort_table(settings: &Value, key: &str) -> Option<(String, &'static str)> {
     let (name, kind) = resolve(settings, key)?;
     let (_, array) = mapping::kind(mapping::declaration(settings, &name)?).ok()?;
     if array {
         return None;
     }
+    let name = match collation::locale(settings, &name) {
+        Some(_) => collation::key_field(&name),
+        None => name,
+    };
     Some((
         name,
         if kind == Kind::String {

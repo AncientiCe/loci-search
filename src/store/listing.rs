@@ -1053,6 +1053,10 @@ mod tests {
             ]),
             "qty" | "stock.a" | "stock.b" => json!(random.below(4) as i64 - 1),
             "name" => random.pick(&[json!("a"), json!("B"), json!("ab"), json!("é"), json!("")]),
+            // Two spellings of one "é", which a collation orders alike.
+            "label.a" => {
+                random.pick(&["a", "B", "ab", "é", "e\u{301}", "E", "z", "Ö", ""].map(|s| json!(s)))
+            }
             "tags" => Value::Array(
                 (0..random.below(3))
                     .map(|_| random.pick(&[json!("x"), json!("y")]))
@@ -1069,8 +1073,8 @@ mod tests {
         }
     }
 
-    const FIELDS: [&str; 8] = [
-        "price", "qty", "name", "tags", "when", "open", "stock.a", "stock.b",
+    const FIELDS: [&str; 9] = [
+        "price", "qty", "name", "tags", "when", "open", "stock.a", "stock.b", "label.a",
     ];
 
     fn filter(random: &mut Random, depth: u32) -> Value {
@@ -1171,6 +1175,7 @@ mod tests {
         let settings = json!({"mappings":{
             "price":"number", "qty":"integer", "name":"keyword", "tags":"keyword[]",
             "when":"date", "open":"boolean", "stock.*":"integer",
+            "label.*":{"type":"keyword","collation":"de"},
             "attributes":{"type":"nested","properties":{
                 "name":"keyword","value":"keyword","rank":"integer","on":"boolean"}},
         }});
@@ -1222,7 +1227,7 @@ mod tests {
             let keys = random.below(3);
             let sort: Vec<_> = (0..keys)
                 .map(|_| {
-                    json!({"field": random.pick(&["price","qty","name","when","open","stock.a","id","tags","fields.qty","revision"]),
+                    json!({"field": random.pick(&["price","qty","name","when","open","stock.a","label.a","fields.label.a","id","tags","fields.qty","revision"]),
                            "direction": random.pick(&["asc","desc"])})
                 })
                 .collect();
@@ -1236,6 +1241,7 @@ mod tests {
                         "qty",
                         "stock.a",
                         "fields.tags",
+                        "label.a",
                         "price",
                         "when",
                     ])

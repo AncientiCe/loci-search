@@ -232,10 +232,18 @@ impl Snapshot {
                 }
             }
         }
-        let total = scores.len();
-        if total > request.match_limit.clamp(1, 100_000) {
-            return Ok(None);
+        // Past `match_limit`, the scan keeps the first matches in ranking order and counts
+        // only those, so the total, the facets and the pages do too.
+        let cap = request.match_limit.clamp(1, 100_000);
+        let exact = scores.len() <= cap;
+        if !exact && !request.facets.is_empty() {
+            let kept: HashSet<i64> = self
+                .top(&scores, &matches.identifiers, text, (cap, true))?
+                .into_iter()
+                .collect();
+            scores.retain(|rowid, _| kept.contains(rowid));
         }
+        let total = scores.len().min(cap);
         let mut facets = BTreeMap::new();
         if !request.facets.is_empty() {
             self.db.execute_batch(
@@ -264,7 +272,7 @@ impl Snapshot {
                 facets.insert(key.clone(), buckets);
             }
         }
-        let wanted = request.offset.saturating_add(request.limit);
+        let wanted = request.offset.saturating_add(request.limit).min(cap);
         let page: Vec<i64> = self
             .top(&scores, &matches.identifiers, text, (wanted, true))?
             .into_iter()
@@ -293,8 +301,8 @@ impl Snapshot {
             aggregations: BTreeMap::new(),
             highlights,
             next_cursor: None,
-            exact: true,
-            limit_reason: None,
+            exact,
+            limit_reason: (!exact).then(|| "match_limit".to_owned()),
             total_groups: None,
             inner_hits: BTreeMap::new(),
             nested_facets: BTreeMap::new(),
@@ -558,6 +566,7 @@ mod tests {
                 assert_eq!(ids(&fast), ids(&scan), "{request:?}");
                 assert_eq!(fast.total, scan.total, "{request:?}");
                 assert_eq!(fast.exact, scan.exact, "{request:?}");
+                assert_eq!(fast.limit_reason, scan.limit_reason, "{request:?}");
                 assert_eq!(
                     serde_json::to_value(&fast.facets)?,
                     serde_json::to_value(&scan.facets)?,

@@ -1,9 +1,10 @@
 //! Facet counts over a set of matches, read whichever way touches less.
 //!
-//! A small set of matches is counted from its own documents, decoding only the faceted
-//! field. A larger one is counted from the field's column ([`columns`]), or, when the facet
-//! is nested or over a text field, by walking every row of the field index. All give the
-//! same counts, because all hold what [`fields::stored`] makes of each document.
+//! A field with a column is counted from it ([`columns`]). A nested facet, or one over a
+//! text field, has none: a small set of matches is then counted from its own documents,
+//! decoding only the faceted field, and a larger one by walking every row of the field
+//! index. All give the same counts, because all hold what [`fields::stored`] makes of each
+//! document.
 use super::columns;
 use super::fields::{self, Cell};
 use super::{Document, Snapshot};
@@ -15,12 +16,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 
-/// Reading a document costs about as much as walking this many index rows, ...
+/// Reading a document costs about as much as walking this many index rows.
 const ROWS_PER_DOCUMENT: usize = 64;
-/// ... reading a column's entries for this many documents, ...
-const COLUMN_PER_DOCUMENT: usize = 600;
-/// ... or looking up this many of a column's distinct values.
-const VALUES_PER_DOCUMENT: usize = 40;
 
 /// Row IDs of matching documents, in ascending order.
 pub(super) struct Matches(Vec<i64>);
@@ -31,13 +28,17 @@ impl Matches {
         Self(rowids)
     }
 
+    pub(super) fn rowids(&self) -> &[i64] {
+        &self.0
+    }
+
     pub(super) fn members(&self) -> Members {
         let (Some(first), Some(last)) = (self.0.first(), self.0.last()) else {
             return Members::Few(HashSet::new());
         };
         let span = last.abs_diff(*first) as usize;
         // A bit per row ID, unless the matches are spread so thin that a set is smaller.
-        if span / 512 > self.0.len() {
+        if span / 8192 > self.0.len() {
             return Members::Few(self.0.iter().copied().collect());
         }
         let mut bits = vec![0u64; span / 64 + 1];
@@ -93,10 +94,7 @@ impl Snapshot {
     ) -> Result<Counts> {
         let name = facet.names.0;
         let column = facet.names.1.is_none() && fields::has_column(settings, name);
-        let from_column = || {
-            let members = matches.map(Matches::members);
-            columns::tally(&self.db, &self.index, name, members.as_ref())
-        };
+        let from_column = || columns::tally(&self.db, &self.index, name, matches);
         #[cfg(all(test, debug_assertions))]
         {
             let walked = self.tally_index(facet, matches)?;
@@ -107,27 +105,20 @@ impl Snapshot {
                 assert_eq!(self.tally_documents(facet, settings, matches)?, walked);
             }
         }
+        if column {
+            return from_column();
+        }
         if let Some(matches) = matches {
             let documents: usize = self.db.query_row(
                 "SELECT documents FROM loci_indexes WHERE name=?1",
                 [&self.index],
                 |r| r.get(0),
             )?;
-            let worth = if column {
-                let values = columns::numbered(&self.db, &self.index, name)? as usize;
-                documents / COLUMN_PER_DOCUMENT + values / VALUES_PER_DOCUMENT
-            } else {
-                documents / ROWS_PER_DOCUMENT
-            };
-            if matches.0.len() < worth {
+            if matches.0.len() < documents / ROWS_PER_DOCUMENT {
                 return self.tally_documents(facet, settings, matches);
             }
         }
-        if column {
-            from_column()
-        } else {
-            self.tally_index(facet, matches)
-        }
+        self.tally_index(facet, matches)
     }
 
     fn tally_documents(

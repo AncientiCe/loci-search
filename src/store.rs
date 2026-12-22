@@ -145,6 +145,8 @@ impl Catalog {
              );
              -- Counts readable documents of an index from the index alone.
              CREATE INDEX IF NOT EXISTS loci_documents_readers ON loci_documents(idx, readers);
+             -- Orders matches by ID without reading their documents.
+             CREATE INDEX IF NOT EXISTS loci_documents_ids ON loci_documents(rowid, id);
              CREATE TABLE IF NOT EXISTS loci_write_receipts (
                  idx TEXT NOT NULL REFERENCES loci_indexes(name),
                  key TEXT NOT NULL,

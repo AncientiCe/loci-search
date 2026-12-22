@@ -57,7 +57,7 @@ Loci matches Elasticsearch on relevance and is close to it on speed. Elasticsear
 
 - **Text search was close at p50 and 1.5 times slower at p99.** The table is from before [text scoring got faster](#text-scoring). Loci keeps scored postings: for every word, the documents holding it with the word's weighted frequency in each, updated on every write. A search reads its words' postings, scores every match from them, and reads only the page's products. Elasticsearch also skips postings blocks that cannot reach the top 10; Loci scores every match, which keeps its totals exact.
 - **The deep page is about 10 times faster, and the text search with a facet is on par.** Facets over many matches are counted from [columns](#facet-counting).
-- **The small filtered listing is still about twice as slow.** Loci decodes its sort field from each matching product.
+- **The small filtered listing was about twice as slow.** Loci decoded its sort field from each matching product. It has [got faster](#small-filtered-listings) since.
 
 Building the indexes, in an earlier run, took 38 s for Loci and 8.5 s for Elasticsearch, including its merge to one segment. Without postings, Loci took 25 s on the same day, and its database was 483 MB instead of 503 MB.
 
@@ -107,6 +107,26 @@ How facets are counted changed twice on 2026-12-22. First, a facet over few matc
 | WANDS, "wood coffee table", class facet | 22,223 | 14 ms | 8.4 ms | 4.5 ms |
 
 These were timed without Elasticsearch running. ESCI's two columns take about 19 MB. Loading its first 50,000 products took 21.9 s with columns and 21.0 s without, and the database was 297 MB instead of 295 MB. Adding one product took 17 ms either way, and changing the color of 100 took 66 ms, against 65 ms.
+
+### Small filtered listings
+
+Listings of up to a few thousand matches were timed again after two changes. A page now walks its sort index until it is full, when that is likely to be quicker than reading every match, and a facet reads only the column blocks and values its matches use. Loci was timed alone and in process, on the same databases as above: the median of 31 runs, with a new connection each time. Old and new code returned identical pages, totals and facets.
+
+| Listing, first 20 | Matches | Before | After |
+| --- | ---: | ---: | ---: |
+| ESCI, Amazon Basics by ID, color facet | 2,652 | 20 ms | 9.5 ms |
+| ESCI, Amazon Basics by ID | 2,652 | 9.0 ms | 5.1 ms |
+| ESCI, Amazon Basics by title | 2,652 | 13.4 ms | 15.8 ms |
+| ESCI, Nike by ID, color and brand facets | 6,160 | 38 ms | 14 ms |
+| ESCI, brands starting with "Ama" by ID, color facet | 9,509 | 30 ms | 13 ms |
+| ESCI, "pokemon", brand facet | 1,592 | 5.2 ms | 3.0 ms |
+| WANDS, Area Rugs by rating, category facet | 1,316 | 7.8 ms | 4.4 ms |
+| WANDS, Area Rugs by title | 1,316 | 7.5 ms | 1.7 ms |
+| WANDS, Area Rugs by rating and reviews, offset 500 | 1,316 | 6.9 ms | 7.6 ms |
+
+In the run above, Elasticsearch took 4.9 ms for the first of these and 3.2 ms for the Area Rugs facet listing, over HTTP. It was not running for this one. Amazon Basics by title got slower because its products come late in title order: the walk is given up, and every match is read after all.
+
+The two new indexes cost little to keep. Loading ESCI's first 50,000 products took 20.4 s with them and 19.8 s without (means of three runs), and the database was 299 MB instead of 297 MB. Adding one product took 17 ms either way.
 
 ### Through the HTTP search call
 

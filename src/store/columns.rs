@@ -10,7 +10,7 @@
 //! dropped; its number is not used again.
 use super::fields::{self, Cell};
 use super::postings::{read_varint, varint};
-use super::tally::{Counts, Members, cell};
+use super::tally::{Counts, Matches, cell};
 use anyhow::Result;
 use rusqlite::types::Value as Sql;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -25,6 +25,12 @@ const BLOCK: i64 = 128;
 /// Up to this many value numbers are counted in an array, and more in a map.
 const ARRAY: u64 = 1 << 22;
 
+/// Looking up a block costs about as much as reading this many in order.
+const BLOCKS_PER_LOOKUP: usize = 6;
+
+/// Looking up a value by its number costs about as much as reading this many in order.
+const VALUES_PER_LOOKUP: usize = 60;
+
 /// Create the tables, and when a catalog written before them opens, build the columns from
 /// its field indexes.
 pub(super) fn initialize(db: &Connection) -> Result<()> {
@@ -35,7 +41,11 @@ pub(super) fn initialize(db: &Connection) -> Result<()> {
             [],
             |r| r.get(0),
         )?;
+        let numbers = "CREATE INDEX IF NOT EXISTS loci_facet_numbers
+             ON loci_facet_values(idx, field, number)";
         if exists {
+            // Columns written before values were looked up by number have no such index.
+            db.execute_batch(numbers)?;
             return Ok(());
         }
         db.execute_batch(
@@ -59,6 +69,7 @@ pub(super) fn initialize(db: &Connection) -> Result<()> {
         for (index, settings) in indexes {
             build(db, &index, &serde_json::from_str(&settings)?)?;
         }
+        db.execute_batch(numbers)?;
         Ok(())
     })();
     match result {
@@ -269,45 +280,115 @@ pub(super) fn numbered(db: &Connection, index: &str, field: &str) -> Result<u64>
         .unwrap_or(1))
 }
 
-/// How many of `members`, or of all documents, hold each value of `field`, in value order.
+/// How many of `matches`, or of all documents, hold each value of `field`, in value order.
 pub(super) fn tally(
     db: &Connection,
     index: &str,
     field: &str,
-    members: Option<&Members>,
+    matches: Option<&Matches>,
 ) -> Result<Counts> {
     let next = numbered(db, index, field)?;
     let mut array = vec![0u32; if next <= ARRAY { next as usize } else { 0 }];
     let mut map = HashMap::<u64, u32>::new();
-    let mut blocks = db.prepare_cached(
-        "SELECT block, pairs FROM loci_facet_blocks WHERE idx=?1 AND field=?2 ORDER BY block",
-    )?;
-    let mut rows = blocks.query([index, field])?;
-    while let Some(row) = rows.next()? {
-        let first = row.get::<_, i64>(0)? * BLOCK;
-        read(row.get_ref(1)?.as_blob()?, |place, number| {
-            if members.is_none_or(|members| members.contains(first + place as i64)) {
-                match array.get_mut(number as usize) {
-                    Some(count) => *count += 1,
-                    None => *map.entry(number).or_default() += 1,
-                }
+    let mut count = |number: u64| match array.get_mut(number as usize) {
+        Some(count) => *count += 1,
+        None => *map.entry(number).or_default() += 1,
+    };
+    // The blocks that hold matches, each with a bit for every place that does.
+    let wanted = matches.map(|matches| {
+        let mut wanted = Vec::<(i64, u128)>::new();
+        for rowid in matches.rowids() {
+            let (block, bit) = (rowid.div_euclid(BLOCK), 1 << rowid.rem_euclid(BLOCK));
+            match wanted.last_mut() {
+                Some((last, bits)) if *last == block => *bits |= bit,
+                _ => wanted.push((block, bit)),
             }
-        })?;
+        }
+        wanted
+    });
+    let few = wanted.as_ref().filter(|wanted| {
+        let span = match (wanted.first(), wanted.last()) {
+            (Some((first, _)), Some((last, _))) => last.abs_diff(*first) as usize + 1,
+            _ => return true,
+        };
+        wanted.len() * BLOCKS_PER_LOOKUP < span
+    });
+    if let Some(wanted) = few {
+        let mut lookup = db.prepare_cached(
+            "SELECT pairs FROM loci_facet_blocks WHERE idx=?1 AND field=?2 AND block=?3",
+        )?;
+        for (block, bits) in wanted {
+            let mut rows = lookup.query(params![index, field, block])?;
+            if let Some(row) = rows.next()? {
+                read(row.get_ref(0)?.as_blob()?, |place, number| {
+                    if bits >> place & 1 == 1 {
+                        count(number);
+                    }
+                })?;
+            }
+        }
+    } else {
+        let mut wanted = wanted.as_ref().map(|wanted| wanted.iter().peekable());
+        let mut blocks = db.prepare_cached(
+            "SELECT block, pairs FROM loci_facet_blocks WHERE idx=?1 AND field=?2 ORDER BY block",
+        )?;
+        let mut rows = blocks.query([index, field])?;
+        while let Some(row) = rows.next()? {
+            let block: i64 = row.get(0)?;
+            let bits = match &mut wanted {
+                None => u128::MAX,
+                Some(wanted) => {
+                    while wanted.next_if(|(other, _)| *other < block).is_some() {}
+                    match wanted.next_if(|(other, _)| *other == block) {
+                        Some((_, bits)) => *bits,
+                        None => continue,
+                    }
+                }
+            };
+            let pairs = row.get_ref(1)?.as_blob()?;
+            if bits == u128::MAX {
+                read(pairs, |_, number| count(number))?;
+            } else {
+                read(pairs, |place, number| {
+                    if bits >> place & 1 == 1 {
+                        count(number);
+                    }
+                })?;
+            }
+        }
     }
+    let count = |number: u64| match array.get(number as usize) {
+        Some(count) => *count as usize,
+        None => map.get(&number).map_or(0, |count| *count as usize),
+    };
     let mut counts = Counts::new();
     let name: Rc<str> = field.into();
+    let found: Vec<u64> = (0u64..)
+        .zip(&array)
+        .filter(|(_, count)| **count > 0)
+        .map(|(number, _)| number)
+        .chain(map.keys().copied())
+        .collect();
+    if (found.len() * VALUES_PER_LOOKUP) as u64 <= next {
+        let mut value = db.prepare_cached(
+            "SELECT value FROM loci_facet_values WHERE idx=?1 AND field=?2 AND number=?3",
+        )?;
+        for number in found {
+            let value =
+                value.query_row(params![index, field, number], |r| Ok(cell(r.get_ref(0)?)))??;
+            counts.push((name.clone(), value, count(number)));
+        }
+        counts.sort_unstable();
+        return Ok(counts);
+    }
     let mut values = db.prepare_cached(
         "SELECT number, value FROM loci_facet_values WHERE idx=?1 AND field=?2 ORDER BY value",
     )?;
     let mut rows = values.query([index, field])?;
     while let Some(row) = rows.next()? {
-        let number: u64 = row.get(0)?;
-        let count = match array.get(number as usize) {
-            Some(count) => *count,
-            None => map.get(&number).copied().unwrap_or(0),
-        };
+        let count = count(row.get(0)?);
         if count > 0 {
-            counts.push((name.clone(), cell(row.get_ref(1)?)?, count as usize));
+            counts.push((name.clone(), cell(row.get_ref(1)?)?, count));
         }
     }
     Ok(counts)

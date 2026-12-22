@@ -12,6 +12,7 @@ mod ranked;
 pub use encoded::{EncodedPassage, PreparedDocument};
 mod mapping;
 mod stream;
+mod tally;
 mod turn;
 mod undo;
 mod words;

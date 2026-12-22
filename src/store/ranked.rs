@@ -16,6 +16,7 @@ use super::postings;
 use super::query::{
     SearchPage, SearchRequest, evidence_terms, exact_identifier, idf, offsets, saturate,
 };
+use super::tally;
 use super::{Document, Snapshot};
 use anyhow::Result;
 use rusqlite::types::Value as Sql;
@@ -226,36 +227,14 @@ impl Snapshot {
         let cap = request.match_limit.clamp(1, 100_000);
         let exact = scores.len() <= cap;
         if !exact && !request.facets.is_empty() {
-            let kept: HashSet<i64> = self
-                .top(&scores, &matches.identifiers, text, (cap, true))?
-                .into_iter()
-                .collect();
-            scores.retain(|rowid, _| kept.contains(rowid));
+            self.keep(&mut scores, &matches.identifiers, text, cap)?;
         }
         let total = scores.len().min(cap);
         let mut facets = BTreeMap::new();
         if !request.facets.is_empty() {
-            self.db.execute_batch(
-                "CREATE TEMP TABLE IF NOT EXISTS loci_text(doc INTEGER PRIMARY KEY);
-                 DELETE FROM temp.loci_text;",
-            )?;
-            let mut insert = self
-                .db
-                .prepare_cached("INSERT INTO temp.loci_text(doc) VALUES (?1)")?;
-            // In row ID order the inserts append to the table's B-tree.
-            let mut rowids: Vec<i64> = scores.keys().copied().collect();
-            rowids.sort_unstable();
-            for rowid in rowids {
-                insert.execute([rowid])?;
-            }
+            let matching = tally::Matches::new(scores.keys().copied().collect());
             for key in &request.facets {
-                let Some(buckets) = self.facet(
-                    key,
-                    settings,
-                    Some("SELECT doc FROM temp.loci_text"),
-                    &selection.params,
-                )?
-                else {
+                let Some(buckets) = self.facet(key, settings, Some(&matching))? else {
                     return Ok(None);
                 };
                 facets.insert(key.clone(), buckets);
@@ -296,6 +275,62 @@ impl Snapshot {
             inner_hits: BTreeMap::new(),
             nested_facets: BTreeMap::new(),
         }))
+    }
+
+    /// Drop every match but the first `cap` in ranking order, as [`Self::top`] orders them.
+    /// Their order is not needed, so IDs are read only for the matches tied at the cut.
+    fn keep(
+        &self,
+        scores: &mut HashMap<i64, f64>,
+        identifiers: &BTreeMap<i64, Document>,
+        text: &str,
+        cap: usize,
+    ) -> Result<()> {
+        let first: HashSet<i64> = identifiers
+            .iter()
+            .filter(|(_, document)| exact_identifier(document, text))
+            .map(|(rowid, _)| *rowid)
+            .collect();
+        let mut rest: Vec<f64> = scores
+            .iter()
+            .filter(|(rowid, _)| !first.contains(rowid))
+            .map(|(_, score)| *score)
+            .collect();
+        let need = cap.saturating_sub(first.len());
+        if need == 0 || need >= rest.len() {
+            // Only a tiny limit or no limit at all gets here.
+            let kept: HashSet<i64> = self
+                .top(scores, identifiers, text, (cap, true))?
+                .into_iter()
+                .collect();
+            scores.retain(|rowid, _| kept.contains(rowid));
+            return Ok(());
+        }
+        let edge = *rest
+            .select_nth_unstable_by(need - 1, |a, b| b.total_cmp(a))
+            .1;
+        let mut above = 0;
+        let mut tied = Vec::new();
+        let mut ids = self
+            .db
+            .prepare_cached("SELECT id FROM loci_documents WHERE rowid=?1")?;
+        for (rowid, score) in scores.iter().filter(|(rowid, _)| !first.contains(rowid)) {
+            if *score > edge {
+                above += 1;
+            } else if *score == edge {
+                let id: String = ids.query_row([rowid], |r| r.get(0))?;
+                tied.push((id, *rowid));
+            }
+        }
+        tied.sort_unstable();
+        let tied: HashSet<i64> = tied
+            .into_iter()
+            .take(need - above)
+            .map(|(_, rowid)| rowid)
+            .collect();
+        scores
+            .retain(|rowid, score| first.contains(rowid) || *score > edge || tied.contains(rowid));
+        Ok(())
     }
 
     /// The row IDs of the first `wanted` matches in ranking order: ID or SKU matches first

@@ -130,10 +130,26 @@ fn number(kind: Kind, value: &Value) -> Option<f64> {
 
 /// One stored value. A number is kept as bits that sort in numeric order, so rows can be
 /// deduplicated and written in the order of the table's key.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Cell {
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(super) enum Cell {
     Number(u64),
     Text(String),
+}
+
+impl Cell {
+    pub(super) fn number(number: f64) -> Self {
+        Self::Number(sortable(number))
+    }
+
+    /// The facet value this cell stands for.
+    pub(super) fn facet_value(self, values: FacetValues) -> Result<Value> {
+        Ok(match (values, self) {
+            (FacetValues::Text, Self::Text(text)) => Value::String(text),
+            (FacetValues::Boolean, Self::Number(key)) => Value::Bool(unsortable(key) != 0.0),
+            (FacetValues::Integer, Self::Number(key)) => Value::from(unsortable(key) as i64),
+            (_, other) => anyhow::bail!("unexpected facet value {other:?}"),
+        })
+    }
 }
 
 fn sortable(number: f64) -> u64 {
@@ -163,28 +179,37 @@ fn rows(settings: &Value, body: Option<&str>) -> Result<BTreeSet<(String, Cell)>
     }
     let document: super::Document = serde_json::from_str(body)?;
     for (field, value) in &document.fields {
-        if let Some(properties) = mapping::declaration(settings, field).and_then(mapping::nested) {
-            nested_rows(&mut rows, field, properties, value);
-            continue;
-        }
-        let Some(kind) = mapped(settings, field) else {
-            continue;
-        };
-        let values = value
-            .as_array()
-            .map_or(std::slice::from_ref(value), Vec::as_slice);
-        for value in values {
-            if let Some(n) = number(kind, value) {
-                rows.insert((field.to_owned(), Cell::Number(sortable(n))));
-            }
-            if let Some(text) = value.as_str()
-                && matches!(kind, Kind::String | Kind::Date)
-            {
-                rows.insert((field.to_owned(), Cell::Text(text.to_owned())));
-            }
-        }
+        rows.append(&mut stored(settings, field, value));
     }
     Ok(rows)
+}
+
+/// The rows, by stored field name, of a document whose `field` holds `value`.
+pub(super) fn stored(settings: &Value, field: &str, value: &Value) -> BTreeSet<(String, Cell)> {
+    let mut rows = BTreeSet::new();
+    if let Some(properties) = mapping::declaration(settings, field).and_then(mapping::nested) {
+        nested_rows(&mut rows, field, properties, value);
+    } else if let Some(kind) = mapped(settings, field) {
+        cells(&mut rows, field, kind, value);
+    }
+    rows
+}
+
+/// The rows of one typed value, or of each value in an array.
+fn cells(rows: &mut BTreeSet<(String, Cell)>, name: &str, kind: Kind, value: &Value) {
+    let values = value
+        .as_array()
+        .map_or(std::slice::from_ref(value), Vec::as_slice);
+    for value in values {
+        if let Some(n) = number(kind, value) {
+            rows.insert((name.to_owned(), Cell::number(n)));
+        }
+        if let Some(text) = value.as_str()
+            && matches!(kind, Kind::String | Kind::Date)
+        {
+            rows.insert((name.to_owned(), Cell::Text(text.to_owned())));
+        }
+    }
 }
 
 /// The field name of the rows that pair a nested object's string property `name`, equal to
@@ -205,21 +230,6 @@ fn nested_rows(
     value: &Value,
 ) {
     let objects = value.as_array().map_or(&[][..], Vec::as_slice);
-    let cells = |rows: &mut BTreeSet<(String, Cell)>, name: &str, kind: Kind, value: &Value| {
-        let values = value
-            .as_array()
-            .map_or(std::slice::from_ref(value), Vec::as_slice);
-        for value in values {
-            if let Some(n) = number(kind, value) {
-                rows.insert((name.to_owned(), Cell::Number(sortable(n))));
-            }
-            if let Some(text) = value.as_str()
-                && matches!(kind, Kind::String | Kind::Date)
-            {
-                rows.insert((name.to_owned(), Cell::Text(text.to_owned())));
-            }
-        }
-    };
     for object in objects.iter().filter_map(Value::as_object) {
         for (property, declaration) in properties {
             let (Some(kind), Some(value)) = (kind(declaration), object.get(property)) else {

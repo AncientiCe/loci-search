@@ -56,7 +56,7 @@ All four listings return the same totals and facet counts on both engines. Loci'
 Loci matches Elasticsearch on relevance, is close on text search, and is faster on the deep page:
 
 - **Text search is 1.5 times slower at p50 and 2 times at p99.** Loci keeps scored postings: for every word, the documents holding it with the word's weighted frequency in each, updated on every write. A search reads its words' postings, scores every match from them, and reads only the page's products. Elasticsearch also skips postings blocks that cannot reach the top 10; Loci scores every match, which keeps its totals exact.
-- **Filtered listings and the text search with a facet are 2 to 9 times slower.** They count from the field indexes rather than by a scan, but facets still join the field index with the matches in SQLite.
+- **Filtered listings and the text search with a facet are 2 to 9 times slower.** They count from the field indexes rather than by a scan. The table is from before [facet counting got faster](#facet-counting).
 
 Building the indexes took 38 s for Loci and 8.5 s for Elasticsearch, including its merge to one segment. Without postings, Loci took 25 s on the same day, and its database was 483 MB instead of 503 MB.
 
@@ -86,6 +86,26 @@ An earlier run that day, before words with and without accents became one word, 
 "usb c cable" matches 88,149 products in Loci and 86,067 in Elasticsearch, so their brand facets differ. The two split text into words differently: Elasticsearch's `standard` analyzer follows Unicode word boundaries, while Loci splits at every character that is not a letter or digit. Which products account for the difference has not been traced.
 
 Loading took 2,025 s for Loci and 194 s for Elasticsearch. Load time and size are from the earlier run and were not measured again. Loci's database was 7.3 GB, against 1.4 GB for Elasticsearch's index: Loci stores each product's JSON uncompressed (1.5 GB), SQLite's full-text index keeps a second copy of the text, and the postings take 0.3 GB.
+
+### Facet counting
+
+The tables above are from before facets were counted from the matching documents when few match, and by an in-memory check of the field index otherwise. The same listings, timed in process on the same databases, old and new code in turn, median of 11, with identical pages and counts:
+
+| Listing | Matches | Before | After |
+| --- | ---: | ---: | ---: |
+| ESCI, Amazon Basics by ID, color facet | 2,652 | 105 ms | 20 ms |
+| ESCI, all products by ID, offset 5,000, brand facet | 1,215,854 | 158 ms | 149 ms |
+| ESCI, "usb c cable", brand facet | 88,149 | 223 ms | 122 ms |
+| ESCI, "pokemon", brand facet | 1,592 | 130 ms | 5.8 ms |
+| ESCI, Nike, color and brand facets | 6,160 | 245 ms | 38 ms |
+| ESCI, color Black, brand facet | 125,446 | 233 ms | 146 ms |
+| ESCI, "red dress", brand and color facets | 100,000 (limit) | 1,006 ms | 378 ms |
+| WANDS, Area Rugs by rating, category facet | 1,316 | 15 ms | 13 ms |
+| WANDS, rating ≥ 4.5 by reviews, class facet | 28,399 | 14 ms | 12 ms |
+| WANDS, all products by rating count, offset 5,000, class facet | 42,994 | 5.3 ms | 5.3 ms |
+| WANDS, "wood coffee table", class facet | 22,223 | 14 ms | 8.4 ms |
+
+Elasticsearch was not timed again. A facet over many matches still walks every row of the field's index, more than a million for ESCI's brands, where Elasticsearch reads a column by document.
 
 ### Through the HTTP search call
 

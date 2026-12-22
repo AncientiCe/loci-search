@@ -10,9 +10,10 @@
 use super::fields;
 use super::fields::FacetValues;
 use super::query::{
-    Bucket, Direction, Filter, Group, NestedFacet, SearchPage, SearchRequest, bucket_order,
-    compare, compare_hits, group_key, group_page,
+    Bucket, Direction, Filter, Group, NestedFacet, SearchPage, SearchRequest, Sort, bucket_order,
+    compare_hits, group_key, group_page,
 };
+use super::tally::{Facet, Matches, partial};
 use super::{Document, Snapshot};
 use anyhow::{Result, ensure};
 use rusqlite::params_from_iter;
@@ -203,10 +204,12 @@ impl Snapshot {
             params,
             total,
         } = self.reuse(&hits);
+        let counted = !request.facets.is_empty() || !request.nested_facets.is_empty();
+        let matches = if counted { self.matches(&hits)? } else { None };
         let mut facets = BTreeMap::new();
         for key in &request.facets {
-            let own = request.facet_filters.contains_key(key);
-            let selection = if own {
+            let own;
+            let matches = if request.facet_filters.contains_key(key) {
                 let Some(selection) = self.select(
                     "loci_facet",
                     combined(request, Some(key)).as_ref(),
@@ -217,17 +220,12 @@ impl Snapshot {
                 else {
                     return Ok(None);
                 };
-                selection
+                own = self.matches(&selection)?;
+                own.as_ref()
             } else {
-                self.reuse(&hits)
+                matches.as_ref()
             };
-            let Some(buckets) = self.facet(
-                key,
-                settings,
-                selection.candidates.as_deref(),
-                &selection.params,
-            )?
-            else {
+            let Some(buckets) = self.facet(key, settings, matches)? else {
                 return Ok(None);
             };
             facets.insert(key.clone(), buckets);
@@ -238,9 +236,7 @@ impl Snapshot {
                 !nested_facets.contains_key(&spec.path),
                 "one nested facet per path"
             );
-            let Some(mut names) =
-                self.nested_facet(spec, settings, candidates.as_deref(), &params, None)?
-            else {
+            let Some(mut names) = self.nested_facet(spec, settings, matches.as_ref(), None)? else {
                 return Ok(None);
             };
             for key in request.facet_filters.keys() {
@@ -263,8 +259,7 @@ impl Snapshot {
                 let Some(mut one) = self.nested_facet(
                     spec,
                     settings,
-                    selection.candidates.as_deref(),
-                    &selection.params,
+                    self.matches(&selection)?.as_ref(),
                     Some(name),
                 )?
                 else {
@@ -339,14 +334,17 @@ impl Snapshot {
                     )?
                 }
                 Order::Field { .. } if total <= SMALL => {
-                    let mut all = self.bodies(
+                    let mut all = self.sort_keys(
                         &format!(
-                            "SELECT d.body FROM loci_documents d WHERE {scope}{restrict}{access}"
+                            "SELECT d.rowid, d.body FROM loci_documents d
+                             WHERE {scope}{restrict}{access}"
                         ),
                         &params,
+                        &request.sort,
                     )?;
-                    all.sort_by(|a, b| compare_hits(a, b, &request.sort, settings));
-                    all.into_iter().skip(start).take(end - start).collect()
+                    all.sort_by(|(_, a), (_, b)| compare_hits(a, b, &request.sort, settings));
+                    let page: Vec<i64> = all[start..end].iter().map(|(rowid, _)| *rowid).collect();
+                    self.by_rowid(&page)?
                 }
                 Order::Field { name, table } => self.walk(
                     request,
@@ -654,6 +652,19 @@ impl Snapshot {
         }))
     }
 
+    /// The row IDs of a selection, or `None` for every document of the index.
+    fn matches(&self, selection: &Selection) -> Result<Option<Matches>> {
+        let Some(sql) = &selection.candidates else {
+            return Ok(None);
+        };
+        let rowids = self
+            .db
+            .prepare(sql)?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Some(Matches::new(rowids)))
+    }
+
     fn reuse(&self, selection: &Selection) -> Selection {
         Selection {
             candidates: selection.candidates.clone(),
@@ -671,8 +682,7 @@ impl Snapshot {
         &self,
         spec: &NestedFacet,
         settings: &Value,
-        candidates: Option<&str>,
-        params: &[Sql],
+        matches: Option<&Matches>,
         only: Option<&str>,
     ) -> Result<Option<BTreeMap<String, Vec<Bucket>>>> {
         let Some((table, values, low, high, suffix)) =
@@ -681,56 +691,43 @@ impl Snapshot {
             return Ok(None);
         };
         // One name's rows start with `low`, the name and a separator.
-        let high = match only {
-            Some(name) => format!("{low}{name}\u{2}"),
-            None => high,
+        let (from, to) = match only {
+            Some(name) => (
+                format!("{low}{name}{}", super::mapping::PAIR),
+                format!("{low}{name}\u{2}"),
+            ),
+            None => (low.clone(), high),
         };
-        let mut params = params.to_vec();
-        params.push(Sql::Text(match only {
-            Some(name) => format!("{low}{name}{}", super::mapping::PAIR),
-            None => low.clone(),
-        }));
-        params.push(Sql::Text(high));
-        let (lo, hi) = (params.len() - 1, params.len());
-        let only = candidates.map_or(String::new(), |sql| format!(" AND f.doc IN ({sql})"));
         if let FacetValues::Integer = values {
             let limit = fields::FACET_INTEGER_LIMIT;
             let large: bool = self.db.query_row(
                 &format!(
-                    "SELECT EXISTS (SELECT 1 FROM {table} WHERE idx=?1 AND field>=?{lo} AND field<?{hi}
-                         AND (value>={limit} OR value<=-{limit})) OR ?2 IS NULL"
+                    "SELECT EXISTS (SELECT 1 FROM {table} WHERE idx=?1 AND field>=?2 AND field<?3
+                         AND (value>={limit} OR value<=-{limit}))"
                 ),
-                params_from_iter(&params),
+                [&self.index, &from, &to],
                 |r| r.get(0),
             )?;
             if large {
                 return Ok(None);
             }
         }
-        let mut statement = self.db.prepare(&format!(
-            "SELECT f.field, f.value, count(*) FROM {table} f
-             WHERE f.idx=?1 AND f.field>=?{lo} AND f.field<?{hi}{only} AND ?2 IS NOT NULL
-             GROUP BY f.field, f.value"
-        ))?;
-        let mut rows = statement.query(params_from_iter(&params))?;
+        let facet = Facet {
+            table,
+            source: &spec.path,
+            names: (&from, Some(&to)),
+        };
         let mut names = BTreeMap::<String, Vec<Bucket>>::new();
-        while let Some(row) = rows.next()? {
-            let field: String = row.get(0)?;
+        for (field, cell, count) in self.tally(&facet, settings, matches)? {
             let Some(name) = field
                 .strip_prefix(&low)
                 .and_then(|rest| rest.strip_suffix(&suffix))
             else {
                 continue;
             };
-            let value = match (values, row.get::<_, Sql>(1)?) {
-                (FacetValues::Text, Sql::Text(text)) => Value::String(text),
-                (FacetValues::Boolean, Sql::Real(n)) => Value::Bool(n != 0.0),
-                (FacetValues::Integer, Sql::Real(n)) => Value::from(n as i64),
-                (_, other) => anyhow::bail!("unexpected facet row {other:?}"),
-            };
             names.entry(name.to_owned()).or_default().push(Bucket {
-                value,
-                count: row.get(2)?,
+                value: cell.facet_value(values)?,
+                count,
             });
         }
         for buckets in names.values_mut() {
@@ -745,47 +742,59 @@ impl Snapshot {
         &self,
         key: &str,
         settings: &Value,
-        candidates: Option<&str>,
-        params: &[Sql],
+        matches: Option<&Matches>,
     ) -> Result<Option<Vec<Bucket>>> {
         let Some((name, table, values)) = fields::facet_table(settings, key) else {
             return Ok(None);
         };
-        let mut params = params.to_vec();
-        params.push(Sql::Text(name));
-        let field = params.len();
-        if let FacetValues::Integer = values
-            && !self.integers_fit(table, field, &params)?
-        {
-            return Ok(None);
+        if let FacetValues::Integer = values {
+            let params = [&self.index, "", &name].map(|text| Sql::Text(text.to_owned()));
+            if !self.integers_fit(table, 3, &params)? {
+                return Ok(None);
+            }
         }
-        // Rows are unique per document and value, so a row count is a document count.
-        let only = candidates.map_or(String::new(), |sql| format!(" AND f.doc IN ({sql})"));
-        let sql = format!(
-            "SELECT f.value, count(*) FROM {table} f
-             WHERE f.idx=?1 AND f.field=?{field}{only} AND ?2 IS NOT NULL GROUP BY f.value"
-        );
-        let mut statement = self.db.prepare(&sql)?;
-        let mut rows = statement.query(params_from_iter(&params))?;
-        let mut buckets = Vec::new();
-        while let Some(row) = rows.next()? {
-            let value = match (values, row.get::<_, Sql>(0)?) {
-                (FacetValues::Text, Sql::Text(text)) => Value::String(text),
-                (FacetValues::Boolean, Sql::Real(n)) => Value::Bool(n != 0.0),
-                (FacetValues::Integer, Sql::Real(n)) => Value::from(n as i64),
-                (_, other) => anyhow::bail!("unexpected facet row {other:?}"),
-            };
-            buckets.push(Bucket {
-                value,
-                count: row.get(1)?,
-            });
-        }
-        buckets.sort_by(|a, b| {
-            b.count
-                .cmp(&a.count)
-                .then_with(|| compare(&a.value, &b.value).unwrap_or(std::cmp::Ordering::Equal))
-        });
+        let facet = Facet {
+            table,
+            source: &name,
+            names: (&name, None),
+        };
+        let mut buckets = self
+            .tally(&facet, settings, matches)?
+            .into_iter()
+            .map(|(_, cell, count)| {
+                Ok(Bucket {
+                    value: cell.facet_value(values)?,
+                    count,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // They come in value order, which this sort keeps among equal counts.
+        buckets.sort_by_key(|bucket| std::cmp::Reverse(bucket.count));
         Ok(Some(buckets))
+    }
+
+    /// The row ID of each document `sql` selects, and as much of it as `sort` compares.
+    fn sort_keys(&self, sql: &str, params: &[Sql], sort: &[Sort]) -> Result<Vec<(i64, Document)>> {
+        let whole = sort
+            .iter()
+            .any(|key| matches!(key.field.as_str(), "revision" | "text"));
+        let names: Vec<&str> = sort
+            .iter()
+            .map(|key| key.field.strip_prefix("fields.").unwrap_or(&key.field))
+            .collect();
+        let mut statement = self.db.prepare(sql)?;
+        let mut rows = statement.query(params_from_iter(params))?;
+        let mut documents = Vec::new();
+        while let Some(row) = rows.next()? {
+            let body = row.get_ref(1)?.as_str()?;
+            let document = if whole {
+                serde_json::from_str(body)?
+            } else {
+                partial(body, &names)?
+            };
+            documents.push((row.get(0)?, document));
+        }
+        Ok(documents)
     }
 
     fn bodies(&self, sql: &str, params: &[Sql]) -> Result<Vec<Document>> {
@@ -1088,7 +1097,7 @@ mod tests {
             mutations.push(Mutation::Upsert {
                 document: Document {
                     id: format!("d{:03}", (n * 37) % 240),
-                    revision: "1".into(),
+                    revision: (n % 7).to_string(),
                     text: String::new(),
                     fields: fields.into_iter().collect(),
                     readers,
@@ -1115,7 +1124,7 @@ mod tests {
             let keys = random.below(3);
             let sort: Vec<_> = (0..keys)
                 .map(|_| {
-                    json!({"field": random.pick(&["price","qty","name","when","open","stock.a","id","tags","fields.qty"]),
+                    json!({"field": random.pick(&["price","qty","name","when","open","stock.a","id","tags","fields.qty","revision"]),
                            "direction": random.pick(&["asc","desc"])})
                 })
                 .collect();

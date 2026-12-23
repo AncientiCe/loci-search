@@ -50,9 +50,9 @@ pub struct CatalogReport {
 }
 
 #[derive(Debug, Serialize)]
-struct Build {
-    loci_seconds: Option<f64>,
-    elastic_seconds: Option<f64>,
+pub(super) struct Build {
+    pub(super) loci_seconds: Option<f64>,
+    pub(super) elastic_seconds: Option<f64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -65,7 +65,7 @@ struct Quality {
 }
 
 #[derive(Debug, Default, Serialize)]
-struct Latency {
+pub(super) struct Latency {
     requests: usize,
     mean_ms: f64,
     p50_ms: f64,
@@ -90,14 +90,14 @@ struct Listing {
     elastic: Latency,
 }
 
-struct Product {
-    document: Document,
-    elastic: Value,
+pub(super) struct Product {
+    pub(super) document: Document,
+    pub(super) elastic: Value,
 }
 
-struct Judged {
-    query: String,
-    gains: HashMap<String, f64>,
+pub(super) struct Judged {
+    pub(super) query: String,
+    pub(super) gains: HashMap<String, f64>,
 }
 
 /// One listing request expressed for both engines.
@@ -110,19 +110,19 @@ struct Scenario {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Kind {
+pub(super) enum Kind {
     Wands,
     Esci,
 }
 
 /// A product set in a folder, recognized by its files.
-struct Dataset {
-    kind: Kind,
-    folder: PathBuf,
+pub(super) struct Dataset {
+    pub(super) kind: Kind,
+    pub(super) folder: PathBuf,
 }
 
 impl Dataset {
-    fn open(folder: &Path) -> Result<Self> {
+    pub(super) fn open(folder: &Path) -> Result<Self> {
         let kind = if folder.join("product.csv").is_file() {
             Kind::Wands
         } else if folder
@@ -142,7 +142,7 @@ impl Dataset {
         })
     }
 
-    fn name(&self) -> &'static str {
+    pub(super) fn name(&self) -> &'static str {
         match self.kind {
             Kind::Wands => "WANDS",
             Kind::Esci => "ESCI",
@@ -150,7 +150,7 @@ impl Dataset {
     }
 
     /// The Loci index, and the default Elasticsearch index.
-    fn index(&self) -> &'static str {
+    pub(super) fn index(&self) -> &'static str {
         match self.kind {
             Kind::Wands => "wands",
             Kind::Esci => "esci",
@@ -159,14 +159,14 @@ impl Dataset {
 
     /// Fields searched by text on Elasticsearch, with the product name counted twice as Loci
     /// counts `title`.
-    fn searched(&self) -> &'static [&'static str] {
+    pub(super) fn searched(&self) -> &'static [&'static str] {
         match self.kind {
             Kind::Wands => &["title^2", "description", "features", "class", "category"],
             Kind::Esci => &["title^2", "description", "bullets", "brand", "color"],
         }
     }
 
-    fn loci_settings(&self) -> Value {
+    pub(super) fn loci_settings(&self) -> Value {
         match self.kind {
             Kind::Wands => json!({"mappings": {
                 "title": "text", "features": "text", "class": "keyword", "category": "keyword",
@@ -178,7 +178,7 @@ impl Dataset {
         }
     }
 
-    fn elastic_properties(&self) -> Value {
+    pub(super) fn elastic_properties(&self) -> Value {
         let searchable = json!({"type": "text", "fields": {"raw": {"type": "keyword"}}});
         match self.kind {
             Kind::Wands => json!({
@@ -195,7 +195,7 @@ impl Dataset {
         }
     }
 
-    fn judged(&self) -> Result<Vec<Judged>> {
+    pub(super) fn judged(&self) -> Result<Vec<Judged>> {
         match self.kind {
             Kind::Wands => wands_judgements(
                 &self.folder.join("query.csv"),
@@ -209,7 +209,7 @@ impl Dataset {
         }
     }
 
-    fn products(&self, visit: &mut dyn FnMut(Product) -> Result<()>) -> Result<()> {
+    pub(super) fn products(&self, visit: &mut dyn FnMut(Product) -> Result<()>) -> Result<()> {
         match self.kind {
             Kind::Wands => wands_products(&self.folder.join("product.csv"), visit),
             Kind::Esci => esci_products(
@@ -238,9 +238,19 @@ pub fn run(settings: &Settings) -> Result<CatalogReport> {
         settings.elastic_url,
         settings.elastic_index.unwrap_or(dataset.index()),
     )?;
-    let (documents, build) = load(&dataset, &catalog, &elastic)?;
-    eprintln!("{}: {documents} products in both engines", dataset.name());
     let index = dataset.index();
+    let elastic_index = json!({
+        "settings": {"number_of_shards": 1, "number_of_replicas": 0, "refresh_interval": "-1"},
+        "mappings": {"dynamic": "strict", "properties": dataset.elastic_properties()}
+    });
+    let (documents, build) = load(
+        &dataset,
+        &catalog,
+        &elastic,
+        (index, &dataset.loci_settings(), &elastic_index),
+        &mut |_, _| {},
+    )?;
+    eprintln!("{}: {documents} products in both engines", dataset.name());
 
     let mut quality = BTreeMap::new();
     let mut per_query = BTreeMap::<&'static str, Vec<f64>>::new();
@@ -387,8 +397,17 @@ pub fn run(settings: &Settings) -> Result<CatalogReport> {
 
 /// Load the products into whichever engine lacks them, reading the dataset once, then check
 /// both engines hold the same number.
-fn load(dataset: &Dataset, catalog: &Catalog, elastic: &Elastic) -> Result<(usize, Build)> {
-    let index = dataset.index();
+///
+/// `target` names the Loci index and holds its settings and the Elasticsearch index to
+/// create. `change` edits each product, by its number, before either engine gets it.
+pub(super) fn load(
+    dataset: &Dataset,
+    catalog: &Catalog,
+    elastic: &Elastic,
+    target: (&str, &Value, &Value),
+    change: &mut dyn FnMut(usize, &mut Product),
+) -> Result<(usize, Build)> {
+    let (index, settings, elastic_index) = target;
     let loci_held = if catalog.list_indexes()?.iter().any(|name| name == index) {
         Some(documents(catalog, index)?)
     } else {
@@ -409,10 +428,10 @@ fn load(dataset: &Dataset, catalog: &Catalog, elastic: &Elastic) -> Result<(usiz
         ));
     }
     if loci_held.is_none() {
-        catalog.create_index_with_settings(index, &dataset.loci_settings())?;
+        catalog.create_index_with_settings(index, settings)?;
     }
     if elastic_held.is_none() {
-        elastic.create(&dataset.elastic_properties())?;
+        elastic.create(elastic_index)?;
     }
     let (mut loci_time, mut elastic_time) = (Duration::ZERO, Duration::ZERO);
     let mut read = 0;
@@ -437,7 +456,8 @@ fn load(dataset: &Dataset, catalog: &Catalog, elastic: &Elastic) -> Result<(usiz
         batch.clear();
         Ok(())
     };
-    dataset.products(&mut |product| {
+    dataset.products(&mut |mut product| {
+        change(read, &mut product);
         batch.push(product);
         read += 1;
         if batch.len() == BATCH {
@@ -654,7 +674,7 @@ fn esci_products(path: &Path, visit: &mut dyn FnMut(Product) -> Result<()>) -> R
     )
 }
 
-fn ndcg10(ids: &[String], gains: &HashMap<String, f64>) -> f64 {
+pub(super) fn ndcg10(ids: &[String], gains: &HashMap<String, f64>) -> f64 {
     let discounted = |gain: f64, rank: usize| gain / ((rank + 2) as f64).log2();
     let dcg: f64 = ids
         .iter()
@@ -678,7 +698,7 @@ fn text_query(searched: &[&str], text: &str, size: usize) -> Value {
         "query": {"multi_match": {"query": text, "type": "most_fields", "fields": searched}}})
 }
 
-fn hit_ids(response: &Value) -> Result<Vec<String>> {
+pub(super) fn hit_ids(response: &Value) -> Result<Vec<String>> {
     response["hits"]["hits"]
         .as_array()
         .context("missing Elasticsearch hits")?
@@ -851,7 +871,7 @@ fn esci_scenarios() -> Vec<Scenario> {
     ]
 }
 
-fn summarize(mut wall: Vec<f64>, mut took: Vec<f64>) -> Latency {
+pub(super) fn summarize(mut wall: Vec<f64>, mut took: Vec<f64>) -> Latency {
     if wall.is_empty() {
         return Latency::default();
     }
@@ -880,17 +900,17 @@ fn percentile(values: &mut [f64], fraction: f64) -> f64 {
     values[((values.len() as f64 * fraction).ceil() as usize).max(1) - 1]
 }
 
-fn milliseconds(started: Instant) -> f64 {
+pub(super) fn milliseconds(started: Instant) -> f64 {
     started.elapsed().as_secs_f64() * 1000.0
 }
 
-struct Elastic {
+pub(super) struct Elastic {
     agent: Agent,
     index: String,
 }
 
 impl Elastic {
-    fn new(base: &str, index: &str) -> Result<Self> {
+    pub(super) fn new(base: &str, index: &str) -> Result<Self> {
         let uri: Uri = base.parse()?;
         ensure!(
             uri.scheme_str() == Some("http")
@@ -918,7 +938,7 @@ impl Elastic {
         })
     }
 
-    fn version(&self) -> Result<String> {
+    pub(super) fn version(&self) -> Result<String> {
         let root = self.index.rsplit_once('/').context("Elasticsearch URL")?.0;
         let info: Value = self.agent.get(root).call()?.body_mut().read_json()?;
         info["version"]["number"]
@@ -927,7 +947,7 @@ impl Elastic {
             .context("missing Elasticsearch version")
     }
 
-    fn search(&self, body: &Value) -> Result<Value> {
+    pub(super) fn search(&self, body: &Value) -> Result<Value> {
         let mut response = self
             .agent
             .post(format!("{}/_search", self.index))
@@ -949,13 +969,9 @@ impl Elastic {
         Ok(count["count"].as_u64().map(|n| n as usize))
     }
 
-    /// Create the index with one shard and no refresh until [`Elastic::finish`].
-    fn create(&self, properties: &Value) -> Result<()> {
-        let mut response = self.agent.put(&self.index).send_json(json!({
-            "settings": {"number_of_shards": 1, "number_of_replicas": 0,
-                "refresh_interval": "-1"},
-            "mappings": {"dynamic": "strict", "properties": properties}
-        }))?;
+    /// Create the index, which should not refresh until [`Elastic::finish`].
+    fn create(&self, index: &Value) -> Result<()> {
+        let mut response = self.agent.put(&self.index).send_json(index)?;
         ensure!(
             response.status().is_success(),
             "create Elasticsearch index: {}",

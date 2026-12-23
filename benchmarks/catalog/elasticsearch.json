@@ -1,0 +1,1411 @@
+{
+ "version": "8.19.25",
+ "indexes": {
+  "wands-full": {
+   "mappings": {
+    "dynamic": "strict",
+    "dynamic_templates": [
+     {
+      "stock": {
+       "path_match": "stock.*",
+       "mapping": {
+        "type": "integer"
+       }
+      }
+     }
+    ],
+    "properties": {
+     "attributes": {
+      "type": "nested",
+      "properties": {
+       "name": {
+        "type": "keyword"
+       },
+       "value": {
+        "type": "keyword"
+       }
+      }
+     },
+     "average_rating": {
+      "type": "double"
+     },
+     "category": {
+      "type": "text",
+      "fields": {
+       "raw": {
+        "type": "keyword"
+       }
+      }
+     },
+     "class": {
+      "type": "text",
+      "fields": {
+       "raw": {
+        "type": "keyword"
+       }
+      }
+     },
+     "description": {
+      "type": "text"
+     },
+     "features": {
+      "type": "text"
+     },
+     "group": {
+      "type": "keyword"
+     },
+     "listed": {
+      "type": "date"
+     },
+     "price": {
+      "type": "double"
+     },
+     "product_id": {
+      "type": "keyword"
+     },
+     "rating_count": {
+      "type": "double"
+     },
+     "review_count": {
+      "type": "double"
+     },
+     "stock": {
+      "dynamic": "true",
+      "properties": {
+       "berlin": {
+        "type": "integer"
+       },
+       "cluj": {
+        "type": "integer"
+       },
+       "oslo": {
+        "type": "integer"
+       },
+       "paris": {
+        "type": "integer"
+       }
+      }
+     },
+     "title": {
+      "type": "text",
+      "fields": {
+       "starts": {
+        "type": "text",
+        "analyzer": "starts",
+        "search_analyzer": "folding"
+       }
+      }
+     }
+    }
+   },
+   "settings": {
+    "number_of_shards": "1",
+    "number_of_replicas": "0",
+    "refresh_interval": "1s",
+    "max_result_window": "2000000",
+    "max_inner_result_window": "200",
+    "analysis": {
+     "filter": {
+      "starts": {
+       "type": "edge_ngram",
+       "min_gram": "1",
+       "max_gram": "15"
+      }
+     },
+     "analyzer": {
+      "starts": {
+       "filter": [
+        "lowercase",
+        "asciifolding",
+        "starts"
+       ],
+       "tokenizer": "standard"
+      },
+      "folding": {
+       "filter": [
+        "lowercase",
+        "asciifolding"
+       ],
+       "tokenizer": "standard"
+      }
+     }
+    }
+   }
+  },
+  "esci-full": {
+   "mappings": {
+    "dynamic": "strict",
+    "dynamic_templates": [
+     {
+      "stock": {
+       "path_match": "stock.*",
+       "mapping": {
+        "type": "integer"
+       }
+      }
+     }
+    ],
+    "properties": {
+     "attributes": {
+      "type": "nested",
+      "properties": {
+       "name": {
+        "type": "keyword"
+       },
+       "value": {
+        "type": "keyword"
+       }
+      }
+     },
+     "brand": {
+      "type": "text",
+      "fields": {
+       "raw": {
+        "type": "keyword"
+       }
+      }
+     },
+     "bullets": {
+      "type": "text"
+     },
+     "color": {
+      "type": "text",
+      "fields": {
+       "raw": {
+        "type": "keyword"
+       }
+      }
+     },
+     "description": {
+      "type": "text"
+     },
+     "group": {
+      "type": "keyword"
+     },
+     "listed": {
+      "type": "date"
+     },
+     "price": {
+      "type": "double"
+     },
+     "product_id": {
+      "type": "keyword"
+     },
+     "stock": {
+      "dynamic": "true",
+      "properties": {
+       "berlin": {
+        "type": "integer"
+       },
+       "cluj": {
+        "type": "integer"
+       },
+       "oslo": {
+        "type": "integer"
+       },
+       "paris": {
+        "type": "integer"
+       }
+      }
+     },
+     "title": {
+      "type": "text",
+      "fields": {
+       "starts": {
+        "type": "text",
+        "analyzer": "starts",
+        "search_analyzer": "folding"
+       }
+      }
+     }
+    }
+   },
+   "settings": {
+    "number_of_shards": "1",
+    "number_of_replicas": "0",
+    "refresh_interval": "1s",
+    "max_result_window": "2000000",
+    "max_inner_result_window": "200",
+    "analysis": {
+     "filter": {
+      "starts": {
+       "type": "edge_ngram",
+       "min_gram": "1",
+       "max_gram": "15"
+      }
+     },
+     "analyzer": {
+      "starts": {
+       "filter": [
+        "lowercase",
+        "asciifolding",
+        "starts"
+       ],
+       "tokenizer": "standard"
+      },
+      "folding": {
+       "filter": [
+        "lowercase",
+        "asciifolding"
+       ],
+       "tokenizer": "standard"
+      }
+     }
+    }
+   }
+  }
+ },
+ "listings": {
+  "deep page": {
+   "loci": {
+    "aggregations": {},
+    "boosts": {},
+    "cursor": null,
+    "facet_filters": {},
+    "facets": [],
+    "filter": {
+     "field": "class",
+     "op": "exists"
+    },
+    "fuzzy": false,
+    "group": null,
+    "highlight": false,
+    "limit": 45,
+    "match_limit": 100000,
+    "nested_facets": [],
+    "offset": 947,
+    "prefix": false,
+    "sort": [
+     {
+      "direction": "desc",
+      "field": "price"
+     },
+     {
+      "direction": "asc",
+      "field": "class"
+     }
+    ],
+    "synonyms": {},
+    "text": ""
+   },
+   "elastic": {
+    "_source": false,
+    "from": 947,
+    "query": {
+     "bool": {
+      "filter": [
+       {
+        "exists": {
+         "field": "class.raw"
+        }
+       }
+      ]
+     }
+    },
+    "size": 45,
+    "sort": [
+     {
+      "price": {
+       "missing": "_last",
+       "order": "desc"
+      }
+     },
+     {
+      "class.raw": {
+       "missing": "_last",
+       "order": "asc"
+      }
+     },
+     {
+      "product_id": "asc"
+     }
+    ],
+    "track_total_hits": true
+   }
+  },
+  "faceted": {
+   "loci": {
+    "aggregations": {},
+    "boosts": {},
+    "cursor": null,
+    "facet_filters": {},
+    "facets": [
+     "category",
+     "stock.oslo"
+    ],
+    "filter": {
+     "filters": [
+      {
+       "filters": [
+        {
+         "field": "listed",
+         "gt": null,
+         "gte": "2025-12-22T00:00:00Z",
+         "lt": null,
+         "lte": null,
+         "op": "range"
+        },
+        {
+         "field": "stock.paris",
+         "gt": null,
+         "gte": 7,
+         "lt": null,
+         "lte": null,
+         "op": "range"
+        }
+       ],
+       "op": "and"
+      },
+      {
+       "field": "class",
+       "op": "eq",
+       "value": "Bar Stools"
+      },
+      {
+       "field": "stock.berlin",
+       "op": "eq",
+       "value": 6
+      }
+     ],
+     "op": "and"
+    },
+    "fuzzy": false,
+    "group": null,
+    "highlight": false,
+    "limit": 2,
+    "match_limit": 100000,
+    "nested_facets": [],
+    "offset": 0,
+    "prefix": false,
+    "sort": [
+     {
+      "direction": "asc",
+      "field": "price"
+     }
+    ],
+    "synonyms": {},
+    "text": ""
+   },
+   "elastic": {
+    "_source": false,
+    "aggs": {
+     "facet:category": {
+      "aggs": {
+       "values": {
+        "terms": {
+         "field": "category.raw",
+         "size": 100
+        }
+       }
+      },
+      "filter": {
+       "bool": {
+        "filter": []
+       }
+      }
+     },
+     "facet:stock.oslo": {
+      "aggs": {
+       "values": {
+        "terms": {
+         "field": "stock.oslo",
+         "size": 100
+        }
+       }
+      },
+      "filter": {
+       "bool": {
+        "filter": []
+       }
+      }
+     }
+    },
+    "from": 0,
+    "query": {
+     "bool": {
+      "filter": [
+       {
+        "bool": {
+         "filter": [
+          {
+           "bool": {
+            "filter": [
+             {
+              "range": {
+               "listed": {
+                "gte": "2025-12-22T00:00:00Z"
+               }
+              }
+             },
+             {
+              "range": {
+               "stock.paris": {
+                "gte": 7
+               }
+              }
+             }
+            ]
+           }
+          },
+          {
+           "term": {
+            "class.raw": "Bar Stools"
+           }
+          },
+          {
+           "term": {
+            "stock.berlin": 6
+           }
+          }
+         ]
+        }
+       }
+      ]
+     }
+    },
+    "size": 2,
+    "sort": [
+     {
+      "price": {
+       "missing": "_last",
+       "order": "asc"
+      }
+     },
+     {
+      "product_id": "asc"
+     }
+    ],
+    "track_total_hits": true
+   }
+  },
+  "filtered": {
+   "loci": {
+    "aggregations": {},
+    "boosts": {},
+    "cursor": null,
+    "facet_filters": {},
+    "facets": [],
+    "filter": {
+     "field": "price",
+     "gt": null,
+     "gte": 343,
+     "lt": 529,
+     "lte": null,
+     "op": "range"
+    },
+    "fuzzy": false,
+    "group": null,
+    "highlight": false,
+    "limit": 42,
+    "match_limit": 100000,
+    "nested_facets": [],
+    "offset": 0,
+    "prefix": false,
+    "sort": [],
+    "synonyms": {},
+    "text": ""
+   },
+   "elastic": {
+    "_source": false,
+    "from": 0,
+    "query": {
+     "bool": {
+      "filter": [
+       {
+        "range": {
+         "price": {
+          "gte": 343,
+          "lt": 529
+         }
+        }
+       }
+      ]
+     }
+    },
+    "size": 42,
+    "sort": [
+     {
+      "product_id": "asc"
+     }
+    ],
+    "track_total_hits": true
+   }
+  },
+  "grouped": {
+   "loci": {
+    "aggregations": {},
+    "boosts": {},
+    "cursor": null,
+    "facet_filters": {},
+    "facets": [],
+    "filter": {
+     "field": "stock.cluj",
+     "gt": null,
+     "gte": 10,
+     "lt": null,
+     "lte": null,
+     "op": "range"
+    },
+    "fuzzy": false,
+    "group": {
+     "field": "group",
+     "size": 3
+    },
+    "highlight": false,
+    "limit": 36,
+    "match_limit": 100000,
+    "nested_facets": [],
+    "offset": 0,
+    "prefix": false,
+    "sort": [
+     {
+      "direction": "desc",
+      "field": "listed"
+     },
+     {
+      "direction": "asc",
+      "field": "listed"
+     }
+    ],
+    "synonyms": {},
+    "text": ""
+   },
+   "elastic": {
+    "_source": false,
+    "aggs": {
+     "groups": {
+      "aggs": {
+       "count": {
+        "cardinality": {
+         "field": "group",
+         "precision_threshold": 40000
+        }
+       }
+      },
+      "filter": {
+       "bool": {
+        "filter": []
+       }
+      }
+     }
+    },
+    "collapse": {
+     "field": "group",
+     "inner_hits": {
+      "_source": false,
+      "name": "others",
+      "size": 4,
+      "sort": [
+       {
+        "listed": {
+         "missing": "_last",
+         "order": "desc"
+        }
+       },
+       {
+        "listed": {
+         "missing": "_last",
+         "order": "asc"
+        }
+       },
+       {
+        "product_id": "asc"
+       }
+      ]
+     }
+    },
+    "from": 0,
+    "query": {
+     "bool": {
+      "filter": [
+       {
+        "range": {
+         "stock.cluj": {
+          "gte": 10
+         }
+        }
+       }
+      ]
+     }
+    },
+    "size": 36,
+    "sort": [
+     {
+      "listed": {
+       "missing": "_last",
+       "order": "desc"
+      }
+     },
+     {
+      "listed": {
+       "missing": "_last",
+       "order": "asc"
+      }
+     },
+     {
+      "product_id": "asc"
+     }
+    ],
+    "track_total_hits": true
+   }
+  },
+  "multi-select facets": {
+   "loci": {
+    "aggregations": {},
+    "boosts": {},
+    "cursor": null,
+    "facet_filters": {
+     "class": {
+      "field": "class",
+      "op": "eq",
+      "value": "Sofa & Console Tables"
+     },
+     "stock.oslo": {
+      "field": "stock.oslo",
+      "gt": null,
+      "gte": 10,
+      "lt": null,
+      "lte": null,
+      "op": "range"
+     }
+    },
+    "facets": [
+     "class",
+     "category"
+    ],
+    "filter": {
+     "filters": [
+      {
+       "filter": {
+        "field": "class",
+        "op": "prefix",
+        "value": "Kit"
+       },
+       "op": "not"
+      },
+      {
+       "filters": [
+        {
+         "field": "price",
+         "gt": null,
+         "gte": 202,
+         "lt": 358,
+         "lte": null,
+         "op": "range"
+        },
+        {
+         "field": "price",
+         "gt": null,
+         "gte": 35,
+         "lt": 167,
+         "lte": null,
+         "op": "range"
+        },
+        {
+         "field": "category",
+         "op": "eq",
+         "value": "Furniture / Living Room Furniture / Chairs & Seating / Accent Chairs"
+        }
+       ],
+       "op": "and"
+      }
+     ],
+     "op": "or"
+    },
+    "fuzzy": false,
+    "group": null,
+    "highlight": false,
+    "limit": 40,
+    "match_limit": 100000,
+    "nested_facets": [],
+    "offset": 0,
+    "prefix": false,
+    "sort": [
+     {
+      "direction": "desc",
+      "field": "listed"
+     },
+     {
+      "direction": "desc",
+      "field": "price"
+     }
+    ],
+    "synonyms": {},
+    "text": ""
+   },
+   "elastic": {
+    "_source": false,
+    "aggs": {
+     "facet:category": {
+      "aggs": {
+       "values": {
+        "terms": {
+         "field": "category.raw",
+         "size": 100
+        }
+       }
+      },
+      "filter": {
+       "bool": {
+        "filter": [
+         {
+          "term": {
+           "class.raw": "Sofa & Console Tables"
+          }
+         },
+         {
+          "range": {
+           "stock.oslo": {
+            "gte": 10
+           }
+          }
+         }
+        ]
+       }
+      }
+     },
+     "facet:class": {
+      "aggs": {
+       "values": {
+        "terms": {
+         "field": "class.raw",
+         "size": 100
+        }
+       }
+      },
+      "filter": {
+       "bool": {
+        "filter": [
+         {
+          "range": {
+           "stock.oslo": {
+            "gte": 10
+           }
+          }
+         }
+        ]
+       }
+      }
+     }
+    },
+    "from": 0,
+    "post_filter": {
+     "bool": {
+      "filter": [
+       {
+        "term": {
+         "class.raw": "Sofa & Console Tables"
+        }
+       },
+       {
+        "range": {
+         "stock.oslo": {
+          "gte": 10
+         }
+        }
+       }
+      ]
+     }
+    },
+    "query": {
+     "bool": {
+      "filter": [
+       {
+        "bool": {
+         "minimum_should_match": 1,
+         "should": [
+          {
+           "bool": {
+            "must_not": [
+             {
+              "prefix": {
+               "class.raw": "Kit"
+              }
+             }
+            ]
+           }
+          },
+          {
+           "bool": {
+            "filter": [
+             {
+              "range": {
+               "price": {
+                "gte": 202,
+                "lt": 358
+               }
+              }
+             },
+             {
+              "range": {
+               "price": {
+                "gte": 35,
+                "lt": 167
+               }
+              }
+             },
+             {
+              "term": {
+               "category.raw": "Furniture / Living Room Furniture / Chairs & Seating / Accent Chairs"
+              }
+             }
+            ]
+           }
+          }
+         ]
+        }
+       }
+      ]
+     }
+    },
+    "size": 40,
+    "sort": [
+     {
+      "listed": {
+       "missing": "_last",
+       "order": "desc"
+      }
+     },
+     {
+      "price": {
+       "missing": "_last",
+       "order": "desc"
+      }
+     },
+     {
+      "product_id": "asc"
+     }
+    ],
+    "track_total_hits": true
+   }
+  },
+  "nested facets": {
+   "loci": {
+    "aggregations": {},
+    "boosts": {},
+    "cursor": null,
+    "facet_filters": {},
+    "facets": [],
+    "filter": {
+     "filters": [
+      {
+       "field": "price",
+       "gt": null,
+       "gte": 141,
+       "lt": 339,
+       "lte": null,
+       "op": "range"
+      },
+      {
+       "field": "price",
+       "gt": null,
+       "gte": 360,
+       "lt": 437,
+       "lte": null,
+       "op": "range"
+      },
+      {
+       "field": "stock.paris",
+       "gt": null,
+       "gte": 16,
+       "lt": null,
+       "lte": null,
+       "op": "range"
+      }
+     ],
+     "op": "and"
+    },
+    "fuzzy": false,
+    "group": null,
+    "highlight": false,
+    "limit": 48,
+    "match_limit": 100000,
+    "nested_facets": [
+     {
+      "name": "name",
+      "path": "attributes",
+      "value": "value"
+     }
+    ],
+    "offset": 0,
+    "prefix": false,
+    "sort": [
+     {
+      "direction": "desc",
+      "field": "id"
+     }
+    ],
+    "synonyms": {},
+    "text": ""
+   },
+   "elastic": {
+    "_source": false,
+    "aggs": {
+     "nested:additionaltoolsrequirednotincluded": {
+      "aggs": {
+       "objects": {
+        "aggs": {
+         "named": {
+          "aggs": {
+           "values": {
+            "aggs": {
+             "documents": {
+              "reverse_nested": {}
+             }
+            },
+            "terms": {
+             "field": "attributes.value",
+             "order": [
+              {
+               "documents": "desc"
+              },
+              {
+               "_key": "asc"
+              }
+             ],
+             "size": 100
+            }
+           }
+          },
+          "filter": {
+           "term": {
+            "attributes.name": "additionaltoolsrequirednotincluded"
+           }
+          }
+         }
+        },
+        "nested": {
+         "path": "attributes"
+        }
+       }
+      },
+      "filter": {
+       "bool": {
+        "filter": []
+       }
+      }
+     },
+     "nested:adjustableinteriorshelves": {
+      "aggs": {
+       "objects": {
+        "aggs": {
+         "named": {
+          "aggs": {
+           "values": {
+            "aggs": {
+             "documents": {
+              "reverse_nested": {}
+             }
+            },
+            "terms": {
+             "field": "attributes.value",
+             "order": [
+              {
+               "documents": "desc"
+              },
+              {
+               "_key": "asc"
+              }
+             ],
+             "size": 100
+            }
+           }
+          },
+          "filter": {
+           "term": {
+            "attributes.name": "adjustableinteriorshelves"
+           }
+          }
+         }
+        },
+        "nested": {
+         "path": "attributes"
+        }
+       }
+      },
+      "filter": {
+       "bool": {
+        "filter": []
+       }
+      }
+     },
+     "nested:murphybed": {
+      "aggs": {
+       "objects": {
+        "aggs": {
+         "named": {
+          "aggs": {
+           "values": {
+            "aggs": {
+             "documents": {
+              "reverse_nested": {}
+             }
+            },
+            "terms": {
+             "field": "attributes.value",
+             "order": [
+              {
+               "documents": "desc"
+              },
+              {
+               "_key": "asc"
+              }
+             ],
+             "size": 100
+            }
+           }
+          },
+          "filter": {
+           "term": {
+            "attributes.name": "murphybed"
+           }
+          }
+         }
+        },
+        "nested": {
+         "path": "attributes"
+        }
+       }
+      },
+      "filter": {
+       "bool": {
+        "filter": []
+       }
+      }
+     },
+     "nested:overallheight-toptobottom": {
+      "aggs": {
+       "objects": {
+        "aggs": {
+         "named": {
+          "aggs": {
+           "values": {
+            "aggs": {
+             "documents": {
+              "reverse_nested": {}
+             }
+            },
+            "terms": {
+             "field": "attributes.value",
+             "order": [
+              {
+               "documents": "desc"
+              },
+              {
+               "_key": "asc"
+              }
+             ],
+             "size": 100
+            }
+           }
+          },
+          "filter": {
+           "term": {
+            "attributes.name": "overallheight-toptobottom"
+           }
+          }
+         }
+        },
+        "nested": {
+         "path": "attributes"
+        }
+       }
+      },
+      "filter": {
+       "bool": {
+        "filter": []
+       }
+      }
+     },
+     "nested:overalltableheight-toptobottom": {
+      "aggs": {
+       "objects": {
+        "aggs": {
+         "named": {
+          "aggs": {
+           "values": {
+            "aggs": {
+             "documents": {
+              "reverse_nested": {}
+             }
+            },
+            "terms": {
+             "field": "attributes.value",
+             "order": [
+              {
+               "documents": "desc"
+              },
+              {
+               "_key": "asc"
+              }
+             ],
+             "size": 100
+            }
+           }
+          },
+          "filter": {
+           "term": {
+            "attributes.name": "overalltableheight-toptobottom"
+           }
+          }
+         }
+        },
+        "nested": {
+         "path": "attributes"
+        }
+       }
+      },
+      "filter": {
+       "bool": {
+        "filter": []
+       }
+      }
+     },
+     "nested:soffacompliant": {
+      "aggs": {
+       "objects": {
+        "aggs": {
+         "named": {
+          "aggs": {
+           "values": {
+            "aggs": {
+             "documents": {
+              "reverse_nested": {}
+             }
+            },
+            "terms": {
+             "field": "attributes.value",
+             "order": [
+              {
+               "documents": "desc"
+              },
+              {
+               "_key": "asc"
+              }
+             ],
+             "size": 100
+            }
+           }
+          },
+          "filter": {
+           "term": {
+            "attributes.name": "soffacompliant"
+           }
+          }
+         }
+        },
+        "nested": {
+         "path": "attributes"
+        }
+       }
+      },
+      "filter": {
+       "bool": {
+        "filter": []
+       }
+      }
+     },
+     "nested:weightcapacity": {
+      "aggs": {
+       "objects": {
+        "aggs": {
+         "named": {
+          "aggs": {
+           "values": {
+            "aggs": {
+             "documents": {
+              "reverse_nested": {}
+             }
+            },
+            "terms": {
+             "field": "attributes.value",
+             "order": [
+              {
+               "documents": "desc"
+              },
+              {
+               "_key": "asc"
+              }
+             ],
+             "size": 100
+            }
+           }
+          },
+          "filter": {
+           "term": {
+            "attributes.name": "weightcapacity"
+           }
+          }
+         }
+        },
+        "nested": {
+         "path": "attributes"
+        }
+       }
+      },
+      "filter": {
+       "bool": {
+        "filter": []
+       }
+      }
+     },
+     "nested:weightcapacitygreaterthan250lbs": {
+      "aggs": {
+       "objects": {
+        "aggs": {
+         "named": {
+          "aggs": {
+           "values": {
+            "aggs": {
+             "documents": {
+              "reverse_nested": {}
+             }
+            },
+            "terms": {
+             "field": "attributes.value",
+             "order": [
+              {
+               "documents": "desc"
+              },
+              {
+               "_key": "asc"
+              }
+             ],
+             "size": 100
+            }
+           }
+          },
+          "filter": {
+           "term": {
+            "attributes.name": "weightcapacitygreaterthan250lbs"
+           }
+          }
+         }
+        },
+        "nested": {
+         "path": "attributes"
+        }
+       }
+      },
+      "filter": {
+       "bool": {
+        "filter": []
+       }
+      }
+     }
+    },
+    "from": 0,
+    "query": {
+     "bool": {
+      "filter": [
+       {
+        "bool": {
+         "filter": [
+          {
+           "range": {
+            "price": {
+             "gte": 141,
+             "lt": 339
+            }
+           }
+          },
+          {
+           "range": {
+            "price": {
+             "gte": 360,
+             "lt": 437
+            }
+           }
+          },
+          {
+           "range": {
+            "stock.paris": {
+             "gte": 16
+            }
+           }
+          }
+         ]
+        }
+       }
+      ]
+     }
+    },
+    "size": 48,
+    "sort": [
+     {
+      "product_id": {
+       "missing": "_last",
+       "order": "desc"
+      }
+     },
+     {
+      "product_id": "asc"
+     }
+    ],
+    "track_total_hits": true
+   }
+  }
+ },
+ "text": {
+  "wands_whole_queries": {
+   "size": 10,
+   "track_total_hits": true,
+   "query": {
+    "multi_match": {
+     "query": "<text>",
+     "type": "most_fields",
+     "fields": [
+      "title^2",
+      "description",
+      "features",
+      "class",
+      "category"
+     ]
+    }
+   }
+  },
+  "wands_first_letters": {
+   "size": 10,
+   "track_total_hits": true,
+   "query": {
+    "multi_match": {
+     "query": "<text>",
+     "type": "most_fields",
+     "fields": [
+      "title^2",
+      "description",
+      "features",
+      "class",
+      "category",
+      "title.starts"
+     ]
+    }
+   }
+  },
+  "wands_typos": {
+   "size": 10,
+   "track_total_hits": true,
+   "query": {
+    "multi_match": {
+     "query": "<text>",
+     "type": "most_fields",
+     "fields": [
+      "title^2",
+      "description",
+      "features",
+      "class",
+      "category"
+     ],
+     "fuzziness": "AUTO"
+    }
+   }
+  },
+  "esci_fields": [
+   "title^2",
+   "description",
+   "bullets",
+   "brand",
+   "color"
+  ]
+ }
+}

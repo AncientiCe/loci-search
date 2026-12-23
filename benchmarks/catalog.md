@@ -31,6 +31,130 @@ The dataset is recognized by its files, and each one gets its own index, `wands`
 
 The command loads each index when it is missing, streaming the products to both engines in batches of 1,000, and merges the Elasticsearch index to one segment. It scores one pass over the queries, then times `--rounds` more passes. Each listing runs `20 × rounds` times on each engine. The report also checks whether both engines return the same total and the same first 100 facet buckets for every listing.
 
+## Whole catalog: listings, typing, typos and many clients
+
+Run on 2026-12-23 at commit 1c794f9 with Elasticsearch 8.19.25, on the same machine as the runs below. These two commands go further than `catalog-bench`. The products gain what a shop adds: attributes come from the data, while variant groups, prices, listing dates and stock in four shops are made up from a fixed seed, since no public set has them.
+
+- `loci catalog-compare` generates listings from the products themselves and checks that both engines return the same IDs in the same order, the same totals, groups and facet counts. It then scores judged queries whole, cut off after 1 to 6 letters, and with one or two typos, always against the judgements of the whole query.
+- `loci catalog-pressure` asks both engines over HTTP with 1, 4, 8 and 16 clients, with and without steady price and stock changes, and rebuilds the index behind an alias while clients search.
+
+Ranking settings were chosen on WANDS, so ESCI is the held-out test. The raw reports are [WANDS](catalog/wands-compare.json), [ESCI](catalog/esci-compare.json) and [many clients](catalog/wands-pressure.json). [Elasticsearch's index settings, mappings and one request per kind of listing](catalog/elasticsearch.json) are beside them.
+
+**Where Loci wins:** text search at any number of clients, Recall@100 on both sets, whole queries and typos on ESCI, the first letters on WANDS, deep pages, memory, and the time until a change shows. **Where it loses:** typos on WANDS, most listings with filters, facets or groups, the speed of search as you type, load time, rebuild time and disk size.
+
+### Do listings agree?
+
+Yes: all 1,000 on WANDS and all 300 on ESCI. For two WANDS listings Elasticsearch's `cardinality` estimated the number of groups slightly wrong; counted exactly, it agrees with Loci. Sorts by a language's rules were not compared, because Elasticsearch needs its ICU plugin for them.
+
+The second run of each listing is timed. Loci runs in process here and Elasticsearch over HTTP.
+
+WANDS, 42,994 products:
+
+| Listings | Identical | Loci p50 / p95 / p99 ms | Elasticsearch p50 / p95 / p99 ms |
+| --- | ---: | ---: | ---: |
+| Deep page | 164 of 164 | 1.9 / 13.7 / 18.3 | 6.1 / 21.8 / 36.0 |
+| Faceted | 168 of 168 | 3.1 / 16.5 / 25.2 | 3.4 / 8.6 / 11.6 |
+| Filtered | 168 of 168 | 4.0 / 16.6 / 25.8 | 2.2 / 4.7 / 7.0 |
+| Grouped | 151 of 151 | 11.9 / 25.3 / 37.1 | 4.4 / 10.1 / 12.3 |
+| Multi-select facets | 186 of 186 | 6.8 / 43.9 / 68.0 | 2.5 / 7.0 / 8.6 |
+| Nested facets | 163 of 163 | 38.2 / 94.5 / 100.4 | 41.3 / 300.0 / 308.6 |
+
+ESCI, 1,215,854 products:
+
+| Listings | Identical | Loci p50 / p95 / p99 ms | Elasticsearch p50 / p95 / p99 ms |
+| --- | ---: | ---: | ---: |
+| Deep page | 40 of 40 | 28.7 / 608.1 / 1435.3 | 274.9 / 949.3 / 1213.0 |
+| Faceted | 48 of 48 | 78.5 / 683.8 / 3351.5 | 7.7 / 148.9 / 206.5 |
+| Filtered | 47 of 47 | 11.4 / 1051.9 / 1953.2 | 2.9 / 40.3 / 50.3 |
+| Grouped | 56 of 56 | 239.7 / 796.0 / 3361.0 | 31.6 / 133.2 / 140.1 |
+| Multi-select facets | 66 of 66 | 186.4 / 844.3 / 1306.8 | 6.7 / 66.5 / 100.2 |
+| Nested facets | 43 of 43 | 85.5 / 574.2 / 950.3 | 16.9 / 219.5 / 468.3 |
+
+Loci's slow listings are filters that keep most of the catalog, such as "has a price" or "listed since February". It counts every match. The slowest took 3.4 s on ESCI.
+
+### Ranking
+
+nDCG@10 for the same queries on both engines:
+
+| Queries | Loci | Elasticsearch | Difference, 95% interval | Loci p50 / p99 ms | Elasticsearch p50 / p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| WANDS, whole | 0.689 | 0.697 | −0.028 to +0.012 | 0.6 / 2.0 | 7.0 / 16.7 |
+| WANDS, first letter | 0.018 | 0.006 | +0.005 to +0.019 | 10.0 / 20.7 | 5.5 / 7.8 |
+| WANDS, first 2 letters | 0.054 | 0.038 | +0.005 to +0.028 | 7.9 / 16.7 | 4.5 / 7.3 |
+| WANDS, first 3 letters | 0.165 | 0.137 | +0.013 to +0.044 | 7.5 / 15.3 | 4.2 / 7.4 |
+| WANDS, first 4 letters | 0.242 | 0.226 | +0.001 to +0.032 | 7.2 / 14.9 | 4.0 / 6.6 |
+| WANDS, first 5 letters | 0.276 | 0.258 | +0.001 to +0.036 | 7.7 / 18.6 | 4.0 / 9.4 |
+| WANDS, first 6 letters | 0.310 | 0.290 | +0.001 to +0.037 | 8.3 / 19.4 | 4.4 / 9.3 |
+| WANDS, one typo | 0.676 | 0.715 | −0.061 to −0.018 | 9.6 / 31.8 | 17.8 / 46.7 |
+| WANDS, two typos | 0.657 | 0.686 | −0.049 to −0.008 | 10.3 / 30.7 | 17.4 / 43.2 |
+| ESCI, whole | 0.241 | 0.201 | +0.029 to +0.051 | 5.8 / 40.9 | 18.2 / 211.0 |
+| ESCI, first letter | 0.000 | 0.000 | +0.000 to +0.000 | 250.2 / 609.5 | 41.5 / 98.2 |
+| ESCI, first 2 letters | 0.000 | 0.000 | −0.001 to +0.001 | 179.9 / 465.4 | 10.9 / 81.9 |
+| ESCI, first 3 letters | 0.007 | 0.007 | −0.003 to +0.002 | 162.6 / 456.0 | 6.1 / 103.6 |
+| ESCI, first 4 letters | 0.022 | 0.022 | −0.003 to +0.005 | 163.2 / 455.2 | 6.6 / 101.1 |
+| ESCI, first 5 letters | 0.035 | 0.032 | −0.001 to +0.008 | 171.5 / 555.8 | 8.0 / 119.1 |
+| ESCI, first 6 letters | 0.047 | 0.043 | −0.002 to +0.011 | 178.8 / 572.9 | 9.2 / 115.7 |
+| ESCI, one typo | 0.218 | 0.172 | +0.034 to +0.058 | 90.6 / 256.9 | 67.9 / 334.3 |
+| ESCI, two typos | 0.199 | 0.163 | +0.026 to +0.047 | 95.3 / 260.1 | 65.8 / 319.5 |
+
+On WANDS, Loci is significantly worse with typos. Everywhere else it is better or not significantly different. One typed letter says too little on ESCI for either engine to find a judged product.
+
+Recall@100 of the products judged Exact or E, for whole queries: WANDS 0.658 against 0.611 (+0.028 to +0.068, 379 queries), ESCI 0.469 against 0.414 (+0.043 to +0.067, 996 queries).
+
+### Many clients
+
+WANDS over HTTP: searches per second, with p50 / p95 / p99 ms. Each cell ran three seconds. Under writes, each engine also changed the price and stock of 200 products a second.
+
+| Queries | Writes | Engine | 1 client | 4 clients | 8 clients | 16 clients |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| Text | no | Loci | 743/s (1.3 / 2.0 / 2.5) | 2,969/s (1.3 / 2.1 / 2.5) | 4,920/s (1.6 / 2.5 / 3.1) | 6,595/s (2.3 / 3.9 / 4.8) |
+| Text | no | Elasticsearch | 269/s (3.3 / 7.3 / 9.2) | 1,057/s (3.3 / 7.5 / 10.1) | 1,758/s (4.0 / 9.4 / 12.8) | 2,425/s (5.6 / 14.1 / 18.9) |
+| Text | yes | Loci | 702/s (1.3 / 2.1 / 2.5) | 2,767/s (1.3 / 2.2 / 2.6) | 4,661/s (1.6 / 2.6 / 3.2) | 5,938/s (2.5 / 4.2 / 5.6) |
+| Text | yes | Elasticsearch | 147/s (6.0 / 12.8 / 16.7) | 511/s (7.0 / 14.1 / 18.6) | 1,124/s (6.2 / 13.9 / 18.4) | 1,983/s (6.7 / 16.6 / 22.0) |
+| Typing | no | Loci | 121/s (8.1 / 15.9 / 18.7) | 397/s (10.0 / 19.5 / 23.6) | 606/s (13.1 / 25.9 / 30.6) | 589/s (26.6 / 55.0 / 67.2) |
+| Typing | no | Elasticsearch | 554/s (1.6 / 3.2 / 4.8) | 2,113/s (1.6 / 3.4 / 5.2) | 3,319/s (2.1 / 4.5 / 6.8) | 4,044/s (3.5 / 7.2 / 10.0) |
+| Typing | yes | Loci | 115/s (8.2 / 16.0 / 18.6) | 380/s (10.1 / 19.7 / 24.1) | 550/s (13.5 / 28.0 / 35.2) | 555/s (27.3 / 56.3 / 67.8) |
+| Typing | yes | Elasticsearch | 312/s (2.7 / 5.3 / 7.4) | 1,003/s (3.4 / 6.6 / 9.2) | 2,133/s (3.2 / 6.5 / 9.6) | 3,258/s (4.2 / 9.1 / 12.7) |
+| Filtered | no | Loci | 55/s (6.9 / 77.1 / 84.1) | 173/s (6.7 / 109.6 / 122.8) | 206/s (9.8 / 181.3 / 216.2) | 189/s (15.1 / 433.1 / 498.4) |
+| Filtered | no | Elasticsearch | 389/s (2.4 / 5.0 / 7.1) | 1,381/s (2.6 / 5.7 / 7.7) | 1,881/s (3.8 / 8.2 / 10.7) | 1,931/s (7.6 / 16.0 / 19.8) |
+| Filtered | yes | Loci | 52/s (6.9 / 76.7 / 81.8) | 157/s (7.3 / 115.9 / 130.3) | 191/s (10.5 / 189.1 / 222.2) | 183/s (19.0 / 431.5 / 500.6) |
+| Filtered | yes | Elasticsearch | 350/s (2.6 / 5.4 / 7.5) | 1,258/s (2.8 / 6.0 / 8.1) | 1,754/s (4.0 / 8.6 / 11.7) | 1,892/s (7.5 / 15.4 / 19.6) |
+| Faceted | no | Loci | 122/s (5.9 / 19.5 / 28.0) | 461/s (6.3 / 21.3 / 29.6) | 739/s (7.8 / 26.7 / 37.6) | 800/s (14.9 / 50.1 / 66.5) |
+| Faceted | no | Elasticsearch | 229/s (3.8 / 8.7 / 10.6) | 865/s (4.0 / 9.4 / 12.3) | 1,346/s (5.3 / 12.3 / 16.1) | 1,607/s (9.2 / 19.8 / 24.3) |
+| Faceted | yes | Loci | 116/s (6.1 / 19.9 / 27.7) | 435/s (6.6 / 21.7 / 30.1) | 684/s (8.5 / 28.0 / 39.6) | 716/s (16.5 / 52.2 / 68.4) |
+| Faceted | yes | Elasticsearch | 219/s (4.0 / 8.9 / 10.8) | 809/s (4.2 / 9.8 / 12.0) | 1,250/s (5.5 / 12.6 / 16.3) | 1,476/s (9.5 / 20.7 / 25.7) |
+| Grouped | no | Loci | 37/s (16.9 / 90.8 / 102.6) | 112/s (23.3 / 119.2 / 144.1) | 147/s (32.8 / 188.7 / 225.1) | 134/s (61.2 / 455.6 / 510.4) |
+| Grouped | no | Elasticsearch | 197/s (4.4 / 10.4 / 11.8) | 701/s (5.1 / 11.9 / 13.6) | 1,018/s (7.0 / 16.3 / 19.9) | 1,217/s (12.1 / 27.3 / 33.7) |
+| Grouped | yes | Loci | 35/s (17.6 / 90.2 / 101.5) | 109/s (23.5 / 123.2 / 145.7) | 143/s (33.7 / 189.3 / 218.7) | 130/s (63.2 / 463.7 / 525.4) |
+| Grouped | yes | Elasticsearch | 167/s (5.1 / 11.8 / 14.6) | 578/s (5.9 / 14.0 / 18.3) | 772/s (9.1 / 20.9 / 28.2) | 842/s (16.4 / 39.4 / 51.7) |
+
+At 16 clients Loci answers 2.7 times as many text searches as Elasticsearch, and 10 times fewer filtered listings. The clients shared the machine with both servers. Beyond 8 clients Loci's listings gain nothing.
+
+| | Loci | Elasticsearch |
+| --- | ---: | ---: |
+| Stock change until a filtered listing shows it, p50 / p99 | 5.7 / 7.1 ms | 1,016 / 1,064 ms |
+| Rebuild behind an alias, four clients searching | 282 s | 22 s |
+| Searches during the rebuild, p50 / p95 / p99 | 3.4 / 57.0 / 125.6 ms | 4.1 / 10.4 / 14.6 ms |
+| Failed searches during the rebuild | 0 of 94,048 | 0 of 18,767 |
+| Loading WANDS, nothing else running | 81 s | not measured |
+| Loading ESCI, nothing else running | 1,407 s | 230 s |
+| WANDS on disk | 1.27 GB | 0.15 GB |
+| ESCI on disk | 8.9 GB | 1.7 GB |
+| Memory after the run, peak | 105 MB, 291 MB | 4.9 GB (4 GB heap) |
+
+Elasticsearch shows a change at its next refresh, once a second by default. Its memory is mostly the heap this benchmark gives it. Its ESCI load is from a run earlier that night, on the same data. Loci loads slowly because a batch rewrites an index page for almost every word in it.
+
+The first run of `catalog-pressure` found faults that a single client never met, all fixed before these figures. Every search with more results than its page waited for the disk to save its cursor, so Loci answered about 65 text searches a second however many clients asked. A request that found all workers busy was refused at once. During a rebuild four searches failed because writes took too long, and SQLite's log reached 4.3 GB.
+
+```sh
+loci catalog-compare --dataset wands/ --db runs/wands/catalog.sqlite \
+  --elastic-url http://127.0.0.1:9200/ --listings 1000 --out runs/wands/compare.json
+# catalog-pressure changes the catalog and leaves the rebuilt index in it: serve a copy.
+loci serve --bind 127.0.0.1:7717 --data runs/wands &
+loci catalog-pressure --dataset wands/ --db runs/wands/catalog.sqlite --loci-url http://127.0.0.1:7717 \
+  --elastic-url http://127.0.0.1:9200 --rebuild --out runs/wands/pressure.json
+```
+
 ## WANDS results
 
 Run on 2026-12-22 at commit 1c1c716 with Elasticsearch 8.19.25 on Windows 11 (16 CPUs). Elasticsearch ran in a Docker Desktop VM with a 4 GB heap. Loci ran in process on the host, while Elasticsearch was reached over HTTP. Elasticsearch's own `took` therefore appears beside its wall time; `took` leaves out the HTTP round trip.

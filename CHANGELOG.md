@@ -3,6 +3,7 @@
 ## Unreleased
 
 - The catalog's write-ahead log no longer grows without end while searches never pause. SQLite starts the log over only when a write finds no search reading, and in a rebuild of WANDS under four clients it reached 4.3 GB. A write that finds it longer than 512 MB now empties it.
+- Two commands compare a whole catalog with Elasticsearch. `loci catalog-compare` checks that generated listings return the same answers and scores whole, half-typed and misspelled queries; `loci catalog-pressure` measures 1 to 16 clients, steady writes and a rebuild. All 1,000 listings on WANDS and 300 on ESCI matched. Loci answered 2.7 times as many text searches as Elasticsearch at 16 clients, and lost on typos on WANDS, broad filtered listings, and load time. The results are in [Catalog search](benchmarks/catalog.md).
 - Bulk writes under searches are about twice as fast. A write keeps up to 256 MB of index pages in memory until it commits, instead of SQLite's 2 MB. Loading 10,000 WANDS products in batches of 250 while four threads searched went from 47 to 22 s.
 - A search no longer fails with "database is locked" when other writes take long. It answers after waiting at most two seconds to record that its cursor is live; without that record, the cursor goes stale if the index changes.
 - `loci serve` keeps its database connections open between requests. An HTTP search opened the catalog about five times, each with an empty cache. On WANDS with 16 clients, text search over HTTP went from 535 to 6,700 searches a second.

@@ -1,0 +1,778 @@
+{
+ "dataset": "ESCI",
+ "documents": 1215854,
+ "elastic_version": "8.19.25",
+ "loci_load_seconds": 1406.5495493,
+ "elastic_load_seconds": null,
+ "listings": {
+  "deep page": {
+   "listings": 40,
+   "identical": 40,
+   "recounted_groups": 0,
+   "loci": {
+    "requests": 40,
+    "mean_ms": 142.54754499999999,
+    "p50_ms": 28.718600000000002,
+    "p95_ms": 608.1148,
+    "p99_ms": 1435.2803000000001
+   },
+   "elastic": {
+    "requests": 40,
+    "mean_ms": 369.70840250000003,
+    "p50_ms": 274.92810000000003,
+    "p95_ms": 949.2905000000001,
+    "p99_ms": 1213.0175000000002,
+    "took_p50_ms": 273.0,
+    "took_p95_ms": 947.0
+   }
+  },
+  "faceted": {
+   "listings": 48,
+   "identical": 48,
+   "recounted_groups": 0,
+   "loci": {
+    "requests": 48,
+    "mean_ms": 273.7259958333334,
+    "p50_ms": 78.5352,
+    "p95_ms": 683.8069,
+    "p99_ms": 3351.5461
+   },
+   "elastic": {
+    "requests": 48,
+    "mean_ms": 41.43126875000001,
+    "p50_ms": 7.732100000000001,
+    "p95_ms": 148.85989999999998,
+    "p99_ms": 206.5144,
+    "took_p50_ms": 6.0,
+    "took_p95_ms": 146.0
+   }
+  },
+  "filtered": {
+   "listings": 47,
+   "identical": 47,
+   "recounted_groups": 0,
+   "loci": {
+    "requests": 47,
+    "mean_ms": 185.7979319148936,
+    "p50_ms": 11.4106,
+    "p95_ms": 1051.9383,
+    "p99_ms": 1953.1678000000002
+   },
+   "elastic": {
+    "requests": 47,
+    "mean_ms": 9.814397872340429,
+    "p50_ms": 2.8836999999999997,
+    "p95_ms": 40.2622,
+    "p99_ms": 50.267399999999995,
+    "took_p50_ms": 1.0,
+    "took_p95_ms": 38.0
+   }
+  },
+  "grouped": {
+   "listings": 56,
+   "identical": 56,
+   "recounted_groups": 0,
+   "loci": {
+    "requests": 56,
+    "mean_ms": 395.9586428571428,
+    "p50_ms": 239.7478,
+    "p95_ms": 796.0491,
+    "p99_ms": 3361.014
+   },
+   "elastic": {
+    "requests": 56,
+    "mean_ms": 42.458030357142846,
+    "p50_ms": 31.563599999999997,
+    "p95_ms": 133.2061,
+    "p99_ms": 140.0837,
+    "took_p50_ms": 29.0,
+    "took_p95_ms": 130.0
+   }
+  },
+  "multi-select facets": {
+   "listings": 66,
+   "identical": 66,
+   "recounted_groups": 0,
+   "loci": {
+    "requests": 66,
+    "mean_ms": 289.18085454545457,
+    "p50_ms": 186.35940000000002,
+    "p95_ms": 844.279,
+    "p99_ms": 1306.7622999999999
+   },
+   "elastic": {
+    "requests": 66,
+    "mean_ms": 17.950446969696973,
+    "p50_ms": 6.7323,
+    "p95_ms": 66.482,
+    "p99_ms": 100.2219,
+    "took_p50_ms": 5.0,
+    "took_p95_ms": 65.0
+   }
+  },
+  "nested facets": {
+   "listings": 43,
+   "identical": 43,
+   "recounted_groups": 0,
+   "loci": {
+    "requests": 43,
+    "mean_ms": 147.29162325581393,
+    "p50_ms": 85.4578,
+    "p95_ms": 574.2043,
+    "p99_ms": 950.3461
+   },
+   "elastic": {
+    "requests": 43,
+    "mean_ms": 58.040227906976746,
+    "p50_ms": 16.941399999999998,
+    "p95_ms": 219.5337,
+    "p99_ms": 468.2554,
+    "took_p50_ms": 14.0,
+    "took_p95_ms": 217.0
+   }
+  }
+ },
+ "differences": [],
+ "slowest": [
+  [
+   3361.014,
+   {
+    "aggregations": {},
+    "boosts": {},
+    "cursor": null,
+    "facet_filters": {},
+    "facets": [],
+    "filter": {
+     "field": "price",
+     "op": "exists"
+    },
+    "fuzzy": false,
+    "group": {
+     "field": "group",
+     "size": 0
+    },
+    "highlight": false,
+    "limit": 17,
+    "match_limit": 100000,
+    "nested_facets": [],
+    "offset": 0,
+    "prefix": false,
+    "sort": [
+     {
+      "direction": "asc",
+      "field": "brand"
+     }
+    ],
+    "synonyms": {},
+    "text": ""
+   }
+  ],
+  [
+   3351.5461,
+   {
+    "aggregations": {},
+    "boosts": {},
+    "cursor": null,
+    "facet_filters": {},
+    "facets": [
+     "brand",
+     "color"
+    ],
+    "filter": {
+     "field": "price",
+     "op": "exists"
+    },
+    "fuzzy": false,
+    "group": null,
+    "highlight": false,
+    "limit": 17,
+    "match_limit": 100000,
+    "nested_facets": [],
+    "offset": 0,
+    "prefix": false,
+    "sort": [
+     {
+      "direction": "asc",
+      "field": "price"
+     }
+    ],
+    "synonyms": {},
+    "text": ""
+   }
+  ],
+  [
+   2526.0625999999997,
+   {
+    "aggregations": {},
+    "boosts": {},
+    "cursor": null,
+    "facet_filters": {},
+    "facets": [],
+    "filter": {
+     "field": "brand",
+     "op": "exists"
+    },
+    "fuzzy": false,
+    "group": {
+     "field": "group",
+     "size": 3
+    },
+    "highlight": false,
+    "limit": 24,
+    "match_limit": 100000,
+    "nested_facets": [],
+    "offset": 0,
+    "prefix": false,
+    "sort": [
+     {
+      "direction": "asc",
+      "field": "stock.paris"
+     },
+     {
+      "direction": "asc",
+      "field": "id"
+     }
+    ],
+    "synonyms": {},
+    "text": ""
+   }
+  ],
+  [
+   1953.1678000000002,
+   {
+    "aggregations": {},
+    "boosts": {},
+    "cursor": null,
+    "facet_filters": {},
+    "facets": [],
+    "filter": {
+     "field": "listed",
+     "gt": null,
+     "gte": "2025-02-10T00:00:00Z",
+     "lt": null,
+     "lte": null,
+     "op": "range"
+    },
+    "fuzzy": false,
+    "group": null,
+    "highlight": false,
+    "limit": 15,
+    "match_limit": 100000,
+    "nested_facets": [],
+    "offset": 0,
+    "prefix": false,
+    "sort": [],
+    "synonyms": {},
+    "text": ""
+   }
+  ],
+  [
+   1435.2803000000001,
+   {
+    "aggregations": {},
+    "boosts": {},
+    "cursor": null,
+    "facet_filters": {},
+    "facets": [],
+    "filter": {
+     "field": "listed",
+     "gt": null,
+     "gte": "2025-04-29T00:00:00Z",
+     "lt": null,
+     "lte": null,
+     "op": "range"
+    },
+    "fuzzy": false,
+    "group": null,
+    "highlight": false,
+    "limit": 11,
+    "match_limit": 100000,
+    "nested_facets": [],
+    "offset": 84347,
+    "prefix": false,
+    "sort": [],
+    "synonyms": {},
+    "text": ""
+   }
+  ],
+  [
+   1356.9184,
+   {
+    "aggregations": {},
+    "boosts": {},
+    "cursor": null,
+    "facet_filters": {},
+    "facets": [],
+    "filter": {
+     "field": "listed",
+     "gt": null,
+     "gte": "2025-04-12T00:00:00Z",
+     "lt": null,
+     "lte": null,
+     "op": "range"
+    },
+    "fuzzy": false,
+    "group": null,
+    "highlight": false,
+    "limit": 38,
+    "match_limit": 100000,
+    "nested_facets": [],
+    "offset": 0,
+    "prefix": false,
+    "sort": [
+     {
+      "direction": "desc",
+      "field": "price"
+     },
+     {
+      "direction": "asc",
+      "field": "listed"
+     }
+    ],
+    "synonyms": {},
+    "text": ""
+   }
+  ],
+  [
+   1306.7622999999999,
+   {
+    "aggregations": {},
+    "boosts": {},
+    "cursor": null,
+    "facet_filters": {
+     "color": {
+      "field": "color",
+      "op": "eq",
+      "value": "wood"
+     },
+     "stock.cluj": {
+      "field": "stock.cluj",
+      "gt": null,
+      "gte": 5,
+      "lt": null,
+      "lte": null,
+      "op": "range"
+     }
+    },
+    "facets": [
+     "brand",
+     "color"
+    ],
+    "filter": {
+     "filters": [
+      {
+       "filters": [
+        {
+         "field": "stock.cluj",
+         "op": "eq",
+         "value": 3
+        },
+        {
+         "field": "stock.paris",
+         "op": "eq",
+         "value": 4
+        },
+        {
+         "field": "price",
+         "op": "exists"
+        }
+       ],
+       "op": "or"
+      },
+      {
+       "filters": [
+        {
+         "filter": {
+          "filters": [
+           {
+            "field": "name",
+            "op": "eq",
+            "value": "brand"
+           },
+           {
+            "field": "value",
+            "op": "eq",
+            "value": "Healthcom"
+           }
+          ],
+          "op": "and"
+         },
+         "op": "nested",
+         "path": "attributes"
+        },
+        {
+         "field": "brand",
+         "op": "eq",
+         "value": "Microsoft"
+        },
+        {
+         "field": "price",
+         "gt": null,
+         "gte": 43,
+         "lt": 83,
+         "lte": null,
+         "op": "range"
+        }
+       ],
+       "op": "or"
+      }
+     ],
+     "op": "and"
+    },
+    "fuzzy": false,
+    "group": null,
+    "highlight": false,
+    "limit": 9,
+    "match_limit": 100000,
+    "nested_facets": [],
+    "offset": 0,
+    "prefix": false,
+    "sort": [
+     {
+      "direction": "asc",
+      "field": "listed"
+     }
+    ],
+    "synonyms": {},
+    "text": ""
+   }
+  ],
+  [
+   1090.0433999999998,
+   {
+    "aggregations": {},
+    "boosts": {},
+    "cursor": null,
+    "facet_filters": {},
+    "facets": [],
+    "filter": {
+     "filter": {
+      "field": "price",
+      "gt": null,
+      "gte": 218,
+      "lt": 247,
+      "lte": null,
+      "op": "range"
+     },
+     "op": "not"
+    },
+    "fuzzy": false,
+    "group": null,
+    "highlight": false,
+    "limit": 36,
+    "match_limit": 100000,
+    "nested_facets": [],
+    "offset": 301099,
+    "prefix": false,
+    "sort": [],
+    "synonyms": {},
+    "text": ""
+   }
+  ],
+  [
+   1051.9383,
+   {
+    "aggregations": {},
+    "boosts": {},
+    "cursor": null,
+    "facet_filters": {},
+    "facets": [],
+    "filter": {
+     "field": "listed",
+     "gt": null,
+     "gte": "2025-05-15T00:00:00Z",
+     "lt": null,
+     "lte": null,
+     "op": "range"
+    },
+    "fuzzy": false,
+    "group": null,
+    "highlight": false,
+    "limit": 23,
+    "match_limit": 100000,
+    "nested_facets": [],
+    "offset": 0,
+    "prefix": false,
+    "sort": [],
+    "synonyms": {},
+    "text": ""
+   }
+  ],
+  [
+   1049.5192,
+   {
+    "aggregations": {},
+    "boosts": {},
+    "cursor": null,
+    "facet_filters": {},
+    "facets": [],
+    "filter": {
+     "field": "color",
+     "op": "exists"
+    },
+    "fuzzy": false,
+    "group": null,
+    "highlight": false,
+    "limit": 30,
+    "match_limit": 100000,
+    "nested_facets": [],
+    "offset": 0,
+    "prefix": false,
+    "sort": [
+     {
+      "direction": "asc",
+      "field": "brand"
+     }
+    ],
+    "synonyms": {},
+    "text": ""
+   }
+  ]
+ ],
+ "typing": {
+  "1 typos": {
+   "queries": 956,
+   "loci_ndcg10": 0.21803555156382318,
+   "elastic_ndcg10": 0.17224758481089952,
+   "difference": {
+    "mean": 0.0457879667529237,
+    "lower_95": 0.033903445566165404,
+    "upper_95": 0.05761394513471859
+   },
+   "loci": {
+    "requests": 956,
+    "mean_ms": 102.57709361924682,
+    "p50_ms": 90.5632,
+    "p95_ms": 199.5952,
+    "p99_ms": 256.8816
+   },
+   "elastic": {
+    "requests": 956,
+    "mean_ms": 94.714161087866,
+    "p50_ms": 67.9435,
+    "p95_ms": 245.32680000000002,
+    "p99_ms": 334.2532,
+    "took_p50_ms": 66.0,
+    "took_p95_ms": 243.0
+   }
+  },
+  "2 typos": {
+   "queries": 950,
+   "loci_ndcg10": 0.19929577812303023,
+   "elastic_ndcg10": 0.162888767887401,
+   "difference": {
+    "mean": 0.0364070102356292,
+    "lower_95": 0.02600605433789916,
+    "upper_95": 0.04713050494947233
+   },
+   "loci": {
+    "requests": 950,
+    "mean_ms": 106.33074284210524,
+    "p50_ms": 95.332,
+    "p95_ms": 203.6529,
+    "p99_ms": 260.1105
+   },
+   "elastic": {
+    "requests": 950,
+    "mean_ms": 92.11318852631584,
+    "p50_ms": 65.8344,
+    "p95_ms": 236.147,
+    "p99_ms": 319.5301,
+    "took_p50_ms": 63.0,
+    "took_p95_ms": 233.0
+   }
+  },
+  "first 1 letters": {
+   "queries": 996,
+   "loci_ndcg10": 0.0,
+   "elastic_ndcg10": 0.0,
+   "difference": {
+    "mean": 0.0,
+    "lower_95": 0.0,
+    "upper_95": 0.0
+   },
+   "loci": {
+    "requests": 996,
+    "mean_ms": 315.7206688755019,
+    "p50_ms": 250.1988,
+    "p95_ms": 587.3726,
+    "p99_ms": 609.471
+   },
+   "elastic": {
+    "requests": 996,
+    "mean_ms": 42.435381927710864,
+    "p50_ms": 41.4991,
+    "p95_ms": 64.9889,
+    "p99_ms": 98.2089,
+    "took_p50_ms": 39.0,
+    "took_p95_ms": 63.0
+   }
+  },
+  "first 2 letters": {
+   "queries": 974,
+   "loci_ndcg10": 0.0004948239371683247,
+   "elastic_ndcg10": 0.00037618365915285094,
+   "difference": {
+    "mean": 0.00011864027801547389,
+    "lower_95": -0.0009106594312851292,
+    "upper_95": 0.0010718766779082322
+   },
+   "loci": {
+    "requests": 974,
+    "mean_ms": 208.96284322381936,
+    "p50_ms": 179.9074,
+    "p95_ms": 415.63030000000003,
+    "p99_ms": 465.36220000000003
+   },
+   "elastic": {
+    "requests": 974,
+    "mean_ms": 14.104654004106795,
+    "p50_ms": 10.8513,
+    "p95_ms": 35.2244,
+    "p99_ms": 81.869,
+    "took_p50_ms": 8.0,
+    "took_p95_ms": 33.0
+   }
+  },
+  "first 3 letters": {
+   "queries": 951,
+   "loci_ndcg10": 0.006688216905396669,
+   "elastic_ndcg10": 0.007125394372913122,
+   "difference": {
+    "mean": -0.0004371774675164508,
+    "lower_95": -0.0030477574683625396,
+    "upper_95": 0.001993775579795869
+   },
+   "loci": {
+    "requests": 951,
+    "mean_ms": 183.52885289169333,
+    "p50_ms": 162.5591,
+    "p95_ms": 390.2448,
+    "p99_ms": 455.9904
+   },
+   "elastic": {
+    "requests": 951,
+    "mean_ms": 10.042732492113567,
+    "p50_ms": 6.1118,
+    "p95_ms": 22.2405,
+    "p99_ms": 103.63329999999999,
+    "took_p50_ms": 4.0,
+    "took_p95_ms": 20.0
+   }
+  },
+  "first 4 letters": {
+   "queries": 872,
+   "loci_ndcg10": 0.022478919769386024,
+   "elastic_ndcg10": 0.02177385388903353,
+   "difference": {
+    "mean": 0.0007050658803524972,
+    "lower_95": -0.0033082182371935768,
+    "upper_95": 0.0047316644725218975
+   },
+   "loci": {
+    "requests": 872,
+    "mean_ms": 178.58587557339433,
+    "p50_ms": 163.21359999999999,
+    "p95_ms": 379.77119999999996,
+    "p99_ms": 455.2213
+   },
+   "elastic": {
+    "requests": 872,
+    "mean_ms": 11.268827293577989,
+    "p50_ms": 6.6225,
+    "p95_ms": 47.7327,
+    "p99_ms": 101.0731,
+    "took_p50_ms": 4.0,
+    "took_p95_ms": 45.0
+   }
+  },
+  "first 5 letters": {
+   "queries": 802,
+   "loci_ndcg10": 0.0351920305779278,
+   "elastic_ndcg10": 0.03190604264637372,
+   "difference": {
+    "mean": 0.003285987931554074,
+    "lower_95": -0.001280687601160558,
+    "upper_95": 0.007712812995542079
+   },
+   "loci": {
+    "requests": 802,
+    "mean_ms": 183.3529461346634,
+    "p50_ms": 171.5281,
+    "p95_ms": 387.2883,
+    "p99_ms": 555.7972
+   },
+   "elastic": {
+    "requests": 802,
+    "mean_ms": 18.374028802992513,
+    "p50_ms": 7.9565,
+    "p95_ms": 63.0719,
+    "p99_ms": 119.1198,
+    "took_p50_ms": 6.0,
+    "took_p95_ms": 61.0
+   }
+  },
+  "first 6 letters": {
+   "queries": 804,
+   "loci_ndcg10": 0.04688704503150593,
+   "elastic_ndcg10": 0.042568352772904175,
+   "difference": {
+    "mean": 0.004318692258601741,
+    "lower_95": -0.0017463529429422185,
+    "upper_95": 0.010517812083577513
+   },
+   "loci": {
+    "requests": 804,
+    "mean_ms": 193.46338868159202,
+    "p50_ms": 178.8024,
+    "p95_ms": 393.5684,
+    "p99_ms": 572.9385
+   },
+   "elastic": {
+    "requests": 804,
+    "mean_ms": 23.648216417910454,
+    "p50_ms": 9.1699,
+    "p95_ms": 75.2179,
+    "p99_ms": 115.7008,
+    "took_p50_ms": 7.0,
+    "took_p95_ms": 73.0
+   }
+  },
+  "whole queries": {
+   "queries": 996,
+   "loci_ndcg10": 0.24107838706157156,
+   "elastic_ndcg10": 0.20090079012690962,
+   "difference": {
+    "mean": 0.04017759693466162,
+    "lower_95": 0.029444240865157484,
+    "upper_95": 0.050954927732553855
+   },
+   "loci": {
+    "requests": 996,
+    "mean_ms": 8.970489859437745,
+    "p50_ms": 5.8115,
+    "p95_ms": 24.5852,
+    "p99_ms": 40.9454
+   },
+   "elastic": {
+    "requests": 996,
+    "mean_ms": 43.315687751004,
+    "p50_ms": 18.1578,
+    "p95_ms": 146.34359999999998,
+    "p99_ms": 211.0222,
+    "took_p50_ms": 16.0,
+    "took_p95_ms": 144.0
+   }
+  }
+ },
+ "recall_100": {
+  "queries": 996,
+  "loci": 0.46886722772957856,
+  "elastic": 0.41389884650624803,
+  "difference": {
+   "mean": 0.054968381223330344,
+   "lower_95": 0.04305435341909144,
+   "upper_95": 0.06703095936148025
+  }
+ }
+}

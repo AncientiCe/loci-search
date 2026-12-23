@@ -14,17 +14,21 @@ use std::{
 };
 
 mod catalog;
+mod compare;
 mod filtered;
 mod native;
 mod parquet;
+mod pressure;
 mod pruning;
 mod recall;
 mod route;
 pub mod support;
 mod walk;
 pub use catalog::{CatalogReport, Settings as CatalogSettings, run as catalog_bench};
+pub use compare::{CompareReport, Settings as CompareSettings, run as catalog_compare};
 pub use filtered::{FilterReport, build_elastic_buckets, filter_dev};
 pub use native::{NativeTuning, freeze_native, native_dev};
+pub use pressure::{PressureReport, Settings as PressureSettings, run as catalog_pressure};
 pub use pruning::{PruningReport, pruning_dev};
 pub use recall::{
     Reachability, diagnose_recall, reachability, tune_bounded_rescue, tune_regional_rerank,

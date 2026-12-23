@@ -6362,5 +6362,907 @@
   "index_builds_notes": [
     "HotpotQA 1M Loci leaf 2048 compact ingest: 321 s, 1503 regions, 4.99 GB",
     "HotpotQA 1M batched HNSW graph (loci graph-build): 369.1 s on 16 threads, 140,468,039 bytes at runs/hotpotqa-1m/loci.sqlite.hnsw"
+  ],
+  "catalog": [
+    {
+      "date": "2026-12-23",
+      "commit": "1c794f9",
+      "elastic_version": "8.19.25",
+      "reports": [
+        "catalog/wands-compare.json",
+        "catalog/esci-compare.json",
+        "catalog/wands-pressure.json"
+      ],
+      "wands": {
+        "listings": {
+          "deep page": {
+            "listings": 164,
+            "identical": 164,
+            "loci_p50_ms": 1.8841,
+            "elastic_p50_ms": 6.0616
+          },
+          "faceted": {
+            "listings": 168,
+            "identical": 168,
+            "loci_p50_ms": 3.1041,
+            "elastic_p50_ms": 3.386
+          },
+          "filtered": {
+            "listings": 168,
+            "identical": 168,
+            "loci_p50_ms": 4.001399999999999,
+            "elastic_p50_ms": 2.2313
+          },
+          "grouped": {
+            "listings": 151,
+            "identical": 151,
+            "loci_p50_ms": 11.9074,
+            "elastic_p50_ms": 4.3923
+          },
+          "multi-select facets": {
+            "listings": 186,
+            "identical": 186,
+            "loci_p50_ms": 6.7968,
+            "elastic_p50_ms": 2.5157000000000003
+          },
+          "nested facets": {
+            "listings": 163,
+            "identical": 163,
+            "loci_p50_ms": 38.2486,
+            "elastic_p50_ms": 41.3445
+          }
+        },
+        "ndcg_at_10": {
+          "1 typos": {
+            "queries": 462,
+            "loci": 0.675911504174554,
+            "elastic": 0.7153949926065132,
+            "difference": {
+              "mean": -0.03948348843195942,
+              "lower_95": -0.06074111431121504,
+              "upper_95": -0.01759811716080471
+            }
+          },
+          "2 typos": {
+            "queries": 463,
+            "loci": 0.6574772326250073,
+            "elastic": 0.6862926096903992,
+            "difference": {
+              "mean": -0.028815377065391657,
+              "lower_95": -0.04928539622858847,
+              "upper_95": -0.00846809157686402
+            }
+          },
+          "first 1 letters": {
+            "queries": 480,
+            "loci": 0.017809481145133668,
+            "elastic": 0.005928328149352151,
+            "difference": {
+              "mean": 0.011881152995781522,
+              "lower_95": 0.00516760676998052,
+              "upper_95": 0.0189590864765262
+            }
+          },
+          "first 2 letters": {
+            "queries": 476,
+            "loci": 0.054276389459299704,
+            "elastic": 0.0376502504918919,
+            "difference": {
+              "mean": 0.01662613896740781,
+              "lower_95": 0.005382124241391286,
+              "upper_95": 0.027949806478494776
+            }
+          },
+          "first 3 letters": {
+            "queries": 470,
+            "loci": 0.16516343527242083,
+            "elastic": 0.13703809943854633,
+            "difference": {
+              "mean": 0.028125335833874495,
+              "lower_95": 0.012603420636824613,
+              "upper_95": 0.04406231995424244
+            }
+          },
+          "first 4 letters": {
+            "queries": 449,
+            "loci": 0.24188629407053344,
+            "elastic": 0.22552505347089874,
+            "difference": {
+              "mean": 0.016361240599634577,
+              "lower_95": 0.0009351975448313606,
+              "upper_95": 0.032435508635253726
+            }
+          },
+          "first 5 letters": {
+            "queries": 389,
+            "loci": 0.2764696176318158,
+            "elastic": 0.25761692846144224,
+            "difference": {
+              "mean": 0.018852689170373277,
+              "lower_95": 0.001390449306835721,
+              "upper_95": 0.03648421516195985
+            }
+          },
+          "first 6 letters": {
+            "queries": 383,
+            "loci": 0.30955587794349926,
+            "elastic": 0.2903267211485296,
+            "difference": {
+              "mean": 0.01922915679496956,
+              "lower_95": 0.0012829104728283398,
+              "upper_95": 0.03681153523529657
+            }
+          },
+          "whole queries": {
+            "queries": 480,
+            "loci": 0.6886915451686317,
+            "elastic": 0.6965803171368087,
+            "difference": {
+              "mean": -0.007888771968176871,
+              "lower_95": -0.028412600956520755,
+              "upper_95": 0.011933067438691559
+            }
+          }
+        },
+        "recall_at_100": {
+          "queries": 379,
+          "loci": 0.6583880905385414,
+          "elastic": 0.6107491932176026,
+          "difference": {
+            "mean": 0.04763889732093882,
+            "lower_95": 0.028127871760946867,
+            "upper_95": 0.06789498764301488
+          }
+        },
+        "loci_load_seconds": 81.0385401
+      },
+      "esci": {
+        "listings": {
+          "deep page": {
+            "listings": 40,
+            "identical": 40,
+            "loci_p50_ms": 28.718600000000002,
+            "elastic_p50_ms": 274.92810000000003
+          },
+          "faceted": {
+            "listings": 48,
+            "identical": 48,
+            "loci_p50_ms": 78.5352,
+            "elastic_p50_ms": 7.732100000000001
+          },
+          "filtered": {
+            "listings": 47,
+            "identical": 47,
+            "loci_p50_ms": 11.4106,
+            "elastic_p50_ms": 2.8836999999999997
+          },
+          "grouped": {
+            "listings": 56,
+            "identical": 56,
+            "loci_p50_ms": 239.7478,
+            "elastic_p50_ms": 31.563599999999997
+          },
+          "multi-select facets": {
+            "listings": 66,
+            "identical": 66,
+            "loci_p50_ms": 186.35940000000002,
+            "elastic_p50_ms": 6.7323
+          },
+          "nested facets": {
+            "listings": 43,
+            "identical": 43,
+            "loci_p50_ms": 85.4578,
+            "elastic_p50_ms": 16.941399999999998
+          }
+        },
+        "ndcg_at_10": {
+          "1 typos": {
+            "queries": 956,
+            "loci": 0.21803555156382318,
+            "elastic": 0.17224758481089952,
+            "difference": {
+              "mean": 0.0457879667529237,
+              "lower_95": 0.033903445566165404,
+              "upper_95": 0.05761394513471859
+            }
+          },
+          "2 typos": {
+            "queries": 950,
+            "loci": 0.19929577812303023,
+            "elastic": 0.162888767887401,
+            "difference": {
+              "mean": 0.0364070102356292,
+              "lower_95": 0.02600605433789916,
+              "upper_95": 0.04713050494947233
+            }
+          },
+          "first 1 letters": {
+            "queries": 996,
+            "loci": 0.0,
+            "elastic": 0.0,
+            "difference": {
+              "mean": 0.0,
+              "lower_95": 0.0,
+              "upper_95": 0.0
+            }
+          },
+          "first 2 letters": {
+            "queries": 974,
+            "loci": 0.0004948239371683247,
+            "elastic": 0.00037618365915285094,
+            "difference": {
+              "mean": 0.00011864027801547389,
+              "lower_95": -0.0009106594312851292,
+              "upper_95": 0.0010718766779082322
+            }
+          },
+          "first 3 letters": {
+            "queries": 951,
+            "loci": 0.006688216905396669,
+            "elastic": 0.007125394372913122,
+            "difference": {
+              "mean": -0.0004371774675164508,
+              "lower_95": -0.0030477574683625396,
+              "upper_95": 0.001993775579795869
+            }
+          },
+          "first 4 letters": {
+            "queries": 872,
+            "loci": 0.022478919769386024,
+            "elastic": 0.02177385388903353,
+            "difference": {
+              "mean": 0.0007050658803524972,
+              "lower_95": -0.0033082182371935768,
+              "upper_95": 0.0047316644725218975
+            }
+          },
+          "first 5 letters": {
+            "queries": 802,
+            "loci": 0.0351920305779278,
+            "elastic": 0.03190604264637372,
+            "difference": {
+              "mean": 0.003285987931554074,
+              "lower_95": -0.001280687601160558,
+              "upper_95": 0.007712812995542079
+            }
+          },
+          "first 6 letters": {
+            "queries": 804,
+            "loci": 0.04688704503150593,
+            "elastic": 0.042568352772904175,
+            "difference": {
+              "mean": 0.004318692258601741,
+              "lower_95": -0.0017463529429422185,
+              "upper_95": 0.010517812083577513
+            }
+          },
+          "whole queries": {
+            "queries": 996,
+            "loci": 0.24107838706157156,
+            "elastic": 0.20090079012690962,
+            "difference": {
+              "mean": 0.04017759693466162,
+              "lower_95": 0.029444240865157484,
+              "upper_95": 0.050954927732553855
+            }
+          }
+        },
+        "recall_at_100": {
+          "queries": 996,
+          "loci": 0.46886722772957856,
+          "elastic": 0.41389884650624803,
+          "difference": {
+            "mean": 0.054968381223330344,
+            "lower_95": 0.04305435341909144,
+            "upper_95": 0.06703095936148025
+          }
+        },
+        "loci_load_seconds": 1406.5495493
+      },
+      "many_clients_wands": [
+        {
+          "engine": "loci",
+          "queries": "faceted",
+          "clients": 1,
+          "writes": false,
+          "per_second": 122.2735727045622
+        },
+        {
+          "engine": "loci",
+          "queries": "faceted",
+          "clients": 4,
+          "writes": false,
+          "per_second": 460.699472286064
+        },
+        {
+          "engine": "loci",
+          "queries": "faceted",
+          "clients": 8,
+          "writes": false,
+          "per_second": 739.3509705985754
+        },
+        {
+          "engine": "loci",
+          "queries": "faceted",
+          "clients": 16,
+          "writes": false,
+          "per_second": 799.568180318616
+        },
+        {
+          "engine": "loci",
+          "queries": "filtered",
+          "clients": 1,
+          "writes": false,
+          "per_second": 55.31947157539116
+        },
+        {
+          "engine": "loci",
+          "queries": "filtered",
+          "clients": 4,
+          "writes": false,
+          "per_second": 173.31171852321185
+        },
+        {
+          "engine": "loci",
+          "queries": "filtered",
+          "clients": 8,
+          "writes": false,
+          "per_second": 205.85003132577876
+        },
+        {
+          "engine": "loci",
+          "queries": "filtered",
+          "clients": 16,
+          "writes": false,
+          "per_second": 189.2960320386092
+        },
+        {
+          "engine": "loci",
+          "queries": "grouped",
+          "clients": 1,
+          "writes": false,
+          "per_second": 36.886029545909054
+        },
+        {
+          "engine": "loci",
+          "queries": "grouped",
+          "clients": 4,
+          "writes": false,
+          "per_second": 112.45245319077516
+        },
+        {
+          "engine": "loci",
+          "queries": "grouped",
+          "clients": 8,
+          "writes": false,
+          "per_second": 146.98854552185182
+        },
+        {
+          "engine": "loci",
+          "queries": "grouped",
+          "clients": 16,
+          "writes": false,
+          "per_second": 134.19099353945612
+        },
+        {
+          "engine": "loci",
+          "queries": "text",
+          "clients": 1,
+          "writes": false,
+          "per_second": 742.5675339008909
+        },
+        {
+          "engine": "loci",
+          "queries": "text",
+          "clients": 4,
+          "writes": false,
+          "per_second": 2969.188810020031
+        },
+        {
+          "engine": "loci",
+          "queries": "text",
+          "clients": 8,
+          "writes": false,
+          "per_second": 4919.578683602848
+        },
+        {
+          "engine": "loci",
+          "queries": "text",
+          "clients": 16,
+          "writes": false,
+          "per_second": 6595.46441952055
+        },
+        {
+          "engine": "loci",
+          "queries": "typing",
+          "clients": 1,
+          "writes": false,
+          "per_second": 121.46533786914856
+        },
+        {
+          "engine": "loci",
+          "queries": "typing",
+          "clients": 4,
+          "writes": false,
+          "per_second": 397.4929320476701
+        },
+        {
+          "engine": "loci",
+          "queries": "typing",
+          "clients": 8,
+          "writes": false,
+          "per_second": 606.3200214723432
+        },
+        {
+          "engine": "loci",
+          "queries": "typing",
+          "clients": 16,
+          "writes": false,
+          "per_second": 589.4325552955837
+        },
+        {
+          "engine": "loci",
+          "queries": "faceted",
+          "clients": 1,
+          "writes": true,
+          "per_second": 116.43213868906119
+        },
+        {
+          "engine": "loci",
+          "queries": "faceted",
+          "clients": 4,
+          "writes": true,
+          "per_second": 435.1177785447262
+        },
+        {
+          "engine": "loci",
+          "queries": "faceted",
+          "clients": 8,
+          "writes": true,
+          "per_second": 683.7596913663567
+        },
+        {
+          "engine": "loci",
+          "queries": "faceted",
+          "clients": 16,
+          "writes": true,
+          "per_second": 716.3086746625336
+        },
+        {
+          "engine": "loci",
+          "queries": "filtered",
+          "clients": 1,
+          "writes": true,
+          "per_second": 52.25237406403741
+        },
+        {
+          "engine": "loci",
+          "queries": "filtered",
+          "clients": 4,
+          "writes": true,
+          "per_second": 157.38941531025534
+        },
+        {
+          "engine": "loci",
+          "queries": "filtered",
+          "clients": 8,
+          "writes": true,
+          "per_second": 190.92156401570355
+        },
+        {
+          "engine": "loci",
+          "queries": "filtered",
+          "clients": 16,
+          "writes": true,
+          "per_second": 182.7824779779921
+        },
+        {
+          "engine": "loci",
+          "queries": "grouped",
+          "clients": 1,
+          "writes": true,
+          "per_second": 34.83319479612712
+        },
+        {
+          "engine": "loci",
+          "queries": "grouped",
+          "clients": 4,
+          "writes": true,
+          "per_second": 108.687449082994
+        },
+        {
+          "engine": "loci",
+          "queries": "grouped",
+          "clients": 8,
+          "writes": true,
+          "per_second": 142.8915547930085
+        },
+        {
+          "engine": "loci",
+          "queries": "grouped",
+          "clients": 16,
+          "writes": true,
+          "per_second": 130.29895298073228
+        },
+        {
+          "engine": "loci",
+          "queries": "text",
+          "clients": 1,
+          "writes": true,
+          "per_second": 702.4977504267399
+        },
+        {
+          "engine": "loci",
+          "queries": "text",
+          "clients": 4,
+          "writes": true,
+          "per_second": 2766.9299652580803
+        },
+        {
+          "engine": "loci",
+          "queries": "text",
+          "clients": 8,
+          "writes": true,
+          "per_second": 4661.316130285785
+        },
+        {
+          "engine": "loci",
+          "queries": "text",
+          "clients": 16,
+          "writes": true,
+          "per_second": 5937.803851202358
+        },
+        {
+          "engine": "loci",
+          "queries": "typing",
+          "clients": 1,
+          "writes": true,
+          "per_second": 115.47597390113967
+        },
+        {
+          "engine": "loci",
+          "queries": "typing",
+          "clients": 4,
+          "writes": true,
+          "per_second": 379.91853811216674
+        },
+        {
+          "engine": "loci",
+          "queries": "typing",
+          "clients": 8,
+          "writes": true,
+          "per_second": 549.8818108869052
+        },
+        {
+          "engine": "loci",
+          "queries": "typing",
+          "clients": 16,
+          "writes": true,
+          "per_second": 554.7379621055918
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "faceted",
+          "clients": 1,
+          "writes": false,
+          "per_second": 228.82190873990268
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "faceted",
+          "clients": 4,
+          "writes": false,
+          "per_second": 865.397295350751
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "faceted",
+          "clients": 8,
+          "writes": false,
+          "per_second": 1346.0787827672136
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "faceted",
+          "clients": 16,
+          "writes": false,
+          "per_second": 1607.0076835574198
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "filtered",
+          "clients": 1,
+          "writes": false,
+          "per_second": 389.2529785434627
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "filtered",
+          "clients": 4,
+          "writes": false,
+          "per_second": 1380.5109527968427
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "filtered",
+          "clients": 8,
+          "writes": false,
+          "per_second": 1880.5953745275588
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "filtered",
+          "clients": 16,
+          "writes": false,
+          "per_second": 1930.5391161058426
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "grouped",
+          "clients": 1,
+          "writes": false,
+          "per_second": 197.32730169547818
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "grouped",
+          "clients": 4,
+          "writes": false,
+          "per_second": 700.7160367208444
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "grouped",
+          "clients": 8,
+          "writes": false,
+          "per_second": 1017.7745393707125
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "grouped",
+          "clients": 16,
+          "writes": false,
+          "per_second": 1217.177531599814
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "text",
+          "clients": 1,
+          "writes": false,
+          "per_second": 268.9614667871916
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "text",
+          "clients": 4,
+          "writes": false,
+          "per_second": 1057.3913552848267
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "text",
+          "clients": 8,
+          "writes": false,
+          "per_second": 1757.8131169032167
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "text",
+          "clients": 16,
+          "writes": false,
+          "per_second": 2425.3987974767742
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "typing",
+          "clients": 1,
+          "writes": false,
+          "per_second": 554.3529213915898
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "typing",
+          "clients": 4,
+          "writes": false,
+          "per_second": 2112.807599096874
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "typing",
+          "clients": 8,
+          "writes": false,
+          "per_second": 3319.141482936052
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "typing",
+          "clients": 16,
+          "writes": false,
+          "per_second": 4043.589825091192
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "faceted",
+          "clients": 1,
+          "writes": true,
+          "per_second": 218.67787742350242
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "faceted",
+          "clients": 4,
+          "writes": true,
+          "per_second": 808.5807739940298
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "faceted",
+          "clients": 8,
+          "writes": true,
+          "per_second": 1250.4723540785524
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "faceted",
+          "clients": 16,
+          "writes": true,
+          "per_second": 1476.443517827604
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "filtered",
+          "clients": 1,
+          "writes": true,
+          "per_second": 350.25935318256745
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "filtered",
+          "clients": 4,
+          "writes": true,
+          "per_second": 1257.8310464567319
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "filtered",
+          "clients": 8,
+          "writes": true,
+          "per_second": 1753.9160901772184
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "filtered",
+          "clients": 16,
+          "writes": true,
+          "per_second": 1891.8372832881203
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "grouped",
+          "clients": 1,
+          "writes": true,
+          "per_second": 166.73986665067855
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "grouped",
+          "clients": 4,
+          "writes": true,
+          "per_second": 577.6519708478951
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "grouped",
+          "clients": 8,
+          "writes": true,
+          "per_second": 772.437868742326
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "grouped",
+          "clients": 16,
+          "writes": true,
+          "per_second": 842.1793343319066
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "text",
+          "clients": 1,
+          "writes": true,
+          "per_second": 147.0661322532831
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "text",
+          "clients": 4,
+          "writes": true,
+          "per_second": 511.20030185652143
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "text",
+          "clients": 8,
+          "writes": true,
+          "per_second": 1123.947657644705
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "text",
+          "clients": 16,
+          "writes": true,
+          "per_second": 1983.1690260540483
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "typing",
+          "clients": 1,
+          "writes": true,
+          "per_second": 311.9099273801437
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "typing",
+          "clients": 4,
+          "writes": true,
+          "per_second": 1003.3357770090589
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "typing",
+          "clients": 8,
+          "writes": true,
+          "per_second": 2133.4680863813655
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "typing",
+          "clients": 16,
+          "writes": true,
+          "per_second": 3258.481995056641
+        }
+      ],
+      "visible": {
+        "elasticsearch": {
+          "requests": 30,
+          "mean_ms": 1004.7857666666667,
+          "p50_ms": 1015.8466,
+          "p95_ms": 1055.3756999999998,
+          "p99_ms": 1064.0179
+        },
+        "loci": {
+          "requests": 30,
+          "mean_ms": 5.827013333333334,
+          "p50_ms": 5.6963,
+          "p95_ms": 6.5466999999999995,
+          "p99_ms": 7.0594
+        }
+      },
+      "rebuild": {
+        "elasticsearch": {
+          "seconds": 21.7112315,
+          "products": 42994,
+          "searches": {
+            "requests": 18767,
+            "mean_ms": 4.842485575744658,
+            "p50_ms": 4.0877,
+            "p95_ms": 10.4012,
+            "p99_ms": 14.5983
+          },
+          "failed": 0
+        },
+        "loci": {
+          "seconds": 282.3321097,
+          "products": 42994,
+          "searches": {
+            "requests": 94048,
+            "mean_ms": 12.050786390992032,
+            "p50_ms": 3.3615,
+            "p95_ms": 56.955400000000004,
+            "p99_ms": 125.5509
+          },
+          "failed": 0
+        }
+      }
+    }
   ]
 }

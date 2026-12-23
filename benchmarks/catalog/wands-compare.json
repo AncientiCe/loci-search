@@ -1,0 +1,902 @@
+{
+ "dataset": "WANDS",
+ "documents": 42994,
+ "elastic_version": "8.19.25",
+ "loci_load_seconds": 81.0385401,
+ "elastic_load_seconds": null,
+ "listings": {
+  "deep page": {
+   "listings": 164,
+   "identical": 164,
+   "recounted_groups": 0,
+   "loci": {
+    "requests": 164,
+    "mean_ms": 3.5492878048780474,
+    "p50_ms": 1.8841,
+    "p95_ms": 13.6558,
+    "p99_ms": 18.341099999999997
+   },
+   "elastic": {
+    "requests": 164,
+    "mean_ms": 7.61879207317073,
+    "p50_ms": 6.0616,
+    "p95_ms": 21.843700000000002,
+    "p99_ms": 35.9817,
+    "took_p50_ms": 5.0,
+    "took_p95_ms": 21.0
+   }
+  },
+  "faceted": {
+   "listings": 168,
+   "identical": 168,
+   "recounted_groups": 0,
+   "loci": {
+    "requests": 168,
+    "mean_ms": 5.332688690476188,
+    "p50_ms": 3.1041,
+    "p95_ms": 16.4954,
+    "p99_ms": 25.2136
+   },
+   "elastic": {
+    "requests": 168,
+    "mean_ms": 4.116934523809523,
+    "p50_ms": 3.386,
+    "p95_ms": 8.6129,
+    "p99_ms": 11.566,
+    "took_p50_ms": 2.0,
+    "took_p95_ms": 7.0
+   }
+  },
+  "filtered": {
+   "listings": 168,
+   "identical": 168,
+   "recounted_groups": 0,
+   "loci": {
+    "requests": 168,
+    "mean_ms": 5.748494642857144,
+    "p50_ms": 4.001399999999999,
+    "p95_ms": 16.6247,
+    "p99_ms": 25.8311
+   },
+   "elastic": {
+    "requests": 168,
+    "mean_ms": 2.562764285714287,
+    "p50_ms": 2.2313,
+    "p95_ms": 4.7071,
+    "p99_ms": 7.029999999999999,
+    "took_p50_ms": 1.0,
+    "took_p95_ms": 3.0
+   }
+  },
+  "grouped": {
+   "listings": 151,
+   "identical": 151,
+   "recounted_groups": 2,
+   "loci": {
+    "requests": 151,
+    "mean_ms": 12.69223774834437,
+    "p50_ms": 11.9074,
+    "p95_ms": 25.322999999999997,
+    "p99_ms": 37.0831
+   },
+   "elastic": {
+    "requests": 151,
+    "mean_ms": 4.759362251655629,
+    "p50_ms": 4.3923,
+    "p95_ms": 10.0633,
+    "p99_ms": 12.3082,
+    "took_p50_ms": 3.0,
+    "took_p95_ms": 8.0
+   }
+  },
+  "multi-select facets": {
+   "listings": 186,
+   "identical": 186,
+   "recounted_groups": 0,
+   "loci": {
+    "requests": 186,
+    "mean_ms": 12.30746182795698,
+    "p50_ms": 6.7968,
+    "p95_ms": 43.9246,
+    "p99_ms": 68.04939999999999
+   },
+   "elastic": {
+    "requests": 186,
+    "mean_ms": 3.2160682795698934,
+    "p50_ms": 2.5157000000000003,
+    "p95_ms": 6.9778,
+    "p99_ms": 8.616900000000001,
+    "took_p50_ms": 1.0,
+    "took_p95_ms": 5.0
+   }
+  },
+  "nested facets": {
+   "listings": 163,
+   "identical": 163,
+   "recounted_groups": 0,
+   "loci": {
+    "requests": 163,
+    "mean_ms": 45.17514478527608,
+    "p50_ms": 38.2486,
+    "p95_ms": 94.53,
+    "p99_ms": 100.3966
+   },
+   "elastic": {
+    "requests": 163,
+    "mean_ms": 93.14632760736201,
+    "p50_ms": 41.3445,
+    "p95_ms": 299.9565,
+    "p99_ms": 308.618,
+    "took_p50_ms": 39.0,
+    "took_p95_ms": 297.0
+   }
+  }
+ },
+ "differences": [],
+ "slowest": [
+  [
+   100.7015,
+   {
+    "aggregations": {},
+    "boosts": {},
+    "cursor": null,
+    "facet_filters": {},
+    "facets": [],
+    "filter": {
+     "filter": {
+      "filter": {
+       "field": "price",
+       "op": "exists"
+      },
+      "op": "not"
+     },
+     "op": "not"
+    },
+    "fuzzy": false,
+    "group": null,
+    "highlight": false,
+    "limit": 17,
+    "match_limit": 100000,
+    "nested_facets": [
+     {
+      "name": "name",
+      "path": "attributes",
+      "value": "value"
+     }
+    ],
+    "offset": 0,
+    "prefix": false,
+    "sort": [
+     {
+      "direction": "desc",
+      "field": "id"
+     },
+     {
+      "direction": "asc",
+      "field": "class"
+     }
+    ],
+    "synonyms": {},
+    "text": ""
+   }
+  ],
+  [
+   100.3966,
+   {
+    "aggregations": {},
+    "boosts": {},
+    "cursor": null,
+    "facet_filters": {},
+    "facets": [],
+    "filter": {
+     "filters": [
+      {
+       "filters": [
+        {
+         "field": "category",
+         "op": "prefix",
+         "value": "Fur"
+        },
+        {
+         "filter": {
+          "filters": [
+           {
+            "field": "name",
+            "op": "eq",
+            "value": "productwarranty"
+           },
+           {
+            "field": "value",
+            "op": "eq",
+            "value": "yes"
+           }
+          ],
+          "op": "and"
+         },
+         "op": "nested",
+         "path": "attributes"
+        },
+        {
+         "field": "category",
+         "op": "eq",
+         "value": "Furniture / Living Room Furniture / Chairs & Seating / Accent Chairs"
+        }
+       ],
+       "op": "or"
+      },
+      {
+       "field": "stock.oslo",
+       "gt": null,
+       "gte": 7,
+       "lt": null,
+       "lte": null,
+       "op": "range"
+      }
+     ],
+     "op": "or"
+    },
+    "fuzzy": false,
+    "group": null,
+    "highlight": false,
+    "limit": 3,
+    "match_limit": 100000,
+    "nested_facets": [
+     {
+      "name": "name",
+      "path": "attributes",
+      "value": "value"
+     }
+    ],
+    "offset": 0,
+    "prefix": false,
+    "sort": [
+     {
+      "direction": "desc",
+      "field": "stock.oslo"
+     },
+     {
+      "direction": "desc",
+      "field": "id"
+     }
+    ],
+    "synonyms": {},
+    "text": ""
+   }
+  ],
+  [
+   99.3546,
+   {
+    "aggregations": {},
+    "boosts": {},
+    "cursor": null,
+    "facet_filters": {},
+    "facets": [],
+    "filter": {
+     "field": "price",
+     "op": "exists"
+    },
+    "fuzzy": false,
+    "group": null,
+    "highlight": false,
+    "limit": 28,
+    "match_limit": 100000,
+    "nested_facets": [
+     {
+      "name": "name",
+      "path": "attributes",
+      "value": "value"
+     }
+    ],
+    "offset": 0,
+    "prefix": false,
+    "sort": [
+     {
+      "direction": "asc",
+      "field": "id"
+     }
+    ],
+    "synonyms": {},
+    "text": ""
+   }
+  ],
+  [
+   99.10679999999999,
+   {
+    "aggregations": {},
+    "boosts": {},
+    "cursor": null,
+    "facet_filters": {},
+    "facets": [],
+    "filter": {
+     "filters": [
+      {
+       "filters": [
+        {
+         "field": "category",
+         "op": "prefix",
+         "value": "F"
+        },
+        {
+         "field": "category",
+         "op": "eq",
+         "value": "Furniture / Kitchen & Dining Furniture / Dining Tables & Seating / Kitchen & Dining Tables"
+        },
+        {
+         "field": "class",
+         "op": "prefix",
+         "value": "Pa"
+        }
+       ],
+       "op": "and"
+      },
+      {
+       "filter": {
+        "filters": [
+         {
+          "field": "name",
+          "op": "eq",
+          "value": "material"
+         },
+         {
+          "field": "value",
+          "op": "eq",
+          "value": "silk"
+         }
+        ],
+        "op": "and"
+       },
+       "op": "nested",
+       "path": "attributes"
+      },
+      {
+       "filters": [
+        {
+         "field": "category",
+         "op": "prefix",
+         "value": "Fu"
+        },
+        {
+         "field": "stock.berlin",
+         "op": "exists"
+        },
+        {
+         "field": "stock.cluj",
+         "op": "eq",
+         "value": 3
+        }
+       ],
+       "op": "or"
+      }
+     ],
+     "op": "or"
+    },
+    "fuzzy": false,
+    "group": null,
+    "highlight": false,
+    "limit": 18,
+    "match_limit": 100000,
+    "nested_facets": [
+     {
+      "name": "name",
+      "path": "attributes",
+      "value": "value"
+     }
+    ],
+    "offset": 0,
+    "prefix": false,
+    "sort": [],
+    "synonyms": {},
+    "text": ""
+   }
+  ],
+  [
+   96.15350000000001,
+   {
+    "aggregations": {},
+    "boosts": {},
+    "cursor": null,
+    "facet_filters": {},
+    "facets": [],
+    "filter": {
+     "field": "category",
+     "op": "exists"
+    },
+    "fuzzy": false,
+    "group": null,
+    "highlight": false,
+    "limit": 30,
+    "match_limit": 100000,
+    "nested_facets": [
+     {
+      "name": "name",
+      "path": "attributes",
+      "value": "value"
+     }
+    ],
+    "offset": 0,
+    "prefix": false,
+    "sort": [
+     {
+      "direction": "asc",
+      "field": "id"
+     }
+    ],
+    "synonyms": {},
+    "text": ""
+   }
+  ],
+  [
+   95.0729,
+   {
+    "aggregations": {},
+    "boosts": {},
+    "cursor": null,
+    "facet_filters": {},
+    "facets": [],
+    "filter": {
+     "field": "listed",
+     "gt": null,
+     "gte": "2025-01-04T00:00:00Z",
+     "lt": null,
+     "lte": null,
+     "op": "range"
+    },
+    "fuzzy": false,
+    "group": null,
+    "highlight": false,
+    "limit": 40,
+    "match_limit": 100000,
+    "nested_facets": [
+     {
+      "name": "name",
+      "path": "attributes",
+      "value": "value"
+     }
+    ],
+    "offset": 0,
+    "prefix": false,
+    "sort": [],
+    "synonyms": {},
+    "text": ""
+   }
+  ],
+  [
+   95.0198,
+   {
+    "aggregations": {},
+    "boosts": {},
+    "cursor": null,
+    "facet_filters": {},
+    "facets": [],
+    "filter": {
+     "field": "price",
+     "op": "exists"
+    },
+    "fuzzy": false,
+    "group": null,
+    "highlight": false,
+    "limit": 14,
+    "match_limit": 100000,
+    "nested_facets": [
+     {
+      "name": "name",
+      "path": "attributes",
+      "value": "value"
+     }
+    ],
+    "offset": 0,
+    "prefix": false,
+    "sort": [
+     {
+      "direction": "asc",
+      "field": "class"
+     }
+    ],
+    "synonyms": {},
+    "text": ""
+   }
+  ],
+  [
+   94.8112,
+   {
+    "aggregations": {},
+    "boosts": {},
+    "cursor": null,
+    "facet_filters": {},
+    "facets": [],
+    "filter": {
+     "filter": {
+      "filter": {
+       "filters": [
+        {
+         "field": "name",
+         "op": "eq",
+         "value": "overallproductweight"
+        },
+        {
+         "field": "value",
+         "op": "eq",
+         "value": "4.47"
+        }
+       ],
+       "op": "and"
+      },
+      "op": "nested",
+      "path": "attributes"
+     },
+     "op": "not"
+    },
+    "fuzzy": false,
+    "group": null,
+    "highlight": false,
+    "limit": 47,
+    "match_limit": 100000,
+    "nested_facets": [
+     {
+      "name": "name",
+      "path": "attributes",
+      "value": "value"
+     }
+    ],
+    "offset": 0,
+    "prefix": false,
+    "sort": [
+     {
+      "direction": "asc",
+      "field": "price"
+     }
+    ],
+    "synonyms": {},
+    "text": ""
+   }
+  ],
+  [
+   94.53,
+   {
+    "aggregations": {},
+    "boosts": {},
+    "cursor": null,
+    "facet_filters": {},
+    "facets": [],
+    "filter": {
+     "filter": {
+      "filters": [
+       {
+        "filter": {
+         "filters": [
+          {
+           "field": "name",
+           "op": "eq",
+           "value": "tscatitlevicompliantformaldehydeemissions"
+          },
+          {
+           "field": "value",
+           "op": "eq",
+           "value": "yes"
+          }
+         ],
+         "op": "and"
+        },
+        "op": "nested",
+        "path": "attributes"
+       },
+       {
+        "field": "price",
+        "gt": null,
+        "gte": 298,
+        "lt": 326,
+        "lte": null,
+        "op": "range"
+       }
+      ],
+      "op": "and"
+     },
+     "op": "not"
+    },
+    "fuzzy": false,
+    "group": null,
+    "highlight": false,
+    "limit": 45,
+    "match_limit": 100000,
+    "nested_facets": [
+     {
+      "name": "name",
+      "path": "attributes",
+      "value": "value"
+     }
+    ],
+    "offset": 0,
+    "prefix": false,
+    "sort": [],
+    "synonyms": {},
+    "text": ""
+   }
+  ],
+  [
+   93.6568,
+   {
+    "aggregations": {},
+    "boosts": {},
+    "cursor": null,
+    "facet_filters": {},
+    "facets": [],
+    "filter": {
+     "field": "category",
+     "op": "exists"
+    },
+    "fuzzy": false,
+    "group": null,
+    "highlight": false,
+    "limit": 22,
+    "match_limit": 100000,
+    "nested_facets": [
+     {
+      "name": "name",
+      "path": "attributes",
+      "value": "value"
+     }
+    ],
+    "offset": 0,
+    "prefix": false,
+    "sort": [
+     {
+      "direction": "desc",
+      "field": "id"
+     },
+     {
+      "direction": "asc",
+      "field": "class"
+     }
+    ],
+    "synonyms": {},
+    "text": ""
+   }
+  ]
+ ],
+ "typing": {
+  "1 typos": {
+   "queries": 462,
+   "loci_ndcg10": 0.675911504174554,
+   "elastic_ndcg10": 0.7153949926065132,
+   "difference": {
+    "mean": -0.03948348843195942,
+    "lower_95": -0.06074111431121504,
+    "upper_95": -0.01759811716080471
+   },
+   "loci": {
+    "requests": 462,
+    "mean_ms": 10.418120779220773,
+    "p50_ms": 9.612400000000001,
+    "p95_ms": 19.705099999999998,
+    "p99_ms": 31.7833
+   },
+   "elastic": {
+    "requests": 462,
+    "mean_ms": 18.572235497835493,
+    "p50_ms": 17.7562,
+    "p95_ms": 32.1297,
+    "p99_ms": 46.6576,
+    "took_p50_ms": 14.0,
+    "took_p95_ms": 29.0
+   }
+  },
+  "2 typos": {
+   "queries": 463,
+   "loci_ndcg10": 0.6574772326250073,
+   "elastic_ndcg10": 0.6862926096903992,
+   "difference": {
+    "mean": -0.028815377065391657,
+    "lower_95": -0.04928539622858847,
+    "upper_95": -0.00846809157686402
+   },
+   "loci": {
+    "requests": 463,
+    "mean_ms": 11.790463498920085,
+    "p50_ms": 10.3023,
+    "p95_ms": 23.9162,
+    "p99_ms": 30.672
+   },
+   "elastic": {
+    "requests": 463,
+    "mean_ms": 18.33007537796975,
+    "p50_ms": 17.3659,
+    "p95_ms": 33.4197,
+    "p99_ms": 43.16,
+    "took_p50_ms": 14.0,
+    "took_p95_ms": 29.0
+   }
+  },
+  "first 1 letters": {
+   "queries": 480,
+   "loci_ndcg10": 0.017809481145133668,
+   "elastic_ndcg10": 0.005928328149352151,
+   "difference": {
+    "mean": 0.011881152995781522,
+    "lower_95": 0.00516760676998052,
+    "upper_95": 0.0189590864765262
+   },
+   "loci": {
+    "requests": 480,
+    "mean_ms": 13.573668749999996,
+    "p50_ms": 10.0473,
+    "p95_ms": 19.151,
+    "p99_ms": 20.6666
+   },
+   "elastic": {
+    "requests": 480,
+    "mean_ms": 5.349688124999998,
+    "p50_ms": 5.475899999999999,
+    "p95_ms": 7.253500000000001,
+    "p99_ms": 7.7579,
+    "took_p50_ms": 2.0,
+    "took_p95_ms": 4.0
+   }
+  },
+  "first 2 letters": {
+   "queries": 476,
+   "loci_ndcg10": 0.054276389459299704,
+   "elastic_ndcg10": 0.0376502504918919,
+   "difference": {
+    "mean": 0.01662613896740781,
+    "lower_95": 0.005382124241391286,
+    "upper_95": 0.027949806478494776
+   },
+   "loci": {
+    "requests": 476,
+    "mean_ms": 8.617199579831942,
+    "p50_ms": 7.942899999999999,
+    "p95_ms": 14.8049,
+    "p99_ms": 16.6967
+   },
+   "elastic": {
+    "requests": 476,
+    "mean_ms": 4.609598109243699,
+    "p50_ms": 4.5093,
+    "p95_ms": 5.922000000000001,
+    "p99_ms": 7.263999999999999,
+    "took_p50_ms": 1.0,
+    "took_p95_ms": 2.0
+   }
+  },
+  "first 3 letters": {
+   "queries": 470,
+   "loci_ndcg10": 0.16516343527242083,
+   "elastic_ndcg10": 0.13703809943854633,
+   "difference": {
+    "mean": 0.028125335833874495,
+    "lower_95": 0.012603420636824613,
+    "upper_95": 0.04406231995424244
+   },
+   "loci": {
+    "requests": 470,
+    "mean_ms": 7.87447510638297,
+    "p50_ms": 7.4916,
+    "p95_ms": 13.8415,
+    "p99_ms": 15.3263
+   },
+   "elastic": {
+    "requests": 470,
+    "mean_ms": 4.246709148936168,
+    "p50_ms": 4.1766,
+    "p95_ms": 5.3626000000000005,
+    "p99_ms": 7.413,
+    "took_p50_ms": 1.0,
+    "took_p95_ms": 2.0
+   }
+  },
+  "first 4 letters": {
+   "queries": 449,
+   "loci_ndcg10": 0.24188629407053344,
+   "elastic_ndcg10": 0.22552505347089874,
+   "difference": {
+    "mean": 0.016361240599634577,
+    "lower_95": 0.0009351975448313606,
+    "upper_95": 0.032435508635253726
+   },
+   "loci": {
+    "requests": 449,
+    "mean_ms": 7.696200222717144,
+    "p50_ms": 7.2329,
+    "p95_ms": 13.577399999999999,
+    "p99_ms": 14.9216
+   },
+   "elastic": {
+    "requests": 449,
+    "mean_ms": 4.046706458797327,
+    "p50_ms": 4.0365,
+    "p95_ms": 5.5335,
+    "p99_ms": 6.644299999999999,
+    "took_p50_ms": 1.0,
+    "took_p95_ms": 2.0
+   }
+  },
+  "first 5 letters": {
+   "queries": 389,
+   "loci_ndcg10": 0.2764696176318158,
+   "elastic_ndcg10": 0.25761692846144224,
+   "difference": {
+    "mean": 0.018852689170373277,
+    "lower_95": 0.001390449306835721,
+    "upper_95": 0.03648421516195985
+   },
+   "loci": {
+    "requests": 389,
+    "mean_ms": 8.125922365038553,
+    "p50_ms": 7.684200000000001,
+    "p95_ms": 14.0772,
+    "p99_ms": 18.631600000000002
+   },
+   "elastic": {
+    "requests": 389,
+    "mean_ms": 4.19088586118252,
+    "p50_ms": 4.0306999999999995,
+    "p95_ms": 7.3166,
+    "p99_ms": 9.449000000000002,
+    "took_p50_ms": 1.0,
+    "took_p95_ms": 4.0
+   }
+  },
+  "first 6 letters": {
+   "queries": 383,
+   "loci_ndcg10": 0.30955587794349926,
+   "elastic_ndcg10": 0.2903267211485296,
+   "difference": {
+    "mean": 0.01922915679496956,
+    "lower_95": 0.0012829104728283398,
+    "upper_95": 0.03681153523529657
+   },
+   "loci": {
+    "requests": 383,
+    "mean_ms": 8.717990339425583,
+    "p50_ms": 8.2861,
+    "p95_ms": 16.7819,
+    "p99_ms": 19.395599999999998
+   },
+   "elastic": {
+    "requests": 383,
+    "mean_ms": 4.682262924281986,
+    "p50_ms": 4.4314,
+    "p95_ms": 7.7931,
+    "p99_ms": 9.2678,
+    "took_p50_ms": 1.0,
+    "took_p95_ms": 4.0
+   }
+  },
+  "whole queries": {
+   "queries": 480,
+   "loci_ndcg10": 0.6886915451686317,
+   "elastic_ndcg10": 0.6965803171368087,
+   "difference": {
+    "mean": -0.007888771968176871,
+    "lower_95": -0.028412600956520755,
+    "upper_95": 0.011933067438691559
+   },
+   "loci": {
+    "requests": 480,
+    "mean_ms": 0.6988454166666664,
+    "p50_ms": 0.6412,
+    "p95_ms": 1.3075,
+    "p99_ms": 1.9818000000000002
+   },
+   "elastic": {
+    "requests": 480,
+    "mean_ms": 7.497972291666664,
+    "p50_ms": 6.990900000000001,
+    "p95_ms": 12.844899999999999,
+    "p99_ms": 16.7105,
+    "took_p50_ms": 4.0,
+    "took_p95_ms": 10.0
+   }
+  }
+ },
+ "recall_100": {
+  "queries": 379,
+  "loci": 0.6583880905385414,
+  "elastic": 0.6107491932176026,
+  "difference": {
+   "mean": 0.04763889732093882,
+   "lower_95": 0.028127871760946867,
+   "upper_95": 0.06789498764301488
+  }
+ }
+}

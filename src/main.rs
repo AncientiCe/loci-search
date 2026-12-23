@@ -138,6 +138,45 @@ enum Command {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Compare a whole catalog's listings, search as you type and typos with Elasticsearch.
+    CatalogCompare {
+        /// Folder holding WANDS or ESCI, as for `catalog-bench`.
+        #[arg(long)]
+        dataset: PathBuf,
+        /// Loci database; the products are loaded into its `wands-full` or `esci-full` index
+        /// when it is missing, and into the same Elasticsearch index.
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long)]
+        elastic_url: String,
+        /// Listings to generate and compare.
+        #[arg(long, default_value_t = 1000)]
+        listings: usize,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Load Loci and Elasticsearch with many clients, steady writes and a rebuild over HTTP.
+    CatalogPressure {
+        /// Folder holding WANDS or ESCI, as for `catalog-bench`.
+        #[arg(long)]
+        dataset: PathBuf,
+        /// The `catalog.sqlite` that `loci serve` at `--loci-url` serves, loaded by
+        /// `catalog-compare`.
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long)]
+        loci_url: String,
+        #[arg(long)]
+        elastic_url: String,
+        /// Length of each measurement.
+        #[arg(long, default_value_t = 3.0)]
+        seconds: f64,
+        /// Also rebuild the whole index behind an alias while clients search.
+        #[arg(long)]
+        rebuild: bool,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Compare filtered Loci and Elasticsearch with an exhaustive filtered top 100.
     FilterDev {
         #[arg(long)]
@@ -658,6 +697,42 @@ fn main() -> Result<()> {
                 elastic_url: &elastic_url,
                 elastic_index: elastic_index.as_deref(),
                 rounds,
+            })?;
+            write_json(&out, &report)?;
+            print_json(&report)?;
+        }
+        Command::CatalogCompare {
+            dataset,
+            db,
+            elastic_url,
+            listings,
+            out,
+        } => {
+            let report = bench::catalog_compare(&bench::CompareSettings {
+                dataset: &dataset,
+                db: &db,
+                elastic_url: &elastic_url,
+                listings,
+            })?;
+            write_json(&out, &report)?;
+            print_json(&report)?;
+        }
+        Command::CatalogPressure {
+            dataset,
+            db,
+            loci_url,
+            elastic_url,
+            seconds,
+            rebuild,
+            out,
+        } => {
+            let report = bench::catalog_pressure(&bench::PressureSettings {
+                dataset: &dataset,
+                db: &db,
+                loci_url: &loci_url,
+                elastic_url: &elastic_url,
+                seconds,
+                rebuild,
             })?;
             write_json(&out, &report)?;
             print_json(&report)?;

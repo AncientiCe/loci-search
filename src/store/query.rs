@@ -557,27 +557,115 @@ pub(super) fn exact_identifier(doc: &Document, text: &str) -> bool {
             .is_some_and(|sku| sku.eq_ignore_ascii_case(text))
 }
 
-/// A word this long or longer may be spelled wrong, up to a length nobody types.
-const MISSPELLED: std::ops::RangeInclusive<usize> = 4..=64;
-
 /// How many edits a query word may be from a catalog word that stands in for it: none for
-/// a short word, two for a long one.
+/// up to two letters or a length nobody types, one up to five letters, then two.
 pub(super) fn edits(word: &[char]) -> usize {
     match word.len() {
-        length if !MISSPELLED.contains(&length) => 0,
-        length if length >= 8 => 2,
-        _ => 1,
+        3..=5 => 1,
+        6..=64 => 2,
+        _ => 0,
     }
 }
 
-/// The catalog words that stand in for one query word: of `(edits, documents, word)`, the
-/// closest, then the ones in most documents.
-pub(super) fn closest(mut words: Vec<(usize, usize, String)>) -> impl Iterator<Item = String> {
-    words.retain(|(_, documents, _)| *documents > 0);
-    words.sort_unstable_by(|a, b| {
-        (a.0, std::cmp::Reverse(a.1), &a.2).cmp(&(b.0, std::cmp::Reverse(b.1), &b.2))
-    });
-    words.into_iter().take(8).map(|(_, _, word)| word)
+/// How many times as many documents must hold a close word for a query word to be taken
+/// for a misspelling of it.
+pub(super) const RARER: usize = 50;
+
+/// The catalog words that stand in for a query word that few or no documents hold.
+pub(super) struct StandIns {
+    word: String,
+    /// Each with the share of the query word's weight it earns.
+    pub(super) near: Vec<(String, f64)>,
+}
+
+impl StandIns {
+    /// Choose from `near`, the `(edits, documents, word)` of every close word, for a query
+    /// word of `length` letters that `own` documents hold: the eight closest, those in most
+    /// documents first. A word in `words` already counts for itself. `None` when the word
+    /// is common enough to be meant as it is.
+    pub(super) fn choose(
+        word: &str,
+        length: usize,
+        own: usize,
+        mut near: Vec<(usize, usize, String)>,
+        words: &BTreeSet<String>,
+    ) -> Option<Self> {
+        near.retain(|(_, documents, _)| *documents > 0);
+        let most = near.iter().map(|(_, documents, _)| *documents).max()?;
+        if own * RARER >= most {
+            return None;
+        }
+        near.sort_unstable_by(|a, b| {
+            (a.0, std::cmp::Reverse(a.1), &a.2).cmp(&(b.0, std::cmp::Reverse(b.1), &b.2))
+        });
+        let near = near
+            .into_iter()
+            .take(8)
+            .filter(|(_, _, near)| !words.contains(near))
+            .map(|(edits, _, near)| {
+                let shorter = length.min(near.chars().count()).max(1);
+                // Each edit costs twice its share of the word's letters.
+                let share = 1.0 - 2.0 * edits as f64 / shorter as f64;
+                (near, share.max(0.1))
+            })
+            .collect();
+        Some(Self {
+            word: word.to_owned(),
+            near,
+        })
+    }
+}
+
+/// What each of `words` adds to a score at most, before saturation, and what the word being
+/// typed adds, given how many of `population` documents hold a word, and `typed` ones begin
+/// like the word being typed. A query word and its stand-ins count as one word, as common as
+/// the most common of them, so a rare misspelling in the catalog does not outweigh the word
+/// that was meant. The word being typed counts only through what it begins.
+pub(super) fn word_parts<'a>(
+    words: impl Iterator<Item = &'a String>,
+    stand_ins: &[StandIns],
+    holding: impl Fn(&str) -> usize,
+    (typing, typed): (Option<&str>, usize),
+    population: usize,
+) -> (Vec<f64>, f64) {
+    let mut grouped = BTreeMap::<&str, f64>::new();
+    let mut part = idf(population, typed);
+    for group in stand_ins {
+        let typed = if typing == Some(&group.word) {
+            typed
+        } else {
+            0
+        };
+        let documents = group
+            .near
+            .iter()
+            .map(|(word, _)| holding(word))
+            .fold(holding(&group.word).max(typed), usize::max);
+        let whole = idf(population, documents);
+        if typing == Some(&group.word) {
+            part = whole;
+        }
+        grouped.insert(&group.word, whole);
+        for (word, share) in &group.near {
+            let own = grouped.entry(word).or_default();
+            *own = own.max(share * whole);
+        }
+    }
+    let parts = words
+        .map(|word| match grouped.get(word.as_str()) {
+            _ if typing == Some(word) => 0.0,
+            Some(part) => *part,
+            None => idf(population, holding(word)),
+        })
+        .collect();
+    (parts, part)
+}
+
+/// The frequency of the word being typed in a document whose words that begin like it weigh
+/// `all` together, and `title` in its title. What a product is called says best what is
+/// being typed, so a title's word counts ten times and more what another does.
+pub(super) fn typed_frequency(all: f64, title: f64) -> f64 {
+    all * 0.1 + title * 0.5
 }
 
 /// The edits between a query and a catalog word, read one letter of the word at a time: a
@@ -802,12 +890,16 @@ pub(super) fn evidence_terms(top: &Document, query: &BTreeSet<String>) -> Vec<St
 /// Every word of a document's ID, text and string fields with the weight of the field it
 /// came from: the field's boost, else 4 for the ID and `sku`, 2 for `title` and 1 for the
 /// rest. The full-text index keeps a title or SKU only as a string, so only a string one
-/// counts.
-fn visit_words(doc: &Document, boosts: &BTreeMap<String, f64>, mut visit: impl FnMut(String, f64)) {
+/// counts. `visit` is also told whether the word is in the title.
+fn visit_words(
+    doc: &Document,
+    boosts: &BTreeMap<String, f64>,
+    mut visit: impl FnMut(String, f64, bool),
+) {
     let mut add = |name: &str, text: &str, default: f64| {
         let weight = boosts.get(name).copied().unwrap_or(default);
         for term in super::words::words(text) {
-            visit(term, weight);
+            visit(term, weight, name == "title");
         }
     };
     add("id", &doc.id, 4.0);
@@ -825,39 +917,47 @@ fn visit_words(doc: &Document, boosts: &BTreeMap<String, f64>, mut visit: impl F
     }
 }
 
-/// Every word of a document with its weighted frequency: what [`frequency`] gives a word
-/// the query names, summed in the same order, so scores built from it are the same.
+/// Every word of a document with its weighted frequency, and the same of its title alone:
+/// what [`frequency`] gives a word the query names, summed in the same order, so scores
+/// built from it are the same.
 pub(super) fn word_weights(
     doc: &Document,
     boosts: &BTreeMap<String, f64>,
-) -> BTreeMap<String, f64> {
-    let mut weights = BTreeMap::<String, f64>::new();
-    visit_words(doc, boosts, |term, weight| {
-        *weights.entry(term).or_default() += weight * 1.0;
+) -> [BTreeMap<String, f64>; 2] {
+    let mut weights = [BTreeMap::new(), BTreeMap::new()];
+    visit_words(doc, boosts, |term, weight, title| {
+        if title {
+            *weights[1].entry(term.clone()).or_default() += weight;
+        }
+        *weights[0].entry(term).or_default() += weight;
     });
     weights
 }
 
-/// A document's weighted frequency of each query word, and of each word that begins like a
-/// typed prefix, which counts at half weight; analyzed fields count under their own words.
-pub(super) fn frequency(
+/// A document's weighted frequency of each query word, and of the word being typed, if any
+/// of its words begin like it; analyzed fields count under their own words.
+fn frequency(
     doc: &Document,
     words: &BTreeSet<String>,
-    prefixes: &[String],
+    typing: Option<&str>,
     analyzed: &[super::analysis::Query],
     boosts: &BTreeMap<String, f64>,
-) -> BTreeMap<String, f64> {
+) -> (BTreeMap<String, f64>, Option<f64>) {
     let mut frequency = BTreeMap::<String, f64>::new();
-    visit_words(doc, boosts, |term, weight| {
-        // A word that only begins like the typed prefix counts at half weight.
-        let scale = if words.contains(&term) {
-            1.0
-        } else if prefixes.iter().any(|p| term.starts_with(p.as_str())) {
-            0.5
-        } else {
-            return;
-        };
-        *frequency.entry(term).or_default() += weight * scale;
+    let mut begun = BTreeMap::<String, [f64; 2]>::new();
+    visit_words(doc, boosts, |term, weight, title| {
+        if typing.is_some_and(|start| term.starts_with(start)) {
+            let begun = begun.entry(term.clone()).or_default();
+            begun[0] += weight;
+            begun[1] += if title { weight } else { 0.0 };
+        }
+        if words.contains(&term) {
+            *frequency.entry(term).or_default() += weight;
+        }
+    });
+    let typed = (!begun.is_empty()).then(|| {
+        let sum = |at: usize| begun.values().fold(0.0, |sum, weights| sum + weights[at]);
+        typed_frequency(sum(0), sum(1))
     });
     // An analyzed field's tokens count under their own stored words, so a token never
     // shares document frequency with a plain term of the same spelling.
@@ -876,7 +976,7 @@ pub(super) fn frequency(
             }
         }
     }
-    frequency
+    (frequency, typed)
 }
 
 /// The weight of a word that `df` of `population` documents hold.
@@ -956,33 +1056,48 @@ pub(super) fn may_match_text(
     }
     add_synonyms(&mut words, request, settings)?;
     let mut found = exact_identifier(document, text);
-    visit_words(document, &BTreeMap::new(), |word, _| {
+    visit_words(document, &BTreeMap::new(), |word, _, _| {
         found |= words.contains(&word)
     });
     Ok(found)
 }
 
+/// Add every match's score among `population` documents.
 fn rank_candidates(
     matches: &mut [(Document, f64)],
     words: &BTreeSet<String>,
-    prefixes: &[String],
+    typing: Option<&str>,
+    stand_ins: &[StandIns],
     analyzed: &[super::analysis::Query],
     boosts: &BTreeMap<String, f64>,
     population: usize,
 ) {
     let frequencies: Vec<_> = matches
         .iter()
-        .map(|(doc, _)| frequency(doc, words, prefixes, analyzed, boosts))
+        .map(|(doc, _)| frequency(doc, words, typing, analyzed, boosts))
         .collect();
     let mut documents = BTreeMap::<&String, usize>::new();
-    for frequency in &frequencies {
+    let mut begun = 0;
+    for (frequency, typed) in &frequencies {
         for term in frequency.keys() {
             *documents.entry(term).or_default() += 1;
         }
+        begun += usize::from(typed.is_some());
     }
-    for ((_, score), frequency) in matches.iter_mut().zip(&frequencies) {
+    let (parts, typed_part) = word_parts(
+        documents.keys().copied(),
+        stand_ins,
+        |word| documents.get(&word.to_owned()).copied().unwrap_or(0),
+        (typing, begun),
+        population,
+    );
+    let parts: BTreeMap<&String, f64> = documents.keys().copied().zip(parts).collect();
+    for ((_, score), (frequency, typed)) in matches.iter_mut().zip(&frequencies) {
         for (term, weight) in frequency {
-            *score += idf(population, documents[term]) * saturate(*weight);
+            *score += parts[term] * saturate(*weight);
+        }
+        if let Some(typed) = typed {
+            *score += typed_part * saturate(*typed);
         }
     }
 }
@@ -1137,19 +1252,25 @@ impl Snapshot {
         {
             return Ok(page);
         }
+        let typing = prefixes.first().map(String::as_str);
+        let mut stand_ins = Vec::new();
         if !words.is_empty() && fuzzy {
             let mut vocabulary = BTreeMap::<String, usize>::new();
+            let mut begun = 0;
             self.visit_filtered(request.filter.as_ref(), &settings, principals, |doc| {
                 let mut own = BTreeSet::new();
-                visit_words(&doc, &BTreeMap::new(), |word, _| {
+                visit_words(&doc, &BTreeMap::new(), |word, _, _| {
                     own.insert(word);
                 });
+                begun += usize::from(
+                    typing.is_some_and(|start| own.iter().any(|word| word.starts_with(start))),
+                );
                 for word in own {
                     *vocabulary.entry(word).or_default() += 1;
                 }
                 Ok(())
             })?;
-            for origin in words.clone() {
+            for origin in &words {
                 let chars: Vec<_> = origin.chars().collect();
                 let budget = edits(&chars);
                 if budget == 0 {
@@ -1162,7 +1283,15 @@ impl Snapshot {
                         (distance > 0).then(|| (distance, *documents, word.clone()))
                     })
                     .collect();
-                words.extend(closest(near));
+                let own = if typing == Some(origin) {
+                    begun
+                } else {
+                    vocabulary.get(origin).copied().unwrap_or(0)
+                };
+                stand_ins.extend(StandIns::choose(origin, chars.len(), own, near, &words));
+            }
+            for group in &stand_ins {
+                words.extend(group.near.iter().map(|(word, _)| word.clone()));
             }
         }
         ensure!(words.len() <= 512, "at most 512 expanded query terms");
@@ -1296,7 +1425,8 @@ impl Snapshot {
                 rank_candidates(
                     &mut matches,
                     &words,
-                    &prefixes,
+                    typing,
+                    &stand_ins,
                     &analyzed,
                     &boosts,
                     population,
@@ -1352,7 +1482,8 @@ impl Snapshot {
                         rank_candidates(
                             &mut matches,
                             &words,
-                            &prefixes,
+                            typing,
+                            &stand_ins,
                             &analyzed,
                             &boosts,
                             population,

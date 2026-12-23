@@ -14,8 +14,8 @@ use super::ACCESS;
 use super::fields;
 use super::postings;
 use super::query::{
-    Asked, SearchPage, SearchRequest, closest, edits, evidence_terms, exact_identifier, idf,
-    offsets, saturate,
+    Asked, RARER, SearchPage, SearchRequest, StandIns, edits, evidence_terms, exact_identifier,
+    offsets, saturate, typed_frequency, word_parts,
 };
 use super::scores::{Scores, Sum};
 use super::tally;
@@ -41,26 +41,45 @@ const BORROWED: usize = 24;
 
 /// The matches of a set of words: each word's postings kept to the readable documents, and
 /// the documents matched by ID or SKU.
-struct Matches {
+struct Matches<'a> {
     words: BTreeSet<String>,
     lists: Vec<Vec<(i64, f64)>>,
+    stand_ins: Vec<StandIns>,
+    /// The word being typed, and the documents with words that begin like it.
+    typing: Option<&'a str>,
+    typed: Vec<(i64, f64)>,
     identifiers: BTreeMap<i64, Document>,
 }
 
-impl Matches {
+impl Matches<'_> {
     /// Every match's score among `population` documents, which include `added` whatever
-    /// their words. Each word adds its part in word order, the order in which the scan adds
-    /// them.
+    /// their words. Each word adds its part in word order and the word being typed last, the
+    /// order in which the scan adds them.
     fn scores(&self, population: usize, added: &[i64]) -> Scores {
-        let weights: Vec<f64> = self
+        let documents: BTreeMap<&str, usize> = self
+            .words
+            .iter()
+            .map(String::as_str)
+            .zip(self.lists.iter().map(Vec::len))
+            .collect();
+        let (mut parts, typed) = word_parts(
+            self.words.iter(),
+            &self.stand_ins,
+            |word| documents.get(word).copied().unwrap_or(0),
+            (self.typing, self.typed.len()),
+            population,
+        );
+        parts.push(typed);
+        let lists: Vec<&[(i64, f64)]> = self
             .lists
             .iter()
-            .map(|list| idf(population, list.len()))
+            .chain([&self.typed])
+            .map(Vec::as_slice)
             .collect();
         let also: Vec<i64> = self.identifiers.keys().chain(added).copied().collect();
         Scores::new(
-            &self.lists,
-            |at, frequency| weights[at] * saturate(frequency),
+            &lists,
+            |at, frequency| parts[at] * saturate(frequency),
             &also,
         )
     }
@@ -96,47 +115,34 @@ impl Matches {
 }
 
 impl Snapshot {
-    /// Every match's score when words that start like `prefix` match too, at half weight.
-    /// Their lists are read and added one at a time, in word order: a short prefix can start
-    /// a tenth of all words.
-    fn typed_scores(
-        &self,
-        matches: &Matches,
-        prefix: &str,
-        readable: Option<&tally::Members>,
-        (population, added): (usize, &[i64]),
-    ) -> Result<Scores> {
+    /// The readable documents with words that begin like `start`, and the frequency those
+    /// give it in each. Lists are read and added one at a time, in word order: a short start
+    /// can begin a tenth of all words.
+    fn typed(&self, start: &str, readable: Option<&tally::Members>) -> Result<Vec<(i64, f64)>> {
         let ends: (Option<i64>, Option<i64>) = self.db.query_row(
             "SELECT (SELECT min(rowid) FROM loci_documents), (SELECT max(rowid) FROM loci_documents)",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let (Some(first), Some(last)) = ends else {
-            return Ok(matches.scores(population, added));
+            return Ok(Vec::new());
         };
-        let mut sum = Sum::over(first, last);
-        let add = |sum: &mut Sum, list: &[(i64, f64)], scale: f64| {
-            let weight = idf(population, list.len());
-            sum.add(list, |frequency| weight * saturate(frequency * scale));
+        let begun = |title: bool| -> Result<Scores> {
+            let mut sum = Sum::over(first, last);
+            postings::starting(&self.db, &self.index, title, start, |list| {
+                sum.add(&list, |weight| weight);
+            })?;
+            Ok(sum.finish(&[]))
         };
-        let mut own = matches.words.iter().zip(&matches.lists).peekable();
-        postings::starting(&self.db, &self.index, prefix, |word, mut list| {
-            while let Some((_, list)) = own.next_if(|(own, _)| own.as_str() <= word) {
-                add(&mut sum, list, 1.0);
+        let (all, title) = (begun(false)?, begun(true)?);
+        let mut typed = Vec::with_capacity(all.len());
+        all.each(|rowid, all| {
+            if readable.is_none_or(|readable| readable.contains(rowid)) {
+                let title = title.get(rowid).unwrap_or(0.0);
+                typed.push((rowid, typed_frequency(all, title)));
             }
-            if matches.words.contains(word) {
-                return;
-            }
-            if let Some(readable) = readable {
-                list.retain(|(rowid, _)| readable.contains(*rowid));
-            }
-            add(&mut sum, &list, 0.5);
-        })?;
-        for (_, list) in own {
-            add(&mut sum, list, 1.0);
-        }
-        let also: Vec<i64> = matches.identifiers.keys().chain(added).copied().collect();
-        Ok(sum.finish(&also))
+        });
+        Ok(typed)
     }
 
     /// The page for a relevance-ranked text search, or `None` when it needs the scan. The
@@ -213,11 +219,23 @@ impl Snapshot {
             .iter()
             .map(|word| Ok((word.clone(), own(word)?)))
             .collect::<Result<_>>()?;
+        let typing = prefixes.first().map(String::as_str);
+        let typed = match typing {
+            Some(start) => self.typed(start, readable.as_ref())?,
+            None => Vec::new(),
+        };
+        let mut stand_ins = Vec::new();
         if fuzzy {
             for word in words {
                 let letters: Vec<char> = word.chars().collect();
                 let budget = edits(&letters);
-                if budget == 0 {
+                let holding = if typing == Some(word) {
+                    typed.len()
+                } else {
+                    lists[word].len()
+                };
+                // No word is common enough to stand in for one this common.
+                if budget == 0 || holding * RARER >= selection.total {
                     continue;
                 }
                 let mut near = Vec::new();
@@ -227,17 +245,22 @@ impl Snapshot {
                     near.push((distance, list.len(), word.clone()));
                     found.insert(word, list);
                 }
-                for word in closest(near) {
-                    if let Some(list) = found.remove(&word) {
-                        lists.insert(word, list);
+                let chosen = StandIns::choose(word, letters.len(), holding, near, words);
+                for (word, _) in chosen.iter().flat_map(|group| &group.near) {
+                    if let Some(list) = found.remove(word) {
+                        lists.insert(word.clone(), list);
                     }
                 }
+                stand_ins.extend(chosen);
             }
             ensure!(lists.len() <= 512, "at most 512 expanded query terms");
         }
         let mut matches = Matches {
             words: lists.keys().cloned().collect(),
             lists: lists.into_values().collect(),
+            stand_ins,
+            typing,
+            typed,
             identifiers: BTreeMap::new(),
         };
         // A document whose ID or SKU is the text ranks first even without a word match.
@@ -274,13 +297,7 @@ impl Snapshot {
             drop(rows);
             drop(statement);
         }
-        let score = |matches: &Matches, population: usize, added: &[i64]| match prefixes {
-            [] => Ok(matches.scores(population, added)),
-            [prefix, ..] => {
-                self.typed_scores(matches, prefix, readable.as_ref(), (population, added))
-            }
-        };
-        let mut scores = score(&matches, selection.total, &[])?;
+        let mut scores = matches.scores(selection.total, &[]);
         // A question borrows up to four long words from its best match, adds up to 24
         // documents holding them, and ranks every match again with them, as the scan does.
         let mut borrowing = false;
@@ -371,7 +388,7 @@ impl Snapshot {
                 matches.lists = lists;
                 // A borrowed document stays a match even if postings list none of its
                 // words, as the scan keeps it.
-                scores = score(&matches, scores.len() + added.len(), &added)?;
+                scores = matches.scores(scores.len() + added.len(), &added);
             }
         }
         // Past `match_limit`, the scan keeps the first matches in ranking order and counts

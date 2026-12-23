@@ -65,7 +65,7 @@ impl Scores {
     /// Add up `lists`, each in row ID order, after giving each entry its score with `part`.
     /// The documents `also` match too, with a score of 0 unless a list holds them.
     pub(super) fn new(
-        lists: &[Vec<(i64, f64)>],
+        lists: &[&[(i64, f64)]],
         part: impl Fn(usize, f64) -> f64,
         also: &[i64],
     ) -> Self {
@@ -77,7 +77,7 @@ impl Scores {
             return Self::Sorted(Vec::new());
         };
         let span = last.abs_diff(first) as usize;
-        let postings = lists.iter().map(Vec::len).sum::<usize>() + also.len();
+        let postings = lists.iter().map(|list| list.len()).sum::<usize>() + also.len();
         if span / SPREAD > postings {
             let mut parts = Vec::with_capacity(postings);
             for (at, list) in lists.iter().enumerate() {
@@ -218,7 +218,8 @@ mod tests {
             for rowid in &also {
                 expected.entry(*rowid).or_default();
             }
-            let scores = Scores::new(&lists, part, &also);
+            let slices: Vec<&[(i64, f64)]> = lists.iter().map(Vec::as_slice).collect();
+            let scores = Scores::new(&slices, part, &also);
             kinds[usize::from(matches!(scores, Scores::Array(..)))] += 1;
             assert_eq!(scores.len(), expected.len());
             let mut all = Vec::new();

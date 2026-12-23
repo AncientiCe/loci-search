@@ -214,11 +214,11 @@
             "type": "integer"
           },
           "fuzzy": {
-            "description": "Exact search only. A word of 4 to 7 letters also matches the catalog's words one edit away, and a longer one those up to two edits away: the eight closest, most common first. A letter added, dropped, changed or swapped with its neighbour is one edit.",
+            "description": "Exact search only. A word that no or few documents hold also matches much more common words close to it: one edit away for 3 to 5 letters, up to two for 6 or more. The eight closest count, the most common of equally close ones first, with less weight per edit. A letter added, dropped, changed or swapped with its neighbour is one edit.",
             "type": "boolean"
           },
           "prefix": {
-            "description": "Exact search only. Search as you type: the last word of text also matches the words it begins, ranked at half weight below whole words, unless the text ends with a space.",
+            "description": "Exact search only. Search as you type: the last word of text matches the words it begins, unless the text ends with a space. A word of the title counts most.",
             "type": "boolean",
             "default": false
           },

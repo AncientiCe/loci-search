@@ -33,15 +33,22 @@ pub(super) fn initialize(db: &Connection) -> Result<()> {
             [],
             |r| r.get(0),
         )?;
-        if exists {
+        if !exists {
+            db.execute_batch(
+                "CREATE TABLE loci_postings (
+                     idx TEXT NOT NULL, term TEXT NOT NULL, last INTEGER NOT NULL, block BLOB NOT NULL,
+                     PRIMARY KEY(idx, term, last)
+                 ) WITHOUT ROWID;",
+            )?;
+        }
+        // A catalog written before titles were stored has no such row, and gets its titles.
+        let marked = db.execute(
+            "INSERT OR IGNORE INTO loci_postings(idx, term, last, block) VALUES(?1, '', 0, x'')",
+            [TITLES],
+        )?;
+        if marked == 0 {
             return Ok(());
         }
-        db.execute_batch(
-            "CREATE TABLE loci_postings (
-                 idx TEXT NOT NULL, term TEXT NOT NULL, last INTEGER NOT NULL, block BLOB NOT NULL,
-                 PRIMARY KEY(idx, term, last)
-             ) WITHOUT ROWID;",
-        )?;
         let mut indexes = db.prepare("SELECT name, settings FROM loci_indexes")?;
         let indexes: Vec<(String, String)> = indexes
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -68,6 +75,9 @@ pub(super) fn initialize(db: &Connection) -> Result<()> {
                 if read == 0 {
                     break;
                 }
+                if exists {
+                    changes.words[0].clear();
+                }
                 changes.apply(db, &index)?;
             }
         }
@@ -93,23 +103,34 @@ pub(super) fn boosts(settings: &Value) -> Result<BTreeMap<String, f64>> {
         .unwrap_or_default())
 }
 
-fn parsed(body: &str, boosts: &BTreeMap<String, f64>) -> Result<BTreeMap<String, f64>> {
+/// The words of titles are stored a second time under this name, which no index can have.
+fn titles(index: &str) -> String {
+    format!("{index}\u{1}title")
+}
+
+/// The `idx` of the row that says titles are stored.
+const TITLES: &str = "";
+
+fn parsed(body: &str, boosts: &BTreeMap<String, f64>) -> Result<[BTreeMap<String, f64>; 2]> {
     let document: Document = serde_json::from_str(body)?;
     Ok(word_weights(&document, boosts))
 }
+
+type Words = HashMap<String, Vec<(i64, Option<f64>)>>;
 
 /// Per word, the documents whose weight changes, in the order recorded: `Some` holds the
 /// new weight, `None` removes the document.
 pub(super) struct Changes {
     boosts: BTreeMap<String, f64>,
-    words: HashMap<String, Vec<(i64, Option<f64>)>>,
+    /// Of the whole document, and of its title alone.
+    words: [Words; 2],
 }
 
 impl Changes {
     pub(super) fn new(settings: &Value) -> Result<Self> {
         Ok(Self {
             boosts: boosts(settings)?,
-            words: HashMap::new(),
+            words: Default::default(),
         })
     }
 
@@ -123,24 +144,20 @@ impl Changes {
     ) -> Result<()> {
         let old = match old {
             Some(body) => parsed(body, &self.boosts)?,
-            None => BTreeMap::new(),
+            None => Default::default(),
         };
         let new = match new {
             Some(document) => word_weights(document, &self.boosts),
-            None => BTreeMap::new(),
+            None => Default::default(),
         };
-        for term in old.keys().filter(|term| !new.contains_key(*term)) {
-            self.words
-                .entry(term.clone())
-                .or_default()
-                .push((rowid, None));
-        }
-        for (term, weight) in new {
-            if old.get(&term) != Some(&weight) {
-                self.words
-                    .entry(term)
-                    .or_default()
-                    .push((rowid, Some(weight)));
+        for ((words, old), new) in self.words.iter_mut().zip(old).zip(new) {
+            for term in old.keys().filter(|term| !new.contains_key(*term)) {
+                words.entry(term.clone()).or_default().push((rowid, None));
+            }
+            for (term, weight) in new {
+                if old.get(&term) != Some(&weight) {
+                    words.entry(term).or_default().push((rowid, Some(weight)));
+                }
             }
         }
         Ok(())
@@ -148,12 +165,18 @@ impl Changes {
 
     /// Write the recorded changes, word by word in word order.
     pub(super) fn apply(self, db: &Connection, index: &str) -> Result<()> {
-        let mut words: Vec<_> = self.words.into_iter().collect();
-        words.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        for (term, changes) in words {
-            // Later changes of a document replace earlier ones.
-            let changes: BTreeMap<i64, Option<f64>> = changes.into_iter().collect();
-            apply_word(db, index, &term, changes)?;
+        for (words, index) in self
+            .words
+            .into_iter()
+            .zip([index.to_owned(), titles(index)])
+        {
+            let mut words: Vec<_> = words.into_iter().collect();
+            words.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            for (term, changes) in words {
+                // Later changes of a document replace earlier ones.
+                let changes: BTreeMap<i64, Option<f64>> = changes.into_iter().collect();
+                apply_word(db, &index, &term, changes)?;
+            }
         }
         Ok(())
     }
@@ -350,13 +373,20 @@ pub(super) fn read(db: &Connection, index: &str, term: &str) -> Result<Vec<(i64,
     Ok(entries)
 }
 
-/// Visit every word of `index` that starts with `prefix`, in order, with its documents.
+/// Visit every word that starts with `prefix`, in order, with its documents: the words of
+/// `index`, or with `title` of its titles.
 pub(super) fn starting(
     db: &Connection,
     index: &str,
+    title: bool,
     prefix: &str,
-    mut visit: impl FnMut(&str, Vec<(i64, f64)>),
+    mut visit: impl FnMut(Vec<(i64, f64)>),
 ) -> Result<()> {
+    let index = if title {
+        titles(index)
+    } else {
+        index.to_owned()
+    };
     let mut statement = db.prepare_cached(
         "SELECT term, block FROM loci_postings
          WHERE idx=?1 AND term>=?2 AND (?3 IS NULL OR term<?3) ORDER BY term, last",
@@ -368,14 +398,14 @@ pub(super) fn starting(
         let next = row.get_ref(0)?.as_str()?;
         if next != term {
             if !entries.is_empty() {
-                visit(&term, std::mem::take(&mut entries));
+                visit(std::mem::take(&mut entries));
             }
             next.clone_into(&mut term);
         }
         decode_into(row.get_ref(1)?.as_blob()?, &mut entries)?;
     }
     if !entries.is_empty() {
-        visit(&term, entries);
+        visit(entries);
     }
     Ok(())
 }
@@ -439,33 +469,40 @@ pub(super) fn verify(db: &Connection, index: &str) -> Result<()> {
         [index],
         |r| r.get::<_, String>(0),
     )?)?;
-    let mut expected = BTreeMap::<String, Vec<(i64, f64)>>::new();
+    let mut expected = [const { BTreeMap::<String, Vec<(i64, f64)>>::new() }; 2];
     let mut rows =
         db.prepare("SELECT rowid, body FROM loci_documents WHERE idx=?1 ORDER BY rowid")?;
     let mut rows = rows.query([index])?;
     while let Some(row) = rows.next()? {
         let rowid: i64 = row.get(0)?;
-        for (term, weight) in parsed(&row.get::<_, String>(1)?, &boosts(&settings)?)? {
-            expected.entry(term).or_default().push((rowid, weight));
+        let words = parsed(&row.get::<_, String>(1)?, &boosts(&settings)?)?;
+        for (expected, words) in expected.iter_mut().zip(words) {
+            for (term, weight) in words {
+                expected.entry(term).or_default().push((rowid, weight));
+            }
         }
     }
-    let mut stored = BTreeMap::<String, Vec<(i64, f64)>>::new();
-    let mut rows =
-        db.prepare("SELECT term, block FROM loci_postings WHERE idx=?1 ORDER BY term, last")?;
-    let mut rows = rows.query([index])?;
-    while let Some(row) = rows.next()? {
-        let entries = decode(row.get_ref(1)?.as_blob()?)?;
+    for (index, expected) in [index.to_owned(), titles(index)].into_iter().zip(expected) {
+        let mut stored = BTreeMap::<String, Vec<(i64, f64)>>::new();
+        let mut rows =
+            db.prepare("SELECT term, block FROM loci_postings WHERE idx=?1 ORDER BY term, last")?;
+        let mut rows = rows.query([&index])?;
+        while let Some(row) = rows.next()? {
+            let entries = decode(row.get_ref(1)?.as_blob()?)?;
+            anyhow::ensure!(
+                !entries.is_empty()
+                    && entries.len() <= BLOCK
+                    && row.get_ref(1)?.as_blob()?.len() < 900,
+                "a block of {}",
+                entries.len()
+            );
+            stored.entry(row.get(0)?).or_default().extend(entries);
+        }
         anyhow::ensure!(
-            !entries.is_empty() && entries.len() <= BLOCK && row.get_ref(1)?.as_blob()?.len() < 900,
-            "a block of {}",
-            entries.len()
+            stored == expected,
+            "stored postings differ from the documents'"
         );
-        stored.entry(row.get(0)?).or_default().extend(entries);
     }
-    anyhow::ensure!(
-        stored == expected,
-        "stored postings differ from the documents'"
-    );
     Ok(())
 }
 
@@ -598,11 +635,46 @@ mod tests {
             );
         }
         let blocks: Vec<usize> = db
-            .prepare("SELECT block FROM loci_postings")?
+            .prepare("SELECT block FROM loci_postings WHERE idx='i'")?
             .query_map([], |r| r.get::<_, Vec<u8>>(0))?
             .map(|bytes| Ok(decode(&bytes?)?.len()))
             .collect::<Result<_>>()?;
         assert!(blocks.iter().all(|n| (1..=BLOCK).contains(n)));
+        Ok(())
+    }
+
+    /// A catalog written before titles were stored apart gets them when it opens, and keeps
+    /// its other postings.
+    #[test]
+    fn an_older_catalog_gets_the_words_of_its_titles() -> Result<()> {
+        use crate::store::{Catalog, Mutation};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("catalog.sqlite");
+        let catalog = Catalog::open(&path)?;
+        catalog.create_index("shop")?;
+        let mut writes = Vec::new();
+        for n in 0..2_500 {
+            let document = serde_json::json!({
+                "id": format!("p{n}"), "revision": "1", "text": format!("lamp t{}", n % 40),
+                "fields": {"title": format!("desk lamp t{}", n % 7), "brand": "oak"},
+            });
+            writes.push(Mutation::Upsert {
+                document: serde_json::from_value(document)?,
+            });
+        }
+        catalog.bulk("shop", &writes)?;
+        drop(catalog);
+        for older in ["idx='' OR idx='shop\u{1}title'", "1"] {
+            let db = Connection::open(&path)?;
+            db.execute(&format!("DELETE FROM loci_postings WHERE {older}"), [])?;
+            assert!(verify(&db, "shop").is_err());
+            if older == "1" {
+                db.execute_batch("DROP TABLE loci_postings")?;
+            }
+            drop(db);
+            let catalog = Catalog::open(&path)?;
+            verify(&catalog.snapshot("shop")?.db, "shop")?;
+        }
         Ok(())
     }
 }

@@ -61,7 +61,7 @@ impl Drop for Reader {
 
 #[cfg(test)]
 mod tests {
-    use crate::store::{Catalog, SearchRequest};
+    use crate::store::{Catalog, SearchRequest, shorten_log};
 
     #[test]
     fn a_reused_connection_reads_the_latest_generation() -> anyhow::Result<()> {
@@ -82,6 +82,28 @@ mod tests {
         let idle = catalog.idle.0.lock().unwrap();
         assert_eq!(idle.len(), 2, "one for the snapshot and one for the search");
         assert!(idle.iter().all(|db| db.is_autocommit()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_long_log_is_emptied_although_connections_stay_open() -> anyhow::Result<()> {
+        const LIMIT: u64 = 1 << 20;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("catalog.sqlite");
+        let catalog = Catalog::open(&path)?;
+        catalog.create_index("shop")?;
+        let log = || std::fs::metadata(dir.path().join("catalog.sqlite-wal")).map(|log| log.len());
+        let reading = catalog.snapshot("shop")?;
+        let db = crate::store::connect(&path)?;
+        db.execute_batch(&format!(
+            "CREATE TABLE filler(x); INSERT INTO filler VALUES(zeroblob({LIMIT}));"
+        ))?;
+        // A read begun before the write still needs what the log would replace.
+        shorten_log(&db, &path, LIMIT)?;
+        assert!(log()? > LIMIT);
+        drop(reading);
+        shorten_log(&db, &path, LIMIT)?;
+        assert_eq!(log()?, 0);
         Ok(())
     }
 }

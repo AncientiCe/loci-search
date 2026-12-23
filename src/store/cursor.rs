@@ -6,14 +6,18 @@
 //! documents that [`undo`] puts back. One such span serves every search for a while.
 use super::{Catalog, SearchPage, SearchRequest, Snapshot, connect, undo};
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::time::Duration;
 
 const LIFETIME_SECONDS: i64 = 300;
 
 /// How much longer than a cursor a span lives: how often a searched index records one.
 const SPAN_SECONDS: i64 = 60;
+
+/// How long a search waits for other writes to record a span.
+const PATIENCE: Duration = Duration::from_secs(2);
 
 /// Length of a seal in hexadecimal digits.
 const SEAL: usize = 64;
@@ -73,9 +77,9 @@ impl Catalog {
         if !spanned(&snapshot.db, index, page.generation, expires)? {
             // Reading ends here, so that the span can wait for the write lock.
             drop(snapshot);
-            let covered = self.span(index, page.generation, expires)?;
+            let missed = self.span(index, page.generation, expires)?;
             snapshot = self.snapshot(index)?;
-            if !covered {
+            if missed {
                 // A write that committed since the page was read kept nothing. From now on,
                 // all do.
                 page = snapshot.search(request, &principals)?;
@@ -95,11 +99,22 @@ impl Catalog {
     }
 
     /// Record that cursors from `generation` on are live until `expires` and a while longer.
-    /// Returns whether every write since that generation kept its old documents.
+    /// Returns whether a write since that generation kept nothing.
+    ///
+    /// Records nothing when other writes take too long. The search still answers, and its
+    /// cursor goes stale if the index changes before a later search records a span.
     fn span(&self, index: &str, generation: u64, expires: i64) -> Result<bool> {
-        let _turn = self.turn()?;
+        let Ok(_turn) = self.turns.take(PATIENCE) else {
+            return Ok(false);
+        };
         let db = connect(&self.path)?;
-        db.execute_batch("BEGIN IMMEDIATE")?;
+        db.busy_timeout(PATIENCE)?;
+        match db.execute_batch("BEGIN IMMEDIATE") {
+            Err(error) if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => {
+                return Ok(false);
+            }
+            begun => begun?,
+        }
         // Another search may have recorded one while this one waited.
         if !spanned(&db, index, generation, expires)? {
             db.execute(
@@ -114,7 +129,7 @@ impl Catalog {
         }
         let covered = undo::covered(&db, index, generation)?;
         db.execute_batch("COMMIT")?;
-        Ok(covered)
+        Ok(!covered)
     }
 
     /// The page a cursor stands for.
@@ -582,6 +597,36 @@ mod tests {
             let error = resume(index, token).unwrap_err();
             assert_eq!(error.to_string(), "invalid or expired cursor", "{token}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_search_answers_while_another_write_holds_the_lock() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let catalog = Catalog::open(dir.path().join("catalog.sqlite"))?;
+        catalog.create_index("shop")?;
+        let load: Vec<_> = (0..20).map(|id| document(id, 0, id)).collect();
+        catalog.bulk("shop", &load)?;
+        // One held in this process, and one in another.
+        let turn = catalog.turn()?;
+        let page = catalog.search("shop", &SearchRequest::default(), &[])?;
+        drop(turn);
+        let other = crate::store::connect(&catalog.path)?;
+        other.execute_batch("BEGIN IMMEDIATE")?;
+        assert_eq!(
+            comparable(&catalog.search("shop", &SearchRequest::default(), &[])?),
+            comparable(&page)
+        );
+        other.execute_batch("ROLLBACK")?;
+        let resume = SearchRequest {
+            cursor: page.next_cursor,
+            ..Default::default()
+        };
+        assert_eq!(catalog.search("shop", &resume, &[])?.hits.len(), 10);
+        // No write knew of the cursor.
+        catalog.bulk("shop", &[document(3, 1, 5)])?;
+        let error = catalog.search("shop", &resume, &[]).unwrap_err();
+        assert!(error.to_string().starts_with("stale cursor"), "{error}");
         Ok(())
     }
 

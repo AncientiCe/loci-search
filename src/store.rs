@@ -89,6 +89,28 @@ fn connect(path: &Path) -> Result<Connection> {
     Ok(db)
 }
 
+/// Length of the write-ahead log past which a write empties it.
+const LOG_LIMIT: u64 = 512 << 20;
+
+/// Most memory a write keeps pages in, as `cache_size` takes it: KiB, negated. A batch
+/// changes an index page per word; those that do not fit are read back from the log, which
+/// is slow while searches keep it long.
+const WRITE_CACHE: i64 = -(256 << 10);
+
+/// Empty the write-ahead log once it is longer than `limit`. SQLite starts it over only when
+/// a write finds no search reading, so under steady searches it would grow with every write.
+fn shorten_log(db: &Connection, path: &Path, limit: u64) -> Result<()> {
+    let mut log = path.as_os_str().to_owned();
+    log.push("-wal");
+    if std::fs::metadata(log).is_ok_and(|log| log.len() > limit) {
+        // Waits for the searches that read from the log; new ones no longer need it. A long
+        // one leaves this to a later write.
+        db.busy_timeout(Duration::from_millis(250))?;
+        db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+    }
+    Ok(())
+}
+
 fn valid_name(name: &str) -> Result<()> {
     ensure!(!name.trim().is_empty(), "empty index name");
     ensure!(
@@ -330,6 +352,7 @@ impl Catalog {
         );
         let _turn = self.turn()?;
         let mut db = connect(&self.path)?;
+        db.pragma_update(None, "cache_size", WRITE_CACHE)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let initial = generation(&tx, index)?;
         let raw_settings: String = tx.query_row(
@@ -421,6 +444,10 @@ impl Catalog {
             )?;
         }
         tx.commit()?;
+        // The write is done, whether or not this is.
+        if let Err(error) = shorten_log(&db, &self.path, LOG_LIMIT) {
+            eprintln!("write-ahead log: {error}");
+        }
         Ok(result)
     }
 

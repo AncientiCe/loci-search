@@ -25,7 +25,10 @@ mod route;
 pub mod support;
 mod walk;
 pub use catalog::{CatalogReport, Settings as CatalogSettings, run as catalog_bench};
-pub use compare::{CompareReport, Settings as CompareSettings, run as catalog_compare};
+pub use compare::{
+    CompareReport, Settings as CompareSettings, SortsReport, run as catalog_compare,
+    sorts as catalog_sorts,
+};
 pub use filtered::{FilterReport, build_elastic_buckets, filter_dev};
 pub use native::{NativeTuning, freeze_native, native_dev};
 pub use pressure::{PressureReport, Settings as PressureSettings, run as catalog_pressure};

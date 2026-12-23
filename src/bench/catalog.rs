@@ -248,7 +248,7 @@ pub fn run(settings: &Settings) -> Result<CatalogReport> {
         &catalog,
         &elastic,
         (index, &dataset.loci_settings(), &elastic_index),
-        &mut |_, _| {},
+        &mut |_, _| true,
     )?;
     eprintln!("{}: {documents} products in both engines", dataset.name());
 
@@ -399,13 +399,14 @@ pub fn run(settings: &Settings) -> Result<CatalogReport> {
 /// both engines hold the same number.
 ///
 /// `target` names the Loci index and holds its settings and the Elasticsearch index to
-/// create. `change` edits each product, by its number, before either engine gets it.
+/// create. `change` edits each product, by its number, before either engine gets it,
+/// and returns whether to load it.
 pub(super) fn load(
     dataset: &Dataset,
     catalog: &Catalog,
     elastic: &Elastic,
     target: (&str, &Value, &Value),
-    change: &mut dyn FnMut(usize, &mut Product),
+    change: &mut dyn FnMut(usize, &mut Product) -> bool,
 ) -> Result<(usize, Build)> {
     let (index, settings, elastic_index) = target;
     let loci_held = if catalog.list_indexes()?.iter().any(|name| name == index) {
@@ -434,7 +435,7 @@ pub(super) fn load(
         elastic.create(elastic_index)?;
     }
     let (mut loci_time, mut elastic_time) = (Duration::ZERO, Duration::ZERO);
-    let mut read = 0;
+    let (mut read, mut kept) = (0, 0);
     let mut batch = Vec::with_capacity(BATCH);
     let mut flush = |batch: &mut Vec<Product>| -> Result<()> {
         if loci_held.is_none() {
@@ -457,13 +458,17 @@ pub(super) fn load(
         Ok(())
     };
     dataset.products(&mut |mut product| {
-        change(read, &mut product);
-        batch.push(product);
+        let keep = change(read, &mut product);
         read += 1;
+        if !keep {
+            return Ok(());
+        }
+        batch.push(product);
+        kept += 1;
         if batch.len() == BATCH {
             flush(&mut batch)?;
-            if read % 100_000 == 0 {
-                eprintln!("Loaded {read} products");
+            if kept % 100_000 == 0 {
+                eprintln!("Loaded {kept} products");
             }
         }
         Ok(())
@@ -477,12 +482,12 @@ pub(super) fn load(
     let loci = documents(catalog, index)?;
     let held = elastic.count()?.context("missing Elasticsearch index")?;
     ensure!(
-        loci == read && held == read,
-        "read {read} products, but Loci holds {loci} and Elasticsearch {held}"
+        loci == kept && held == kept,
+        "read {kept} products, but Loci holds {loci} and Elasticsearch {held}"
     );
     let seconds = |time: Duration, loaded: bool| loaded.then_some(time.as_secs_f64());
     Ok((
-        read,
+        kept,
         Build {
             loci_seconds: seconds(loci_time, loci_held.is_none()),
             elastic_seconds: seconds(elastic_time, elastic_held.is_none()),

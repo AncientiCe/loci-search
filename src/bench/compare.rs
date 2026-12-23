@@ -32,13 +32,31 @@ pub struct CompareReport {
     elastic_version: String,
     loci_load_seconds: Option<f64>,
     elastic_load_seconds: Option<f64>,
+    #[serde(flatten)]
+    listed: Listed,
+    typing: BTreeMap<String, Relevance>,
+    recall_100: Recall,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SortsReport {
+    dataset: &'static str,
+    documents: usize,
+    elastic_version: String,
+    /// Products whose title has a letter outside ASCII, counted when they are loaded.
+    foreign_titles: Option<usize>,
+    #[serde(flatten)]
+    listed: Listed,
+}
+
+/// Generated listings asked of both engines, by class.
+#[derive(Debug, Serialize)]
+struct Listed {
     listings: BTreeMap<&'static str, Class>,
     /// The first listings that differ, with what differs.
     differences: Vec<Difference>,
     /// Loci's slowest listings, in milliseconds.
     slowest: Vec<(f64, Value)>,
-    typing: BTreeMap<String, Relevance>,
-    recall_100: Recall,
     /// The first listing of each class, as each engine was asked.
     examples: BTreeMap<&'static str, Example>,
 }
@@ -662,23 +680,62 @@ pub fn run(settings: &Settings) -> Result<CompareReport> {
         &catalog,
         &elastic,
         (&index, &loci_settings(&dataset), &elastic_index(&dataset)),
-        &mut |number, product| enrich(kind, number, product),
+        &mut |number, product| {
+            enrich(kind, number, product);
+            true
+        },
     )?;
     eprintln!("{}: {documents} products in both engines", dataset.name());
     let snapshot = catalog.snapshot(&index)?;
     let mut random = Random::new(0x9E37_79B9_7F4A_7C15);
     let samples = Samples::draw(&snapshot, kind, documents, &mut random)?;
 
+    let listed = compare_listings(
+        &catalog,
+        &index,
+        &elastic,
+        &samples,
+        settings.listings,
+        &mut || samples.listing(&mut random, documents),
+    )?;
+
+    let judged = dataset.judged()?;
+    // The same queries for every measure.
+    let step = judged.len().div_ceil(TYPED);
+    let judged: Vec<&Judged> = judged.iter().step_by(step).collect();
+    let typing = typing(&dataset, &catalog, &index, &elastic, &judged, &mut random)?;
+    let recall_100 = recall(&dataset, &snapshot, &elastic, &judged)?;
+    Ok(CompareReport {
+        dataset: dataset.name(),
+        documents,
+        elastic_version: elastic.version()?,
+        loci_load_seconds: build.loci_seconds,
+        elastic_load_seconds: build.elastic_seconds,
+        listed,
+        typing,
+        recall_100,
+    })
+}
+
+/// Ask both engines for `count` listings from `next`, and compare and time the answers.
+fn compare_listings(
+    catalog: &Catalog,
+    index: &str,
+    elastic: &Elastic,
+    samples: &Samples,
+    count: usize,
+    next: &mut dyn FnMut() -> Result<(&'static str, SearchRequest)>,
+) -> Result<Listed> {
     let mut listings = BTreeMap::<&'static str, Class>::new();
     let mut times = BTreeMap::<&'static str, [Vec<f64>; 3]>::new();
     let mut differences = Vec::new();
     let mut slowest = Vec::new();
     let mut examples = BTreeMap::new();
-    for _ in 0..settings.listings {
-        let (class, request) = samples.listing(&mut random, documents)?;
+    for _ in 0..count {
+        let (class, request) = next()?;
         let body = elastic_request(&request, &samples.names);
         // The first answer of each warms its caches and is compared; the second is timed.
-        let page = catalog.snapshot(&index)?.search(&request, &[])?;
+        let page = catalog.snapshot(index)?.search(&request, &[])?;
         let response = elastic.search(&body)?;
         let ours = loci_answer(&page, &request, &samples.names);
         let mut theirs = elastic_answer(&response, &request, &samples.names, page.total_groups)?;
@@ -689,7 +746,7 @@ pub fn run(settings: &Settings) -> Result<CompareReport> {
         }
         let [loci, wall, took] = times.entry(class).or_default();
         let started = Instant::now();
-        catalog.snapshot(&index)?.search(&request, &[])?;
+        catalog.snapshot(index)?.search(&request, &[])?;
         let elapsed = milliseconds(started);
         loci.push(elapsed);
         slowest.push((elapsed, serde_json::to_value(&request)?));
@@ -704,7 +761,7 @@ pub fn run(settings: &Settings) -> Result<CompareReport> {
         if ours[GROUPS] != theirs[GROUPS]
             && let Some(group) = &request.group
         {
-            theirs[GROUPS] = json!(exact_groups(&elastic, &body, &group.field)?);
+            theirs[GROUPS] = json!(exact_groups(elastic, &body, &group.field)?);
             class.recounted_groups += 1;
         }
         match ours.iter().zip(&theirs).position(|(a, b)| a != b) {
@@ -723,25 +780,124 @@ pub fn run(settings: &Settings) -> Result<CompareReport> {
         class.loci = summarize(loci, Vec::new());
         class.elastic = summarize(wall, took);
     }
-
-    let judged = dataset.judged()?;
-    // The same queries for every measure.
-    let step = judged.len().div_ceil(TYPED);
-    let judged: Vec<&Judged> = judged.iter().step_by(step).collect();
-    let typing = typing(&dataset, &catalog, &index, &elastic, &judged, &mut random)?;
-    let recall_100 = recall(&dataset, &snapshot, &elastic, &judged)?;
-    Ok(CompareReport {
-        dataset: dataset.name(),
-        documents,
-        elastic_version: elastic.version()?,
-        loci_load_seconds: build.loci_seconds,
-        elastic_load_seconds: build.elastic_seconds,
+    Ok(Listed {
         listings,
         differences,
         slowest,
-        typing,
-        recall_100,
         examples,
+    })
+}
+
+/// Locales a title is sorted by, and what makes Elasticsearch's `icu_collation_keyword`
+/// follow the same rules.
+fn locales() -> [(&'static str, Value); 7] {
+    [
+        ("da", json!({"language": "da"})),
+        ("de", json!({"language": "de"})),
+        (
+            "de-u-co-phonebk",
+            json!({"language": "de", "country": "DE", "variant": "@collation=phonebook"}),
+        ),
+        ("en-u-kn", json!({"language": "en", "numeric": true})),
+        ("es", json!({"language": "es"})),
+        ("ja", json!({"language": "ja"})),
+        ("sv", json!({"language": "sv"})),
+    ]
+}
+
+/// `text` with its curly quotes made straight. Unicode's sort order changed for them in
+/// CLDR 43, which Loci follows: they sort as straight ones do. The plugin of Elasticsearch 8
+/// still has the order of CLDR 38, where each kind has a place of its own.
+fn straight_quotes(text: &str) -> String {
+    text.chars()
+        .map(|letter| match letter {
+            '\u{2018}'..='\u{201b}' => '\'',
+            '\u{201c}'..='\u{201f}' => '"',
+            letter => letter,
+        })
+        .collect()
+}
+
+/// Compare listings sorted by the rules of several languages. Elasticsearch needs its
+/// `analysis-icu` plugin. Products whose title has a letter outside ASCII are all kept, and
+/// of the others in ESCI one in twenty.
+pub fn sorts(settings: &Settings) -> Result<SortsReport> {
+    let dataset = Dataset::open(settings.dataset)?;
+    let kind = dataset.kind;
+    let index = format!("{}-sorts", dataset.index());
+    let catalog = Catalog::open(settings.db)?;
+    let elastic = Elastic::new(settings.elastic_url, &index)?;
+    let mut ours = loci_settings(&dataset);
+    let mut theirs = elastic_index(&dataset);
+    for (locale, rules) in locales() {
+        ours["mappings"][format!("sorted.{locale}")] =
+            json!({"type": "keyword", "collation": locale});
+        let field = &mut theirs["mappings"]["properties"]["sorted"]["properties"][locale];
+        *field = rules;
+        field["type"] = json!("icu_collation_keyword");
+    }
+    let foreign = |product: &Product| {
+        let title = product.document.fields.get("title").and_then(Value::as_str);
+        title.is_some_and(|title| !title.is_ascii())
+    };
+    let mut foreign_titles = 0;
+    let (documents, _) = load(
+        &dataset,
+        &catalog,
+        &elastic,
+        (&index, &ours, &theirs),
+        &mut |number, product| {
+            if foreign(product) {
+                foreign_titles += 1;
+            } else if kind == Kind::Esci && !number.is_multiple_of(20) {
+                return false;
+            }
+            enrich(kind, number, product);
+            let title = product.document.fields.get("title").and_then(Value::as_str);
+            if let Some(title) = title.map(straight_quotes) {
+                for (locale, _) in locales() {
+                    let name = format!("sorted.{locale}");
+                    product.elastic[&name] = json!(title);
+                    product.document.fields.insert(name, json!(title));
+                }
+            }
+            true
+        },
+    )?;
+    eprintln!("{}: {documents} products in both engines", dataset.name());
+    let snapshot = catalog.snapshot(&index)?;
+    let mut random = Random::new(0x9E37_79B9_7F4A_7C15);
+    let samples = Samples::draw(&snapshot, kind, documents, &mut random)?;
+    let locales = locales().map(|(locale, _)| locale);
+    let listed = compare_listings(
+        &catalog,
+        &index,
+        &elastic,
+        &samples,
+        settings.listings,
+        &mut || {
+            let (_, mut request) = samples.listing(&mut random, documents)?;
+            if random.below(2) == 0 {
+                // A long stretch from anywhere in the whole order.
+                request = SearchRequest {
+                    offset: random.below(documents),
+                    limit: 1_000,
+                    ..SearchRequest::default()
+                };
+            }
+            let locale = *random.pick(&locales);
+            let sort = json!({"field": format!("sorted.{locale}"),
+            "direction": random.pick(&["asc", "desc"])});
+            request.sort.insert(0, serde_json::from_value(sort)?);
+            Ok((locale, request))
+        },
+    )?;
+    Ok(SortsReport {
+        dataset: dataset.name(),
+        documents,
+        elastic_version: elastic.version()?,
+        foreign_titles: (foreign_titles > 0).then_some(foreign_titles),
+        listed,
     })
 }
 
@@ -924,6 +1080,11 @@ mod tests {
             body["aggs"]["facet:brand"]["filter"],
             json!({"bool": {"filter": [{"range": {"stock.oslo": {"gte": 1}}}]}})
         );
+    }
+
+    #[test]
+    fn curly_quotes_become_straight() {
+        assert_eq!(straight_quotes("6\u{201d} \u{2018}é\u{2019}"), "6\" 'é'");
     }
 
     #[test]

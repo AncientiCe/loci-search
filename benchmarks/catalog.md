@@ -38,13 +38,13 @@ Run on 2026-12-23 at commit 1c794f9, and with many clients at f971214, with Elas
 - `loci catalog-compare` generates listings from the products themselves and checks that both engines return the same IDs in the same order, the same totals, groups and facet counts. It then scores judged queries whole, cut off after 1 to 6 letters, and with one or two typos, always against the judgements of the whole query.
 - `loci catalog-pressure` asks both engines over HTTP with 1, 4, 8 and 16 clients, with and without steady price and stock changes, and rebuilds the index behind an alias while clients search.
 
-Ranking settings were chosen on WANDS, so ESCI is the held-out test. The raw reports are [WANDS](catalog/wands-compare.json), [ESCI](catalog/esci-compare.json) and [many clients](catalog/wands-pressure.json). [Elasticsearch's index settings, mappings and one request per kind of listing](catalog/elasticsearch.json) are beside them.
+Ranking settings were chosen on WANDS, so ESCI is the held-out test. The raw reports are [WANDS](catalog/wands-compare.json), [ESCI](catalog/esci-compare.json), sorts by language on [WANDS](catalog/wands-sorts.json) and [ESCI](catalog/esci-sorts.json), and [many clients](catalog/wands-pressure.json). [Elasticsearch's index settings, mappings and one request per kind of listing](catalog/elasticsearch.json) are beside them.
 
 **Where Loci wins:** text search at any number of clients, Recall@100 on both sets, whole queries and typos on ESCI, the first letters on WANDS, memory, and the time until a change shows. **Where it loses:** typos on WANDS, most listings with filters, facets or groups, the speed of search as you type, deep pages with several clients, load time, rebuild time and disk size.
 
 ### Do listings agree?
 
-Yes: all 1,000 on WANDS and all 300 on ESCI. For two WANDS listings Elasticsearch's `cardinality` estimated the number of groups slightly wrong; counted exactly, it agrees with Loci. Sorts by a language's rules were not compared, because Elasticsearch needs its ICU plugin for them.
+Yes: all 1,000 on WANDS and all 300 on ESCI. For two WANDS listings Elasticsearch's `cardinality` estimated the number of groups slightly wrong; counted exactly, it agrees with Loci. Sorts by a language's rules agree too, as [below](#do-sorts-by-a-languages-rules-agree).
 
 The second run of each listing is timed. Loci runs in process here and Elasticsearch over HTTP.
 
@@ -69,6 +69,12 @@ ESCI, 1,215,854 products:
 | Grouped | 56 of 56 | 239.7 / 796.0 / 3361.0 | 31.6 / 133.2 / 140.1 |
 | Multi-select facets | 66 of 66 | 186.4 / 844.3 / 1306.8 | 6.7 / 66.5 / 100.2 |
 | Nested facets | 43 of 43 | 85.5 / 574.2 / 950.3 | 16.9 / 219.5 / 468.3 |
+
+### Do sorts by a language's rules agree?
+
+Yes, apart from curly quotes: all 1,000 listings on WANDS and all 300 on ESCI. `loci catalog-sorts` sorts product titles by Danish, German, German phone book, Spanish, Swedish and Japanese rules, and by English with numbers by value. Half the listings are filtered, faceted or grouped as above; the other half are 1,000 products in a row from anywhere in the whole order. WANDS has all its 42,994 products. ESCI has 119,407: the 61,686 English products whose title has a letter or sign outside ASCII, and one in twenty of the rest. Elasticsearch used its `analysis-icu` plugin.
+
+Curly quotes are made straight in the sorted titles, for both engines. Unicode [changed their order in CLDR 43](https://cldr.unicode.org/downloads/cldr-43), so `6”` now sorts with `6"`. Loci follows that. Elasticsearch 8.19's plugin holds ICU 68, from 2020, where each kind of quote has a place of its own. With the quotes left curly, 25 of 60 ESCI listings agreed; in the whole German order the engines disagreed on 366 pairs of neighbours, each with a curly quote in a title.
 
 Loci's slow listings are filters that keep most of the catalog, such as "has a price" or "listed since February". It counts every match. The slowest took 3.4 s on ESCI.
 
@@ -167,6 +173,9 @@ The first run of `catalog-pressure` found faults that a single client never met,
 ```sh
 loci catalog-compare --dataset wands/ --db runs/wands/catalog.sqlite \
   --elastic-url http://127.0.0.1:9200/ --listings 1000 --out runs/wands/compare.json
+# Elasticsearch needs its analysis-icu plugin for this one.
+loci catalog-sorts --dataset wands/ --db runs/wands/sorts.sqlite \
+  --elastic-url http://127.0.0.1:9200/ --listings 1000 --out runs/wands/sorts.json
 # catalog-pressure changes the catalog and leaves the rebuilt index in it: serve a copy.
 loci serve --bind 127.0.0.1:7717 --data runs/wands &
 loci catalog-pressure --dataset wands/ --db runs/wands/catalog.sqlite --loci-url http://127.0.0.1:7717 \

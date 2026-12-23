@@ -155,6 +155,24 @@ enum Command {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Compare listings sorted by the rules of several languages with Elasticsearch, which
+    /// needs its `analysis-icu` plugin.
+    CatalogSorts {
+        /// Folder holding WANDS or ESCI, as for `catalog-bench`.
+        #[arg(long)]
+        dataset: PathBuf,
+        /// Loci database; products are loaded into its `wands-sorts` or `esci-sorts` index
+        /// when it is missing, and into the same Elasticsearch index.
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long)]
+        elastic_url: String,
+        /// Listings to generate and compare.
+        #[arg(long, default_value_t = 1000)]
+        listings: usize,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Load Loci and Elasticsearch with many clients, steady writes and a rebuild over HTTP.
     CatalogPressure {
         /// Folder holding WANDS or ESCI, as for `catalog-bench`.
@@ -709,6 +727,22 @@ fn main() -> Result<()> {
             out,
         } => {
             let report = bench::catalog_compare(&bench::CompareSettings {
+                dataset: &dataset,
+                db: &db,
+                elastic_url: &elastic_url,
+                listings,
+            })?;
+            write_json(&out, &report)?;
+            print_json(&report)?;
+        }
+        Command::CatalogSorts {
+            dataset,
+            db,
+            elastic_url,
+            listings,
+            out,
+        } => {
+            let report = bench::catalog_sorts(&bench::CompareSettings {
                 dataset: &dataset,
                 db: &db,
                 elastic_url: &elastic_url,

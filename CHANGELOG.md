@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `loci catalog-sorts` compares listings sorted by the rules of seven languages or variants with Elasticsearch and its `analysis-icu` plugin. All 1,000 on WANDS and 300 on ESCI matched. Curly quotes are made straight first: Loci sorts them with straight ones, as Unicode has since CLDR 43, and the plugin of Elasticsearch 8.19 still has the older order.
 - Facets on `number` and `date` fields are counted from the field indexes instead of reading every match. A `number` facet now counts `2` and `2.0` as one value, shown as `2`, as Elasticsearch does. Lists of dates, dates written as numbers of seconds, and numbers of 2^53 or more are still counted from the documents.
 - The catalog's write-ahead log no longer grows without end while searches never pause. SQLite starts the log over only when a write finds no search reading, and in a rebuild of WANDS under four clients it reached 4.3 GB. A write that finds it longer than 512 MB now empties it.
 - Two commands compare a whole catalog with Elasticsearch. `loci catalog-compare` checks that generated listings return the same answers and scores whole, half-typed and misspelled queries; `loci catalog-pressure` measures 1 to 16 clients, steady writes and a rebuild. All 1,000 listings on WANDS and 300 on ESCI matched. Loci answered 2.3 times as many text searches as Elasticsearch at 16 clients, and lost on typos on WANDS, broad filtered listings, and load time. The results are in [Catalog search](benchmarks/catalog.md).

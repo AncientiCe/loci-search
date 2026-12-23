@@ -350,10 +350,13 @@ fn maintenance_expires_automatic_streams_and_reclaims_cursors() -> Result<()> {
         &[],
     )?;
     let cursor = page.next_cursor.expect("page continues");
+    let resume = request(json!({"cursor":cursor}));
+    assert_eq!(catalog.search("pages", &resume, &[])?.hits[0].id, "b");
     let db = rusqlite::Connection::open(&path)?;
-    db.execute("UPDATE loci_cursor_results SET expires=0", [])?;
-    drop(db);
+    assert_eq!(db.execute("UPDATE loci_cursor_spans SET expires=0", [])?, 1);
     catalog.maintain(160)?;
+    let spans = "SELECT count(*) FROM loci_cursor_spans";
+    assert_eq!(db.query_row(spans, [], |r| r.get::<_, i64>(0))?, 0);
     assert!(catalog.snapshot("logs")?.document("old", &[])?.is_none());
     assert_eq!(
         catalog
@@ -362,11 +365,6 @@ fn maintenance_expires_automatic_streams_and_reclaims_cursors() -> Result<()> {
             .unwrap()
             .text,
         "stay"
-    );
-    assert!(
-        catalog
-            .search("pages", &request(json!({"cursor":cursor})), &[])
-            .is_err()
     );
     assert_eq!(
         catalog

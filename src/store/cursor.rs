@@ -1,42 +1,53 @@
+//! Cursors, which page through a result as it was at its first page.
+//!
+//! A cursor's token holds its request, generation and end of life, sealed with the catalog's
+//! key, so a search issues one without writing. The catalog only records per index that
+//! cursors are live, since which generation and until when, for writes to keep the old
+//! documents that [`undo`] puts back. One such span serves every search for a while.
 use super::{Catalog, SearchPage, SearchRequest, Snapshot, connect, undo};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
 
-const LIFETIME_SECONDS: u64 = 300;
+const LIFETIME_SECONDS: i64 = 300;
+
+/// How much longer than a cursor a span lives: how often a searched index records one.
+const SPAN_SECONDS: i64 = 60;
+
+/// Length of a seal in hexadecimal digits.
+const SEAL: usize = 64;
 
 pub(super) fn initialize(db: &Connection) -> Result<()> {
-    db.execute_batch("CREATE TABLE IF NOT EXISTS loci_cursor_results (
-        result_id TEXT PRIMARY KEY, idx TEXT NOT NULL REFERENCES loci_indexes(name), principals TEXT NOT NULL,
-        expires INTEGER NOT NULL, page TEXT NOT NULL, page_size INTEGER NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS loci_cursors (
-        token TEXT PRIMARY KEY, result_id TEXT NOT NULL REFERENCES loci_cursor_results(result_id) ON DELETE CASCADE,
-        next_offset INTEGER NOT NULL, UNIQUE(result_id,next_offset)
-    );
-    CREATE INDEX IF NOT EXISTS loci_cursors_expiry ON loci_cursor_results(expires);")?;
-    // A cursor keeps its request and generation; older versions kept the whole result.
-    let columns: Vec<String> = db
-        .prepare("SELECT name FROM pragma_table_info('loci_cursor_results')")?
-        .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    if !columns.iter().any(|c| c == "request") {
-        db.execute_batch(
-            "ALTER TABLE loci_cursor_results ADD COLUMN request TEXT;
-             ALTER TABLE loci_cursor_results ADD COLUMN generation INTEGER;",
-        )?;
-    }
+    // Older versions stored each cursor.
     db.execute_batch(
-        "CREATE INDEX IF NOT EXISTS loci_cursors_generation ON loci_cursor_results(idx, generation);
-         DELETE FROM loci_cursor_results WHERE expires<=unixepoch() OR request IS NULL;",
+        "DROP TABLE IF EXISTS loci_cursors;
+         DROP TABLE IF EXISTS loci_cursor_results;
+         CREATE TABLE IF NOT EXISTS loci_cursor_spans (
+             idx TEXT NOT NULL, generation INTEGER NOT NULL, expires INTEGER NOT NULL,
+             PRIMARY KEY(idx, generation)
+         ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS loci_cursor_key (
+             one INTEGER PRIMARY KEY CHECK(one=1), key BLOB NOT NULL
+         );
+         INSERT OR IGNORE INTO loci_cursor_key(one, key) VALUES(1, randomblob(32));
+         DELETE FROM loci_cursor_spans WHERE expires<=unixepoch();",
     )?;
     Ok(())
+}
+
+/// What a token holds. The index and principals it is for are only in its seal.
+struct Cursor {
+    generation: u64,
+    expires: i64,
+    request: SearchRequest,
 }
 
 impl Catalog {
     /// Stable paging uses an opaque token valid for five minutes. A change in access
     /// invalidates the page and its totals before any of it is returned.
     ///
-    /// A search computes only the requested page. Its cursor keeps the request and the
+    /// A search computes only the requested page. Its cursor holds the request and the
     /// generation, and later pages run the request again at that generation, which
     /// [`undo`] restores when the index has changed since, so pages never shift.
     pub fn search(
@@ -51,98 +62,107 @@ impl Catalog {
         if let Some(token) = &request.cursor {
             return self.resume(index, token, &principals);
         }
-        let snapshot = self.snapshot(index)?;
+        let mut snapshot = self.snapshot(index)?;
         let mut page = snapshot.search(request, &principals)?;
-        drop(snapshot);
-        let Some(end) = more(&page, request) else {
+        let Some(mut end) = more(&page, request) else {
             return Ok(page);
         };
-        let turn = self.turn()?;
-        let db = connect(&self.path)?;
-        let tx = db.unchecked_transaction()?;
-        tx.execute(
-            "DELETE FROM loci_cursor_results WHERE expires<=unixepoch()",
-            [],
-        )?;
-        let stored = SearchRequest {
-            offset: 0,
-            limit: 0,
-            ..request.clone()
+        let expires = now(&snapshot.db)? + LIFETIME_SECONDS;
+        // A span this snapshot sees began at or before its generation, so every write since
+        // has kept its old documents.
+        if !spanned(&snapshot.db, index, page.generation, expires)? {
+            // Reading ends here, so that the span can wait for the write lock.
+            drop(snapshot);
+            let covered = self.span(index, page.generation, expires)?;
+            snapshot = self.snapshot(index)?;
+            if !covered {
+                // A write that committed since the page was read kept nothing. From now on,
+                // all do.
+                page = snapshot.search(request, &principals)?;
+                let Some(next) = more(&page, request) else {
+                    return Ok(page);
+                };
+                end = next;
+            }
+        }
+        let cursor = Cursor {
+            generation: page.generation,
+            expires,
+            request: request.clone(),
         };
-        let result: String = tx.query_row(
-            "INSERT INTO loci_cursor_results(result_id,idx,principals,expires,page,page_size,request,generation)
-             VALUES(lower(hex(randomblob(24))),?1,?2,unixepoch()+?3,'',?4,?5,?6) RETURNING result_id",
-            params![
-                index,
-                serde_json::to_string(&principals)?,
-                LIFETIME_SECONDS,
-                request.limit,
-                serde_json::to_string(&stored)?,
-                page.generation
-            ],
-            |r| r.get(0),
-        )?;
-        let token = issue(&tx, &result, end)?;
-        // Writes save their old documents only while a cursor is live. One that committed
-        // since the page was read may not have; from now on, all do.
-        let covered = undo::covered(&tx, index, page.generation)?;
-        tx.commit()?;
-        drop(turn);
-        if covered {
-            page.next_cursor = Some(token);
-            return Ok(page);
-        }
-        let mut page = self.snapshot(index)?.search(request, &principals)?;
-        if let Some(end) = more(&page, request) {
-            let _turn = self.turn()?;
-            db.execute(
-                "UPDATE loci_cursor_results SET generation=?2 WHERE result_id=?1",
-                params![result, page.generation],
-            )?;
-            page.next_cursor = Some(issue(&db, &result, end)?);
-        }
+        page.next_cursor = Some(cursor.token(&snapshot.db, index, &principals, end)?);
         Ok(page)
+    }
+
+    /// Record that cursors from `generation` on are live until `expires` and a while longer.
+    /// Returns whether every write since that generation kept its old documents.
+    fn span(&self, index: &str, generation: u64, expires: i64) -> Result<bool> {
+        let _turn = self.turn()?;
+        let db = connect(&self.path)?;
+        db.execute_batch("BEGIN IMMEDIATE")?;
+        // Another search may have recorded one while this one waited.
+        if !spanned(&db, index, generation, expires)? {
+            db.execute(
+                "DELETE FROM loci_cursor_spans WHERE expires<=unixepoch()",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO loci_cursor_spans(idx,generation,expires) VALUES(?1,?2,?3)
+                 ON CONFLICT(idx,generation) DO UPDATE SET expires=max(expires,excluded.expires)",
+                params![index, generation, expires + SPAN_SECONDS],
+            )?;
+        }
+        let covered = undo::covered(&db, index, generation)?;
+        db.execute_batch("COMMIT")?;
+        Ok(covered)
     }
 
     /// The page a cursor stands for.
     fn resume(&self, index: &str, token: &str, principals: &[String]) -> Result<SearchPage> {
-        let db = connect(&self.path)?;
-        let (result, offset, limit, request, issued): (String, usize, usize, String, u64) = db
-            .query_row(
-                "SELECT r.result_id,next_offset,page_size,r.request,r.generation
-                 FROM loci_cursors c JOIN loci_cursor_results r ON r.result_id=c.result_id
-                 WHERE token=?1 AND idx=?2 AND principals=?3 AND expires>unixepoch()",
-                params![token, index, serde_json::to_string(principals)?],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-            )
-            .optional()?
-            .context("invalid or expired cursor")?;
-        let request = SearchRequest {
-            offset,
-            limit,
-            ..serde_json::from_str(&request)?
-        };
         let snapshot = self.snapshot(index)?;
-        let mut page = if snapshot.generation == issued {
-            snapshot.search(&request, principals)?
+        let cursor = Cursor::open(&snapshot.db, token, index, principals)?
+            .filter(|(cursor, now)| cursor.expires > *now)
+            .context("invalid or expired cursor")?
+            .0;
+        let request = &cursor.request;
+        let (page, db) = if snapshot.generation == cursor.generation {
+            (snapshot.search(request, principals)?, snapshot.db)
         } else {
             // Reading ends here, so that the rewind can wait for the write lock.
             drop(snapshot);
-            let rewound = self.rewind(index, issued, principals)?;
+            let rewound = self.rewind(index, cursor.generation, principals)?;
             for document in &rewound.hidden {
                 ensure!(
-                    !rewound.snapshot.may_match(document, &request)?,
+                    !rewound.snapshot.may_match(document, request)?,
                     "stale cursor: document visibility changed"
                 );
             }
-            rewound.snapshot.search(&request, principals)?
+            let page = rewound.snapshot.search(request, principals)?;
+            drop(rewound);
+            (page, connect(&self.path)?)
         };
-        if let Some(end) = more(&page, &request) {
-            let _turn = self.turn()?;
-            page.next_cursor = Some(issue(&db, &result, end)?);
-        }
-        Ok(page)
+        let next_cursor = more(&page, request)
+            .map(|end| cursor.token(&db, index, principals, end))
+            .transpose()?;
+        Ok(SearchPage {
+            next_cursor,
+            ..page
+        })
     }
+}
+
+fn now(db: &Connection) -> Result<i64> {
+    Ok(db.query_row("SELECT unixepoch()", [], |r| r.get(0))?)
+}
+
+/// Whether writes to `index` after `generation` keep their old documents until `expires`.
+fn spanned(db: &Connection, index: &str, generation: u64, expires: i64) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM loci_cursor_spans
+         WHERE idx=?1 AND generation<=?2 AND expires>=?3)",
+        params![index, generation, expires],
+        |r| r.get(0),
+    )?)
 }
 
 /// Where the page after `page` starts, if there is one. A grouped result pages through its
@@ -152,14 +172,89 @@ fn more(page: &SearchPage, request: &SearchRequest) -> Option<usize> {
     (request.limit > 0 && end < page.total_groups.unwrap_or(page.total)).then_some(end)
 }
 
-/// The token for the page of `result` that starts at `offset`, the same one each time.
-fn issue(db: &Connection, result: &str, offset: usize) -> Result<String> {
-    Ok(db.query_row(
-        "INSERT INTO loci_cursors(token,result_id,next_offset) VALUES(lower(hex(randomblob(24))),?1,?2)
-         ON CONFLICT(result_id,next_offset) DO UPDATE SET next_offset=excluded.next_offset RETURNING token",
-        params![result, offset],
-        |r| r.get(0),
-    )?)
+impl Cursor {
+    /// The token for the page that starts at `offset`, the same one each time.
+    fn token(
+        &self,
+        db: &Connection,
+        index: &str,
+        principals: &[String],
+        offset: usize,
+    ) -> Result<String> {
+        let mut request = serde_json::to_value(SearchRequest {
+            offset,
+            ..self.request.clone()
+        })?;
+        // What a request leaves out is not worth carrying.
+        let usual = serde_json::to_value(SearchRequest::default())?;
+        if let Some(request) = request.as_object_mut() {
+            request.retain(|name, value| usual[name] != *value);
+        }
+        let held = serde_json::to_vec(&(self.generation, self.expires, request))?;
+        let seal = seal(db, &held, index, principals)?;
+        Ok(crate::hex(&seal) + &crate::hex(&held))
+    }
+
+    /// The cursor in `token` and the time, if this catalog issued it for `index` and
+    /// `principals`.
+    fn open(
+        db: &Connection,
+        token: &str,
+        index: &str,
+        principals: &[String],
+    ) -> Result<Option<(Self, i64)>> {
+        let Some((given, held)) = token
+            .split_at_checked(SEAL)
+            .and_then(|(given, held)| Some((unhex(given)?, unhex(held)?)))
+        else {
+            return Ok(None);
+        };
+        // Compared whole, so that the time taken does not tell how much of a guess is right.
+        let wrong = seal(db, &held, index, principals)?
+            .iter()
+            .zip(&given)
+            .fold(0, |wrong, (a, b)| wrong | (a ^ b));
+        if wrong != 0 {
+            return Ok(None);
+        }
+        let (generation, expires, request): (u64, i64, Value) = serde_json::from_slice(&held)?;
+        let cursor = Self {
+            generation,
+            expires,
+            request: serde_json::from_value(request)?,
+        };
+        Ok(Some((cursor, now(db)?)))
+    }
+}
+
+/// Proof that this catalog issued a token holding `held` for `index` and `principals`: only
+/// it knows the key.
+fn seal(db: &Connection, held: &[u8], index: &str, principals: &[String]) -> Result<[u8; 32]> {
+    let key: Vec<u8> = db
+        .query_row("SELECT key FROM loci_cursor_key", [], |r| r.get(0))
+        .optional()?
+        .context("the catalog has no cursor key")?;
+    let inner = Sha256::new()
+        .chain_update(&key)
+        .chain_update(serde_json::to_vec(&(index, principals))?)
+        .chain_update(held)
+        .finalize();
+    Ok(Sha256::new()
+        .chain_update(&key)
+        .chain_update(inner)
+        .finalize()
+        .into())
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    let digits: Vec<u8> = text
+        .chars()
+        .map(|digit| digit.to_digit(16).map(|digit| digit as u8))
+        .collect::<Option<_>>()?;
+    let (pairs, []) = digits.as_chunks::<2>() else {
+        return None;
+    };
+    Some(pairs.iter().map(|[high, low]| high << 4 | low).collect())
 }
 
 impl Snapshot {
@@ -182,6 +277,7 @@ impl Snapshot {
 
 #[cfg(test)]
 mod tests {
+    use super::{Cursor, SEAL, now};
     use crate::store::{Catalog, Document, Mutation, SearchPage, SearchRequest, Snapshot, undo};
     use serde_json::{Value, json};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -369,7 +465,7 @@ mod tests {
         let snapshot = catalog.snapshot("shop")?;
         snapshot
             .db
-            .execute_batch("COMMIT; UPDATE loci_cursor_results SET expires=0")?;
+            .execute_batch("COMMIT; UPDATE loci_cursor_spans SET expires=0")?;
         drop(snapshot);
         catalog.bulk("shop", &[document(4, 4, 5)])?;
         assert_eq!(saved(&catalog)?, 0);
@@ -406,7 +502,7 @@ mod tests {
                 // No cursor is live when each search starts, so no write saves for it yet.
                 let turn = catalog.turn()?;
                 crate::store::connect(&catalog.path)?
-                    .execute("UPDATE loci_cursor_results SET expires=0", [])?;
+                    .execute("UPDATE loci_cursor_spans SET expires=0", [])?;
                 drop(turn);
                 let request = SearchRequest {
                     text: "red".into(),
@@ -435,6 +531,58 @@ mod tests {
             writer.join().unwrap()?;
             read
         })
+    }
+
+    #[test]
+    fn searches_share_a_span_and_tokens_hold_only_what_the_catalog_sealed() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let catalog = Catalog::open(dir.path().join("catalog.sqlite"))?;
+        for index in ["shop", "other"] {
+            catalog.create_index(index)?;
+            let load: Vec<_> = (0..20).map(|id| document(id, 0, id)).collect();
+            catalog.bulk(index, &load)?;
+        }
+        let first = catalog.search("shop", &SearchRequest::default(), &[])?;
+        let db = crate::store::connect(&catalog.path)?;
+        let version = || db.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0));
+        let before = version()?;
+        let request = SearchRequest {
+            limit: 3,
+            ..Default::default()
+        };
+        let page = catalog.search("shop", &request, &[])?;
+        let token = page.next_cursor.unwrap();
+        let resume = |index: &str, token: &str| {
+            let request = SearchRequest {
+                cursor: Some(token.to_owned()),
+                ..Default::default()
+            };
+            catalog.search(index, &request, &[])
+        };
+        assert_eq!(resume("shop", &token)?.hits, first.hits[3..6]);
+        assert_eq!(version()?, before, "a search wrote to the catalog");
+        // Page one more would hold, were it not for the seal.
+        let digit = token.rfind("33").unwrap();
+        let mut altered = token.clone();
+        altered.replace_range(digit..digit + 2, "34");
+        let expired = Cursor {
+            generation: page.generation,
+            expires: now(&db)?,
+            request,
+        }
+        .token(&db, "shop", &[], 3)?;
+        for (index, token) in [
+            ("other", &*token),
+            ("shop", &altered),
+            ("shop", &expired),
+            ("shop", &token[..SEAL]),
+            ("shop", "\u{e9}"),
+            ("shop", ""),
+        ] {
+            let error = resume(index, token).unwrap_err();
+            assert_eq!(error.to_string(), "invalid or expired cursor", "{token}");
+        }
+        Ok(())
     }
 
     #[test]

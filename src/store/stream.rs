@@ -115,7 +115,7 @@ impl Catalog {
         for name in &names {
             super::changes::prune(&db, name)?;
         }
-        db.execute("DELETE FROM loci_cursor_results WHERE expires<=?1", [now])?;
+        db.execute("DELETE FROM loci_cursor_spans WHERE expires<=?1", [now])?;
         for name in &names {
             super::undo::forget(&db, name)?;
         }

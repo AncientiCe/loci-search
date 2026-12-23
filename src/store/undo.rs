@@ -73,8 +73,8 @@ impl Old {
 pub(super) fn forget(db: &Connection, index: &str) -> Result<bool> {
     let oldest: Option<u64> = db
         .prepare_cached(
-            "SELECT generation FROM loci_cursor_results
-             WHERE idx=?1 AND generation IS NOT NULL AND expires>unixepoch()
+            "SELECT generation FROM loci_cursor_spans
+             WHERE idx=?1 AND expires>unixepoch()
              ORDER BY generation LIMIT 1",
         )?
         .query_row([index], |r| r.get(0))

@@ -627,7 +627,7 @@ impl Samples {
 
 /// `query` with `edits` random edits: a letter dropped, doubled, replaced or swapped with
 /// the next, inside words of four letters or more. `None` when it has no such word.
-fn misspell(query: &str, edits: usize, random: &mut Random) -> Option<String> {
+pub(super) fn misspell(query: &str, edits: usize, random: &mut Random) -> Option<String> {
     let mut letters: Vec<char> = query.chars().collect();
     for _ in 0..edits {
         let word = |at: usize, letters: &[char]| letters[at].is_alphabetic();

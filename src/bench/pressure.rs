@@ -6,7 +6,8 @@
 //! prices and stock, and are put back at the end.
 use super::catalog::{Dataset, Latency, Product, summarize};
 use super::compare::{
-    Random, SHOPS, Samples, elastic_index, elastic_request, enrich, loci_settings, typing_query,
+    Random, SHOPS, Samples, elastic_index, elastic_request, enrich, loci_settings, misspell,
+    typing_query,
 };
 use crate::store::{Catalog, Document, SearchRequest};
 use anyhow::{Context, Result, ensure};
@@ -223,6 +224,16 @@ fn revised(document: &Document) -> Document {
     }
 }
 
+/// The kinds of listing that [`Samples::listing`] draws.
+const LISTINGS: [&str; 6] = [
+    "filtered",
+    "faceted",
+    "multi-select facets",
+    "nested facets",
+    "grouped",
+    "deep page",
+];
+
 /// Request bodies per kind of query, for one engine.
 type Queries = BTreeMap<&'static str, Vec<String>>;
 
@@ -257,15 +268,25 @@ fn queries(
             let body = typing_query(dataset, text, prefix);
             elastic.entry(kind).or_default().push(body.to_string());
         }
+        let Some(typo) = misspell(query, 1, random) else {
+            continue;
+        };
+        let mut body = typing_query(dataset, &typo, false);
+        body["query"]["multi_match"]["fuzziness"] = json!("AUTO");
+        elastic.entry("typos").or_default().push(body.to_string());
+        let request = SearchRequest {
+            text: typo,
+            fuzzy: true,
+            limit: 10,
+            ..SearchRequest::default()
+        };
+        loci.entry("typos").or_default().push(loci_body(&request)?);
     }
-    while ["filtered", "faceted", "grouped"]
+    while LISTINGS
         .iter()
         .any(|kind| loci.get(kind).is_none_or(|bodies| bodies.len() < 300))
     {
         let (kind, request) = samples.listing(random, documents)?;
-        if !["filtered", "faceted", "grouped"].contains(&kind) {
-            continue;
-        }
         loci.entry(kind).or_default().push(loci_body(&request)?);
         let mut body = elastic_request(&request, &samples.names);
         // Loci answers with whole documents, so Elasticsearch does here.

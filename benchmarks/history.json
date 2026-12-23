@@ -6662,607 +6662,1056 @@
       "many_clients_wands": [
         {
           "engine": "loci",
+          "queries": "deep page",
+          "clients": 1,
+          "writes": false,
+          "per_second": 96.64054150694595
+        },
+        {
+          "engine": "loci",
+          "queries": "deep page",
+          "clients": 4,
+          "writes": false,
+          "per_second": 238.4545778516425
+        },
+        {
+          "engine": "loci",
+          "queries": "deep page",
+          "clients": 8,
+          "writes": false,
+          "per_second": 341.65752661877025
+        },
+        {
+          "engine": "loci",
+          "queries": "deep page",
+          "clients": 16,
+          "writes": false,
+          "per_second": 374.85164988030544
+        },
+        {
+          "engine": "loci",
           "queries": "faceted",
           "clients": 1,
           "writes": false,
-          "per_second": 122.2735727045622
+          "per_second": 123.20050265805084
         },
         {
           "engine": "loci",
           "queries": "faceted",
           "clients": 4,
           "writes": false,
-          "per_second": 460.699472286064
+          "per_second": 335.1082282256241
         },
         {
           "engine": "loci",
           "queries": "faceted",
           "clients": 8,
           "writes": false,
-          "per_second": 739.3509705985754
+          "per_second": 584.8948745854234
         },
         {
           "engine": "loci",
           "queries": "faceted",
           "clients": 16,
           "writes": false,
-          "per_second": 799.568180318616
+          "per_second": 800.327492156261
         },
         {
           "engine": "loci",
           "queries": "filtered",
           "clients": 1,
           "writes": false,
-          "per_second": 55.31947157539116
+          "per_second": 55.331061071092016
         },
         {
           "engine": "loci",
           "queries": "filtered",
           "clients": 4,
           "writes": false,
-          "per_second": 173.31171852321185
+          "per_second": 120.5439148268369
         },
         {
           "engine": "loci",
           "queries": "filtered",
           "clients": 8,
           "writes": false,
-          "per_second": 205.85003132577876
+          "per_second": 170.57390667024603
         },
         {
           "engine": "loci",
           "queries": "filtered",
           "clients": 16,
           "writes": false,
-          "per_second": 189.2960320386092
+          "per_second": 181.56294643354653
         },
         {
           "engine": "loci",
           "queries": "grouped",
           "clients": 1,
           "writes": false,
-          "per_second": 36.886029545909054
+          "per_second": 35.36102278222295
         },
         {
           "engine": "loci",
           "queries": "grouped",
           "clients": 4,
           "writes": false,
-          "per_second": 112.45245319077516
+          "per_second": 83.50487038030758
         },
         {
           "engine": "loci",
           "queries": "grouped",
           "clients": 8,
           "writes": false,
-          "per_second": 146.98854552185182
+          "per_second": 116.70610130070088
         },
         {
           "engine": "loci",
           "queries": "grouped",
           "clients": 16,
           "writes": false,
-          "per_second": 134.19099353945612
+          "per_second": 131.83911081440527
+        },
+        {
+          "engine": "loci",
+          "queries": "multi-select facets",
+          "clients": 1,
+          "writes": false,
+          "per_second": 89.30386080177338
+        },
+        {
+          "engine": "loci",
+          "queries": "multi-select facets",
+          "clients": 4,
+          "writes": false,
+          "per_second": 234.08021290495674
+        },
+        {
+          "engine": "loci",
+          "queries": "multi-select facets",
+          "clients": 8,
+          "writes": false,
+          "per_second": 439.5466679387329
+        },
+        {
+          "engine": "loci",
+          "queries": "multi-select facets",
+          "clients": 16,
+          "writes": false,
+          "per_second": 706.2405337605401
+        },
+        {
+          "engine": "loci",
+          "queries": "nested facets",
+          "clients": 1,
+          "writes": false,
+          "per_second": 15.01365116231934
+        },
+        {
+          "engine": "loci",
+          "queries": "nested facets",
+          "clients": 4,
+          "writes": false,
+          "per_second": 40.80963016161942
+        },
+        {
+          "engine": "loci",
+          "queries": "nested facets",
+          "clients": 8,
+          "writes": false,
+          "per_second": 60.25922606032576
+        },
+        {
+          "engine": "loci",
+          "queries": "nested facets",
+          "clients": 16,
+          "writes": false,
+          "per_second": 76.31355762629022
         },
         {
           "engine": "loci",
           "queries": "text",
           "clients": 1,
           "writes": false,
-          "per_second": 742.5675339008909
+          "per_second": 669.0461341294894
         },
         {
           "engine": "loci",
           "queries": "text",
           "clients": 4,
           "writes": false,
-          "per_second": 2969.188810020031
+          "per_second": 2123.718052992612
         },
         {
           "engine": "loci",
           "queries": "text",
           "clients": 8,
           "writes": false,
-          "per_second": 4919.578683602848
+          "per_second": 3683.741820962286
         },
         {
           "engine": "loci",
           "queries": "text",
           "clients": 16,
           "writes": false,
-          "per_second": 6595.46441952055
+          "per_second": 5261.23349782542
         },
         {
           "engine": "loci",
           "queries": "typing",
           "clients": 1,
           "writes": false,
-          "per_second": 121.46533786914856
+          "per_second": 116.35928035575088
         },
         {
           "engine": "loci",
           "queries": "typing",
           "clients": 4,
           "writes": false,
-          "per_second": 397.4929320476701
+          "per_second": 285.48645419703956
         },
         {
           "engine": "loci",
           "queries": "typing",
           "clients": 8,
           "writes": false,
-          "per_second": 606.3200214723432
+          "per_second": 458.8309245700789
         },
         {
           "engine": "loci",
           "queries": "typing",
           "clients": 16,
           "writes": false,
-          "per_second": 589.4325552955837
+          "per_second": 585.4652103927517
+        },
+        {
+          "engine": "loci",
+          "queries": "typos",
+          "clients": 1,
+          "writes": false,
+          "per_second": 84.54371474231692
+        },
+        {
+          "engine": "loci",
+          "queries": "typos",
+          "clients": 4,
+          "writes": false,
+          "per_second": 224.95995282135894
+        },
+        {
+          "engine": "loci",
+          "queries": "typos",
+          "clients": 8,
+          "writes": false,
+          "per_second": 400.93761699195505
+        },
+        {
+          "engine": "loci",
+          "queries": "typos",
+          "clients": 16,
+          "writes": false,
+          "per_second": 609.3144462807909
+        },
+        {
+          "engine": "loci",
+          "queries": "deep page",
+          "clients": 1,
+          "writes": true,
+          "per_second": 79.67076556090203
+        },
+        {
+          "engine": "loci",
+          "queries": "deep page",
+          "clients": 4,
+          "writes": true,
+          "per_second": 229.9732711710958
+        },
+        {
+          "engine": "loci",
+          "queries": "deep page",
+          "clients": 8,
+          "writes": true,
+          "per_second": 328.97312779780356
+        },
+        {
+          "engine": "loci",
+          "queries": "deep page",
+          "clients": 16,
+          "writes": true,
+          "per_second": 355.8640363180026
         },
         {
           "engine": "loci",
           "queries": "faceted",
           "clients": 1,
           "writes": true,
-          "per_second": 116.43213868906119
+          "per_second": 99.9894978772552
         },
         {
           "engine": "loci",
           "queries": "faceted",
           "clients": 4,
           "writes": true,
-          "per_second": 435.1177785447262
+          "per_second": 307.3575363148734
         },
         {
           "engine": "loci",
           "queries": "faceted",
           "clients": 8,
           "writes": true,
-          "per_second": 683.7596913663567
+          "per_second": 508.91666831414193
         },
         {
           "engine": "loci",
           "queries": "faceted",
           "clients": 16,
           "writes": true,
-          "per_second": 716.3086746625336
+          "per_second": 658.6046830856835
         },
         {
           "engine": "loci",
           "queries": "filtered",
           "clients": 1,
           "writes": true,
-          "per_second": 52.25237406403741
+          "per_second": 43.20711867589657
         },
         {
           "engine": "loci",
           "queries": "filtered",
           "clients": 4,
           "writes": true,
-          "per_second": 157.38941531025534
+          "per_second": 120.30830276626202
         },
         {
           "engine": "loci",
           "queries": "filtered",
           "clients": 8,
           "writes": true,
-          "per_second": 190.92156401570355
+          "per_second": 168.67579534910843
         },
         {
           "engine": "loci",
           "queries": "filtered",
           "clients": 16,
           "writes": true,
-          "per_second": 182.7824779779921
+          "per_second": 176.94536966235884
         },
         {
           "engine": "loci",
           "queries": "grouped",
           "clients": 1,
           "writes": true,
-          "per_second": 34.83319479612712
+          "per_second": 30.962865783524027
         },
         {
           "engine": "loci",
           "queries": "grouped",
           "clients": 4,
           "writes": true,
-          "per_second": 108.687449082994
+          "per_second": 81.60635102555798
         },
         {
           "engine": "loci",
           "queries": "grouped",
           "clients": 8,
           "writes": true,
-          "per_second": 142.8915547930085
+          "per_second": 112.8924136265788
         },
         {
           "engine": "loci",
           "queries": "grouped",
           "clients": 16,
           "writes": true,
-          "per_second": 130.29895298073228
+          "per_second": 124.82746087795273
+        },
+        {
+          "engine": "loci",
+          "queries": "multi-select facets",
+          "clients": 1,
+          "writes": true,
+          "per_second": 73.86323592901323
+        },
+        {
+          "engine": "loci",
+          "queries": "multi-select facets",
+          "clients": 4,
+          "writes": true,
+          "per_second": 225.78666250445082
+        },
+        {
+          "engine": "loci",
+          "queries": "multi-select facets",
+          "clients": 8,
+          "writes": true,
+          "per_second": 414.453011849389
+        },
+        {
+          "engine": "loci",
+          "queries": "multi-select facets",
+          "clients": 16,
+          "writes": true,
+          "per_second": 611.7854385584077
+        },
+        {
+          "engine": "loci",
+          "queries": "nested facets",
+          "clients": 1,
+          "writes": true,
+          "per_second": 13.121852395656592
+        },
+        {
+          "engine": "loci",
+          "queries": "nested facets",
+          "clients": 4,
+          "writes": true,
+          "per_second": 40.313326786019054
+        },
+        {
+          "engine": "loci",
+          "queries": "nested facets",
+          "clients": 8,
+          "writes": true,
+          "per_second": 59.3673545978657
+        },
+        {
+          "engine": "loci",
+          "queries": "nested facets",
+          "clients": 16,
+          "writes": true,
+          "per_second": 67.23962019978124
         },
         {
           "engine": "loci",
           "queries": "text",
           "clients": 1,
           "writes": true,
-          "per_second": 702.4977504267399
+          "per_second": 592.8030612117863
         },
         {
           "engine": "loci",
           "queries": "text",
           "clients": 4,
           "writes": true,
-          "per_second": 2766.9299652580803
+          "per_second": 1900.5011523481658
         },
         {
           "engine": "loci",
           "queries": "text",
           "clients": 8,
           "writes": true,
-          "per_second": 4661.316130285785
+          "per_second": 3042.240606175068
         },
         {
           "engine": "loci",
           "queries": "text",
           "clients": 16,
           "writes": true,
-          "per_second": 5937.803851202358
+          "per_second": 3442.2977104978595
         },
         {
           "engine": "loci",
           "queries": "typing",
           "clients": 1,
           "writes": true,
-          "per_second": 115.47597390113967
+          "per_second": 95.14652112710763
         },
         {
           "engine": "loci",
           "queries": "typing",
           "clients": 4,
           "writes": true,
-          "per_second": 379.91853811216674
+          "per_second": 271.87631130734223
         },
         {
           "engine": "loci",
           "queries": "typing",
           "clients": 8,
           "writes": true,
-          "per_second": 549.8818108869052
+          "per_second": 436.06916418184653
         },
         {
           "engine": "loci",
           "queries": "typing",
           "clients": 16,
           "writes": true,
-          "per_second": 554.7379621055918
+          "per_second": 539.5559844482743
+        },
+        {
+          "engine": "loci",
+          "queries": "typos",
+          "clients": 1,
+          "writes": true,
+          "per_second": 68.6955837447543
+        },
+        {
+          "engine": "loci",
+          "queries": "typos",
+          "clients": 4,
+          "writes": true,
+          "per_second": 215.4337096607635
+        },
+        {
+          "engine": "loci",
+          "queries": "typos",
+          "clients": 8,
+          "writes": true,
+          "per_second": 379.9483760464546
+        },
+        {
+          "engine": "loci",
+          "queries": "typos",
+          "clients": 16,
+          "writes": true,
+          "per_second": 523.4511265003664
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "deep page",
+          "clients": 1,
+          "writes": false,
+          "per_second": 116.92806974909269
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "deep page",
+          "clients": 4,
+          "writes": false,
+          "per_second": 450.9109341643299
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "deep page",
+          "clients": 8,
+          "writes": false,
+          "per_second": 771.469717111636
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "deep page",
+          "clients": 16,
+          "writes": false,
+          "per_second": 998.9810657410146
         },
         {
           "engine": "elasticsearch",
           "queries": "faceted",
           "clients": 1,
           "writes": false,
-          "per_second": 228.82190873990268
+          "per_second": 226.31121518390268
         },
         {
           "engine": "elasticsearch",
           "queries": "faceted",
           "clients": 4,
           "writes": false,
-          "per_second": 865.397295350751
+          "per_second": 876.6292539375457
         },
         {
           "engine": "elasticsearch",
           "queries": "faceted",
           "clients": 8,
           "writes": false,
-          "per_second": 1346.0787827672136
+          "per_second": 1380.4753135355538
         },
         {
           "engine": "elasticsearch",
           "queries": "faceted",
           "clients": 16,
           "writes": false,
-          "per_second": 1607.0076835574198
+          "per_second": 1636.9519860896996
         },
         {
           "engine": "elasticsearch",
           "queries": "filtered",
           "clients": 1,
           "writes": false,
-          "per_second": 389.2529785434627
+          "per_second": 388.3197935390913
         },
         {
           "engine": "elasticsearch",
           "queries": "filtered",
           "clients": 4,
           "writes": false,
-          "per_second": 1380.5109527968427
+          "per_second": 1389.159336176293
         },
         {
           "engine": "elasticsearch",
           "queries": "filtered",
           "clients": 8,
           "writes": false,
-          "per_second": 1880.5953745275588
+          "per_second": 1912.3952567538738
         },
         {
           "engine": "elasticsearch",
           "queries": "filtered",
           "clients": 16,
           "writes": false,
-          "per_second": 1930.5391161058426
+          "per_second": 2023.950850578575
         },
         {
           "engine": "elasticsearch",
           "queries": "grouped",
           "clients": 1,
           "writes": false,
-          "per_second": 197.32730169547818
+          "per_second": 198.86355133722438
         },
         {
           "engine": "elasticsearch",
           "queries": "grouped",
           "clients": 4,
           "writes": false,
-          "per_second": 700.7160367208444
+          "per_second": 702.1416585105093
         },
         {
           "engine": "elasticsearch",
           "queries": "grouped",
           "clients": 8,
           "writes": false,
-          "per_second": 1017.7745393707125
+          "per_second": 1038.5812687684634
         },
         {
           "engine": "elasticsearch",
           "queries": "grouped",
           "clients": 16,
           "writes": false,
-          "per_second": 1217.177531599814
+          "per_second": 1240.3065438825026
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "multi-select facets",
+          "clients": 1,
+          "writes": false,
+          "per_second": 376.46422865858074
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "multi-select facets",
+          "clients": 4,
+          "writes": false,
+          "per_second": 1473.1752211861183
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "multi-select facets",
+          "clients": 8,
+          "writes": false,
+          "per_second": 2424.9151836774304
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "multi-select facets",
+          "clients": 16,
+          "writes": false,
+          "per_second": 3091.482425216887
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "nested facets",
+          "clients": 1,
+          "writes": false,
+          "per_second": 13.051004069675955
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "nested facets",
+          "clients": 4,
+          "writes": false,
+          "per_second": 56.142471218051746
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "nested facets",
+          "clients": 8,
+          "writes": false,
+          "per_second": 88.19434188895492
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "nested facets",
+          "clients": 16,
+          "writes": false,
+          "per_second": 121.9107867889385
         },
         {
           "engine": "elasticsearch",
           "queries": "text",
           "clients": 1,
           "writes": false,
-          "per_second": 268.9614667871916
+          "per_second": 246.94514525173474
         },
         {
           "engine": "elasticsearch",
           "queries": "text",
           "clients": 4,
           "writes": false,
-          "per_second": 1057.3913552848267
+          "per_second": 972.4319861253937
         },
         {
           "engine": "elasticsearch",
           "queries": "text",
           "clients": 8,
           "writes": false,
-          "per_second": 1757.8131169032167
+          "per_second": 1635.0437295157774
         },
         {
           "engine": "elasticsearch",
           "queries": "text",
           "clients": 16,
           "writes": false,
-          "per_second": 2425.3987974767742
+          "per_second": 2282.3597891358877
         },
         {
           "engine": "elasticsearch",
           "queries": "typing",
           "clients": 1,
           "writes": false,
-          "per_second": 554.3529213915898
+          "per_second": 515.880436110924
         },
         {
           "engine": "elasticsearch",
           "queries": "typing",
           "clients": 4,
           "writes": false,
-          "per_second": 2112.807599096874
+          "per_second": 1970.1807331784535
         },
         {
           "engine": "elasticsearch",
           "queries": "typing",
           "clients": 8,
           "writes": false,
-          "per_second": 3319.141482936052
+          "per_second": 3258.830046053448
         },
         {
           "engine": "elasticsearch",
           "queries": "typing",
           "clients": 16,
           "writes": false,
-          "per_second": 4043.589825091192
+          "per_second": 4011.0270289630434
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "typos",
+          "clients": 1,
+          "writes": false,
+          "per_second": 58.83270919141422
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "typos",
+          "clients": 4,
+          "writes": false,
+          "per_second": 235.22963080011732
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "typos",
+          "clients": 8,
+          "writes": false,
+          "per_second": 428.7384867787935
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "typos",
+          "clients": 16,
+          "writes": false,
+          "per_second": 626.8289927457892
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "deep page",
+          "clients": 1,
+          "writes": true,
+          "per_second": 116.97543126025431
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "deep page",
+          "clients": 4,
+          "writes": true,
+          "per_second": 436.3707576247807
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "deep page",
+          "clients": 8,
+          "writes": true,
+          "per_second": 721.8474883335996
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "deep page",
+          "clients": 16,
+          "writes": true,
+          "per_second": 932.077993061276
         },
         {
           "engine": "elasticsearch",
           "queries": "faceted",
           "clients": 1,
           "writes": true,
-          "per_second": 218.67787742350242
+          "per_second": 203.18221403530487
         },
         {
           "engine": "elasticsearch",
           "queries": "faceted",
           "clients": 4,
           "writes": true,
-          "per_second": 808.5807739940298
+          "per_second": 787.2443326470773
         },
         {
           "engine": "elasticsearch",
           "queries": "faceted",
           "clients": 8,
           "writes": true,
-          "per_second": 1250.4723540785524
+          "per_second": 1218.7072563584416
         },
         {
           "engine": "elasticsearch",
           "queries": "faceted",
           "clients": 16,
           "writes": true,
-          "per_second": 1476.443517827604
+          "per_second": 1464.9199565736058
         },
         {
           "engine": "elasticsearch",
           "queries": "filtered",
           "clients": 1,
           "writes": true,
-          "per_second": 350.25935318256745
+          "per_second": 346.4266590087237
         },
         {
           "engine": "elasticsearch",
           "queries": "filtered",
           "clients": 4,
           "writes": true,
-          "per_second": 1257.8310464567319
+          "per_second": 1263.9167506187111
         },
         {
           "engine": "elasticsearch",
           "queries": "filtered",
           "clients": 8,
           "writes": true,
-          "per_second": 1753.9160901772184
+          "per_second": 1680.8179864748824
         },
         {
           "engine": "elasticsearch",
           "queries": "filtered",
           "clients": 16,
           "writes": true,
-          "per_second": 1891.8372832881203
+          "per_second": 1848.7015193991422
         },
         {
           "engine": "elasticsearch",
           "queries": "grouped",
           "clients": 1,
           "writes": true,
-          "per_second": 166.73986665067855
+          "per_second": 171.27058226482475
         },
         {
           "engine": "elasticsearch",
           "queries": "grouped",
           "clients": 4,
           "writes": true,
-          "per_second": 577.6519708478951
+          "per_second": 554.092774997889
         },
         {
           "engine": "elasticsearch",
           "queries": "grouped",
           "clients": 8,
           "writes": true,
-          "per_second": 772.437868742326
+          "per_second": 765.650802214337
         },
         {
           "engine": "elasticsearch",
           "queries": "grouped",
           "clients": 16,
           "writes": true,
-          "per_second": 842.1793343319066
+          "per_second": 937.9899913113355
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "multi-select facets",
+          "clients": 1,
+          "writes": true,
+          "per_second": 301.26711482149557
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "multi-select facets",
+          "clients": 4,
+          "writes": true,
+          "per_second": 1192.7162002113153
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "multi-select facets",
+          "clients": 8,
+          "writes": true,
+          "per_second": 2054.7595516889423
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "multi-select facets",
+          "clients": 16,
+          "writes": true,
+          "per_second": 2503.9465215848318
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "nested facets",
+          "clients": 1,
+          "writes": true,
+          "per_second": 11.612048803763827
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "nested facets",
+          "clients": 4,
+          "writes": true,
+          "per_second": 51.86819229976066
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "nested facets",
+          "clients": 8,
+          "writes": true,
+          "per_second": 83.321087658329
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "nested facets",
+          "clients": 16,
+          "writes": true,
+          "per_second": 100.87056295243609
         },
         {
           "engine": "elasticsearch",
           "queries": "text",
           "clients": 1,
           "writes": true,
-          "per_second": 147.0661322532831
+          "per_second": 144.8103221829708
         },
         {
           "engine": "elasticsearch",
           "queries": "text",
           "clients": 4,
           "writes": true,
-          "per_second": 511.20030185652143
+          "per_second": 517.355703398298
         },
         {
           "engine": "elasticsearch",
           "queries": "text",
           "clients": 8,
           "writes": true,
-          "per_second": 1123.947657644705
+          "per_second": 1058.878105906711
         },
         {
           "engine": "elasticsearch",
           "queries": "text",
           "clients": 16,
           "writes": true,
-          "per_second": 1983.1690260540483
+          "per_second": 1932.4283573394523
         },
         {
           "engine": "elasticsearch",
           "queries": "typing",
           "clients": 1,
           "writes": true,
-          "per_second": 311.9099273801437
+          "per_second": 315.440116370955
         },
         {
           "engine": "elasticsearch",
           "queries": "typing",
           "clients": 4,
           "writes": true,
-          "per_second": 1003.3357770090589
+          "per_second": 1036.9244105971675
         },
         {
           "engine": "elasticsearch",
           "queries": "typing",
           "clients": 8,
           "writes": true,
-          "per_second": 2133.4680863813655
+          "per_second": 2081.5285786068916
         },
         {
           "engine": "elasticsearch",
           "queries": "typing",
           "clients": 16,
           "writes": true,
-          "per_second": 3258.481995056641
+          "per_second": 3423.529825346763
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "typos",
+          "clients": 1,
+          "writes": true,
+          "per_second": 45.479116199496694
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "typos",
+          "clients": 4,
+          "writes": true,
+          "per_second": 170.6035120200333
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "typos",
+          "clients": 8,
+          "writes": true,
+          "per_second": 338.0023891092534
+        },
+        {
+          "engine": "elasticsearch",
+          "queries": "typos",
+          "clients": 16,
+          "writes": true,
+          "per_second": 464.7892021307924
         }
       ],
       "visible": {
         "elasticsearch": {
           "requests": 30,
-          "mean_ms": 1004.7857666666667,
-          "p50_ms": 1015.8466,
-          "p95_ms": 1055.3756999999998,
-          "p99_ms": 1064.0179
+          "mean_ms": 1021.7719033333335,
+          "p50_ms": 1021.7112,
+          "p95_ms": 1049.7225,
+          "p99_ms": 1075.469
         },
         "loci": {
           "requests": 30,
-          "mean_ms": 5.827013333333334,
-          "p50_ms": 5.6963,
-          "p95_ms": 6.5466999999999995,
-          "p99_ms": 7.0594
+          "mean_ms": 10.244409999999998,
+          "p50_ms": 8.4415,
+          "p95_ms": 26.096799999999998,
+          "p99_ms": 44.0561
         }
       },
       "rebuild": {
         "elasticsearch": {
-          "seconds": 21.7112315,
+          "seconds": 25.0897755,
           "products": 42994,
           "searches": {
-            "requests": 18767,
-            "mean_ms": 4.842485575744658,
-            "p50_ms": 4.0877,
-            "p95_ms": 10.4012,
-            "p99_ms": 14.5983
+            "requests": 20255,
+            "mean_ms": 5.1540923525055335,
+            "p50_ms": 4.273899999999999,
+            "p95_ms": 11.297400000000001,
+            "p99_ms": 15.2042
           },
           "failed": 0
         },
         "loci": {
-          "seconds": 282.3321097,
+          "seconds": 386.2967119,
           "products": 42994,
           "searches": {
-            "requests": 94048,
-            "mean_ms": 12.050786390992032,
-            "p50_ms": 3.3615,
-            "p95_ms": 56.955400000000004,
-            "p99_ms": 125.5509
+            "requests": 96835,
+            "mean_ms": 16.000222350389855,
+            "p50_ms": 4.6719,
+            "p95_ms": 65.7646,
+            "p99_ms": 164.82930000000002
           },
           "failed": 0
         }
-      }
+      },
+      "many_clients_commit": "f971214"
     }
   ]
 }

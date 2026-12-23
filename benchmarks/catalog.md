@@ -33,14 +33,14 @@ The command loads each index when it is missing, streaming the products to both 
 
 ## Whole catalog: listings, typing, typos and many clients
 
-Run on 2026-12-23 at commit 1c794f9 with Elasticsearch 8.19.25, on the same machine as the runs below. These two commands go further than `catalog-bench`. The products gain what a shop adds: attributes come from the data, while variant groups, prices, listing dates and stock in four shops are made up from a fixed seed, since no public set has them.
+Run on 2026-12-23 at commit 1c794f9, and with many clients at f971214, with Elasticsearch 8.19.25, on the same machine as the runs below. These two commands go further than `catalog-bench`. The products gain what a shop adds: attributes come from the data, while variant groups, prices, listing dates and stock in four shops are made up from a fixed seed, since no public set has them.
 
 - `loci catalog-compare` generates listings from the products themselves and checks that both engines return the same IDs in the same order, the same totals, groups and facet counts. It then scores judged queries whole, cut off after 1 to 6 letters, and with one or two typos, always against the judgements of the whole query.
 - `loci catalog-pressure` asks both engines over HTTP with 1, 4, 8 and 16 clients, with and without steady price and stock changes, and rebuilds the index behind an alias while clients search.
 
 Ranking settings were chosen on WANDS, so ESCI is the held-out test. The raw reports are [WANDS](catalog/wands-compare.json), [ESCI](catalog/esci-compare.json) and [many clients](catalog/wands-pressure.json). [Elasticsearch's index settings, mappings and one request per kind of listing](catalog/elasticsearch.json) are beside them.
 
-**Where Loci wins:** text search at any number of clients, Recall@100 on both sets, whole queries and typos on ESCI, the first letters on WANDS, deep pages, memory, and the time until a change shows. **Where it loses:** typos on WANDS, most listings with filters, facets or groups, the speed of search as you type, load time, rebuild time and disk size.
+**Where Loci wins:** text search at any number of clients, Recall@100 on both sets, whole queries and typos on ESCI, the first letters on WANDS, memory, and the time until a change shows. **Where it loses:** typos on WANDS, most listings with filters, facets or groups, the speed of search as you type, deep pages with several clients, load time, rebuild time and disk size.
 
 ### Do listings agree?
 
@@ -99,6 +99,8 @@ nDCG@10 for the same queries on both engines:
 
 On WANDS, Loci is significantly worse with typos. Everywhere else it is better or not significantly different. One typed letter says too little on ESCI for either engine to find a judged product.
 
+One random typo per query makes these scores move between runs. With five drawn per query, WANDS gives 0.676 against 0.707 for one typo (interval −0.050 to −0.013) and 0.660 against 0.684 for two (−0.043 to −0.009). Elasticsearch's lead comes from its fuzzy search also matching other endings and near spellings of words that are spelled right: on WANDS that lifts even correct queries from 0.696 to 0.715. Loci with other endings counted at half weight gained 0.008 to 0.014 on WANDS, but lost 0.012 to 0.014 on ESCI, where the same habit takes Elasticsearch from 0.201 to 0.174 on correct queries. So Loci does not do it.
+
 Recall@100 of the products judged Exact or E, for whole queries: WANDS 0.658 against 0.611 (+0.028 to +0.068, 379 queries), ESCI 0.469 against 0.414 (+0.043 to +0.067, 996 queries).
 
 ### Many clients
@@ -107,40 +109,56 @@ WANDS over HTTP: searches per second, with p50 / p95 / p99 ms. Each cell ran thr
 
 | Queries | Writes | Engine | 1 client | 4 clients | 8 clients | 16 clients |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
-| Text | no | Loci | 743/s (1.3 / 2.0 / 2.5) | 2,969/s (1.3 / 2.1 / 2.5) | 4,920/s (1.6 / 2.5 / 3.1) | 6,595/s (2.3 / 3.9 / 4.8) |
-| Text | no | Elasticsearch | 269/s (3.3 / 7.3 / 9.2) | 1,057/s (3.3 / 7.5 / 10.1) | 1,758/s (4.0 / 9.4 / 12.8) | 2,425/s (5.6 / 14.1 / 18.9) |
-| Text | yes | Loci | 702/s (1.3 / 2.1 / 2.5) | 2,767/s (1.3 / 2.2 / 2.6) | 4,661/s (1.6 / 2.6 / 3.2) | 5,938/s (2.5 / 4.2 / 5.6) |
-| Text | yes | Elasticsearch | 147/s (6.0 / 12.8 / 16.7) | 511/s (7.0 / 14.1 / 18.6) | 1,124/s (6.2 / 13.9 / 18.4) | 1,983/s (6.7 / 16.6 / 22.0) |
-| Typing | no | Loci | 121/s (8.1 / 15.9 / 18.7) | 397/s (10.0 / 19.5 / 23.6) | 606/s (13.1 / 25.9 / 30.6) | 589/s (26.6 / 55.0 / 67.2) |
-| Typing | no | Elasticsearch | 554/s (1.6 / 3.2 / 4.8) | 2,113/s (1.6 / 3.4 / 5.2) | 3,319/s (2.1 / 4.5 / 6.8) | 4,044/s (3.5 / 7.2 / 10.0) |
-| Typing | yes | Loci | 115/s (8.2 / 16.0 / 18.6) | 380/s (10.1 / 19.7 / 24.1) | 550/s (13.5 / 28.0 / 35.2) | 555/s (27.3 / 56.3 / 67.8) |
-| Typing | yes | Elasticsearch | 312/s (2.7 / 5.3 / 7.4) | 1,003/s (3.4 / 6.6 / 9.2) | 2,133/s (3.2 / 6.5 / 9.6) | 3,258/s (4.2 / 9.1 / 12.7) |
-| Filtered | no | Loci | 55/s (6.9 / 77.1 / 84.1) | 173/s (6.7 / 109.6 / 122.8) | 206/s (9.8 / 181.3 / 216.2) | 189/s (15.1 / 433.1 / 498.4) |
-| Filtered | no | Elasticsearch | 389/s (2.4 / 5.0 / 7.1) | 1,381/s (2.6 / 5.7 / 7.7) | 1,881/s (3.8 / 8.2 / 10.7) | 1,931/s (7.6 / 16.0 / 19.8) |
-| Filtered | yes | Loci | 52/s (6.9 / 76.7 / 81.8) | 157/s (7.3 / 115.9 / 130.3) | 191/s (10.5 / 189.1 / 222.2) | 183/s (19.0 / 431.5 / 500.6) |
-| Filtered | yes | Elasticsearch | 350/s (2.6 / 5.4 / 7.5) | 1,258/s (2.8 / 6.0 / 8.1) | 1,754/s (4.0 / 8.6 / 11.7) | 1,892/s (7.5 / 15.4 / 19.6) |
-| Faceted | no | Loci | 122/s (5.9 / 19.5 / 28.0) | 461/s (6.3 / 21.3 / 29.6) | 739/s (7.8 / 26.7 / 37.6) | 800/s (14.9 / 50.1 / 66.5) |
-| Faceted | no | Elasticsearch | 229/s (3.8 / 8.7 / 10.6) | 865/s (4.0 / 9.4 / 12.3) | 1,346/s (5.3 / 12.3 / 16.1) | 1,607/s (9.2 / 19.8 / 24.3) |
-| Faceted | yes | Loci | 116/s (6.1 / 19.9 / 27.7) | 435/s (6.6 / 21.7 / 30.1) | 684/s (8.5 / 28.0 / 39.6) | 716/s (16.5 / 52.2 / 68.4) |
-| Faceted | yes | Elasticsearch | 219/s (4.0 / 8.9 / 10.8) | 809/s (4.2 / 9.8 / 12.0) | 1,250/s (5.5 / 12.6 / 16.3) | 1,476/s (9.5 / 20.7 / 25.7) |
-| Grouped | no | Loci | 37/s (16.9 / 90.8 / 102.6) | 112/s (23.3 / 119.2 / 144.1) | 147/s (32.8 / 188.7 / 225.1) | 134/s (61.2 / 455.6 / 510.4) |
-| Grouped | no | Elasticsearch | 197/s (4.4 / 10.4 / 11.8) | 701/s (5.1 / 11.9 / 13.6) | 1,018/s (7.0 / 16.3 / 19.9) | 1,217/s (12.1 / 27.3 / 33.7) |
-| Grouped | yes | Loci | 35/s (17.6 / 90.2 / 101.5) | 109/s (23.5 / 123.2 / 145.7) | 143/s (33.7 / 189.3 / 218.7) | 130/s (63.2 / 463.7 / 525.4) |
-| Grouped | yes | Elasticsearch | 167/s (5.1 / 11.8 / 14.6) | 578/s (5.9 / 14.0 / 18.3) | 772/s (9.1 / 20.9 / 28.2) | 842/s (16.4 / 39.4 / 51.7) |
+| Text | no | Loci | 669/s (1.4 / 2.3 / 2.8) | 2,124/s (1.8 / 3.0 / 3.6) | 3,684/s (2.1 / 3.6 / 4.5) | 5,261/s (2.9 / 5.4 / 7.1) |
+| Text | no | Elasticsearch | 247/s (3.7 / 7.9 / 11.4) | 972/s (3.7 / 8.3 / 11.9) | 1,635/s (4.4 / 10.1 / 14.6) | 2,282/s (6.0 / 14.8 / 20.6) |
+| Text | yes | Loci | 593/s (1.6 / 2.6 / 3.2) | 1,901/s (2.0 / 3.3 / 4.1) | 3,042/s (2.4 / 4.4 / 5.6) | 3,442/s (4.2 / 8.6 / 11.2) |
+| Text | yes | Elasticsearch | 145/s (6.2 / 13.1 / 17.0) | 517/s (6.9 / 14.4 / 18.8) | 1,059/s (6.6 / 14.9 / 20.3) | 1,932/s (6.9 / 17.4 / 23.9) |
+| Typos | no | Loci | 85/s (10.6 / 26.6 / 36.8) | 225/s (16.4 / 35.5 / 59.1) | 401/s (18.4 / 38.9 / 65.2) | 609/s (24.2 / 53.6 / 85.2) |
+| Typos | no | Elasticsearch | 59/s (16.1 / 30.6 / 45.0) | 235/s (15.7 / 31.4 / 44.7) | 429/s (17.2 / 35.5 / 49.2) | 627/s (23.3 / 50.1 / 62.6) |
+| Typos | yes | Loci | 69/s (12.3 / 31.0 / 44.1) | 215/s (16.5 / 35.9 / 58.9) | 380/s (18.9 / 41.3 / 66.1) | 523/s (27.1 / 61.6 / 93.5) |
+| Typos | yes | Elasticsearch | 45/s (20.5 / 38.0 / 55.0) | 171/s (20.7 / 44.2 / 60.7) | 338/s (21.1 / 43.1 / 58.5) | 465/s (30.9 / 62.9 / 81.4) |
+| Typing | no | Loci | 116/s (8.3 / 16.2 / 21.3) | 285/s (13.9 / 25.9 / 31.7) | 459/s (17.0 / 32.4 / 39.6) | 585/s (26.9 / 51.9 / 60.5) |
+| Typing | no | Elasticsearch | 516/s (1.7 / 3.6 / 5.4) | 1,970/s (1.7 / 3.7 / 5.7) | 3,259/s (2.1 / 4.5 / 6.8) | 4,011/s (3.6 / 7.2 / 10.1) |
+| Typing | yes | Loci | 95/s (9.9 / 21.5 / 27.4) | 272/s (14.0 / 26.4 / 35.4) | 436/s (17.6 / 33.4 / 40.5) | 540/s (28.5 / 55.5 / 73.4) |
+| Typing | yes | Elasticsearch | 315/s (2.7 / 5.4 / 7.7) | 1,037/s (3.3 / 6.5 / 9.0) | 2,082/s (3.2 / 7.0 / 10.1) | 3,424/s (4.0 / 8.5 / 12.0) |
+| Filtered | no | Loci | 55/s (6.1 / 77.0 / 86.2) | 121/s (10.0 / 151.0 / 168.5) | 171/s (11.0 / 235.4 / 268.8) | 182/s (15.8 / 465.2 / 519.2) |
+| Filtered | no | Elasticsearch | 388/s (2.4 / 5.3 / 7.1) | 1,389/s (2.6 / 5.8 / 7.7) | 1,912/s (3.7 / 8.0 / 10.7) | 2,024/s (7.2 / 15.0 / 18.8) |
+| Filtered | yes | Loci | 43/s (8.0 / 89.2 / 95.7) | 120/s (9.9 / 148.9 / 166.2) | 169/s (11.8 / 234.6 / 269.8) | 177/s (19.9 / 448.9 / 499.7) |
+| Filtered | yes | Elasticsearch | 346/s (2.5 / 5.8 / 7.5) | 1,264/s (2.7 / 6.3 / 8.3) | 1,681/s (4.1 / 9.0 / 11.4) | 1,849/s (7.7 / 15.8 / 20.0) |
+| Faceted | no | Loci | 123/s (5.8 / 20.3 / 27.8) | 335/s (8.3 / 30.9 / 43.4) | 585/s (9.9 / 34.7 / 45.4) | 800/s (14.8 / 50.6 / 68.1) |
+| Faceted | no | Elasticsearch | 226/s (3.8 / 8.7 / 11.5) | 877/s (3.9 / 9.4 / 12.2) | 1,380/s (5.1 / 11.9 / 15.1) | 1,637/s (8.9 / 19.0 / 24.1) |
+| Faceted | yes | Loci | 100/s (7.0 / 24.2 / 31.3) | 307/s (9.1 / 32.5 / 43.4) | 509/s (11.3 / 38.7 / 51.3) | 659/s (18.3 / 55.9 / 73.9) |
+| Faceted | yes | Elasticsearch | 203/s (4.1 / 9.3 / 12.2) | 787/s (4.3 / 9.9 / 12.8) | 1,219/s (5.6 / 13.0 / 16.5) | 1,465/s (9.7 / 20.4 / 26.2) |
+| Multi-select facets | no | Loci | 89/s (7.0 / 35.0 / 57.5) | 234/s (10.2 / 49.3 / 105.0) | 440/s (10.9 / 52.3 / 110.5) | 706/s (13.7 / 64.0 / 125.6) |
+| Multi-select facets | no | Elasticsearch | 376/s (1.9 / 6.4 / 7.4) | 1,473/s (1.9 / 6.4 / 8.1) | 2,425/s (2.4 / 7.9 / 10.7) | 3,091/s (4.2 / 11.7 / 15.7) |
+| Multi-select facets | yes | Loci | 74/s (8.2 / 37.0 / 70.2) | 226/s (10.5 / 50.2 / 88.2) | 414/s (11.6 / 56.4 / 112.5) | 612/s (17.2 / 70.9 / 131.1) |
+| Multi-select facets | yes | Elasticsearch | 301/s (2.5 / 7.2 / 9.3) | 1,193/s (2.5 / 7.2 / 9.4) | 2,055/s (2.9 / 8.6 / 12.1) | 2,504/s (5.1 / 13.6 / 18.6) |
+| Nested facets | no | Loci | 15/s (47.1 / 178.4 / 198.8) | 41/s (70.6 / 254.1 / 270.2) | 60/s (94.5 / 317.3 / 393.8) | 76/s (183.5 / 417.4 / 507.8) |
+| Nested facets | no | Elasticsearch | 13/s (15.0 / 264.0 / 265.3) | 56/s (18.5 / 271.8 / 293.9) | 88/s (25.1 / 307.3 / 341.1) | 122/s (37.0 / 454.5 / 479.0) |
+| Nested facets | yes | Loci | 13/s (46.8 / 190.1 / 197.7) | 40/s (72.4 / 260.2 / 278.6) | 59/s (101.1 / 333.8 / 382.7) | 67/s (216.7 / 479.1 / 575.7) |
+| Nested facets | yes | Elasticsearch | 12/s (22.6 / 283.6 / 283.9) | 52/s (22.1 / 279.3 / 297.5) | 83/s (30.4 / 318.3 / 338.7) | 101/s (48.7 / 475.9 / 531.3) |
+| Grouped | no | Loci | 35/s (18.2 / 90.8 / 101.0) | 84/s (32.8 / 156.4 / 182.4) | 117/s (43.5 / 240.9 / 275.2) | 132/s (64.2 / 443.0 / 522.7) |
+| Grouped | no | Elasticsearch | 199/s (4.5 / 10.4 / 12.3) | 702/s (5.0 / 11.9 / 14.0) | 1,039/s (6.9 / 16.1 / 19.7) | 1,240/s (11.7 / 26.1 / 35.1) |
+| Grouped | yes | Loci | 31/s (20.7 / 100.3 / 116.4) | 82/s (32.9 / 164.2 / 184.2) | 113/s (43.8 / 243.6 / 288.6) | 125/s (68.0 / 453.3 / 541.2) |
+| Grouped | yes | Elasticsearch | 171/s (4.9 / 11.6 / 14.1) | 554/s (6.2 / 14.8 / 18.9) | 766/s (9.0 / 21.3 / 29.7) | 938/s (14.7 / 36.2 / 47.5) |
+| Deep page | no | Loci | 97/s (3.5 / 52.9 / 86.9) | 238/s (5.1 / 92.3 / 156.0) | 342/s (6.0 / 145.9 / 241.4) | 375/s (8.0 / 285.1 / 491.1) |
+| Deep page | no | Elasticsearch | 117/s (6.4 / 24.2 / 35.1) | 451/s (6.6 / 25.0 / 36.0) | 771/s (7.7 / 29.8 / 45.7) | 999/s (12.4 / 44.7 / 68.2) |
+| Deep page | yes | Loci | 80/s (4.4 / 58.6 / 103.6) | 230/s (5.3 / 94.5 / 153.7) | 329/s (6.4 / 145.9 / 242.3) | 356/s (10.2 / 280.6 / 489.4) |
+| Deep page | yes | Elasticsearch | 117/s (6.3 / 24.4 / 34.3) | 436/s (6.6 / 24.9 / 37.9) | 722/s (8.0 / 30.6 / 47.4) | 932/s (12.7 / 45.7 / 66.2) |
 
-At 16 clients Loci answers 2.7 times as many text searches as Elasticsearch, and 10 times fewer filtered listings. The clients shared the machine with both servers. Beyond 8 clients Loci's listings gain nothing.
+At 16 clients Loci answers 2.3 times as many text searches as Elasticsearch, about as many with a typo, and 11 times fewer filtered listings. The clients shared the machine with both servers. Beyond 8 clients Loci's filtered, grouped and deep pages gain little. An earlier run the same day gave Loci 6,595 text searches a second at 16 clients and a rebuild of 282 s, so expect differences of a quarter between runs.
 
 | | Loci | Elasticsearch |
 | --- | ---: | ---: |
-| Stock change until a filtered listing shows it, p50 / p99 | 5.7 / 7.1 ms | 1,016 / 1,064 ms |
-| Rebuild behind an alias, four clients searching | 282 s | 22 s |
-| Searches during the rebuild, p50 / p95 / p99 | 3.4 / 57.0 / 125.6 ms | 4.1 / 10.4 / 14.6 ms |
-| Failed searches during the rebuild | 0 of 94,048 | 0 of 18,767 |
+| Stock change until a filtered listing shows it, p50 / p99 | 8.4 / 44.1 ms | 1,022 / 1,075 ms |
+| Rebuild behind an alias, four clients searching | 386 s | 25 s |
+| Searches during the rebuild, p50 / p95 / p99 | 4.7 / 65.8 / 164.8 ms | 4.3 / 11.3 / 15.2 ms |
+| Failed searches during the rebuild | 0 of 96,835 | 0 of 20,255 |
 | Loading WANDS, nothing else running | 81 s | not measured |
 | Loading ESCI, nothing else running | 1,407 s | 230 s |
 | WANDS on disk | 1.27 GB | 0.15 GB |
 | ESCI on disk | 8.9 GB | 1.7 GB |
-| Memory after the run, peak | 105 MB, 291 MB | 4.9 GB (4 GB heap) |
+| Memory after the run, peak | 129 MB, 810 MB | 5.5 GB (4 GB heap) |
 
 Elasticsearch shows a change at its next refresh, once a second by default. Its memory is mostly the heap this benchmark gives it. Its ESCI load is from a run earlier that night, on the same data. Loci loads slowly because a batch rewrites an index page for almost every word in it.
 

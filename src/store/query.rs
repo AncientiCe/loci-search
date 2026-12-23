@@ -1,3 +1,4 @@
+use super::fields;
 use super::{ACCESS, Document, Snapshot};
 use anyhow::{Result, ensure};
 use rusqlite::types::Value as SqlValue;
@@ -742,9 +743,14 @@ fn field_values(value: &Value) -> &[Value] {
     }
 }
 
-fn facets(matches: &[(Document, f64)], fields: &[String]) -> BTreeMap<String, Vec<Bucket>> {
+fn facets(
+    matches: &[(Document, f64)],
+    keys: &[String],
+    settings: &Value,
+) -> BTreeMap<String, Vec<Bucket>> {
     let mut result = BTreeMap::new();
-    for key in fields {
+    for key in keys {
+        let numbers = fields::counts_numbers(settings, key);
         let mut counts = BTreeMap::<String, Bucket>::new();
         for (doc, _) in matches {
             if let Some(value) = field(doc, key) {
@@ -753,6 +759,11 @@ fn facets(matches: &[(Document, f64)], fields: &[String]) -> BTreeMap<String, Ve
                     .iter()
                     .filter(|x| !x.is_null() && !x.is_object() && !x.is_array())
                 {
+                    let item = if numbers {
+                        &fields::one_number(item)
+                    } else {
+                        item
+                    };
                     let identity = item.to_string();
                     if seen.insert(identity.clone()) {
                         counts
@@ -1537,7 +1548,7 @@ impl Snapshot {
         {
             facet_sets.insert(
                 key.clone(),
-                facets(&without(Some(key)), std::slice::from_ref(key)),
+                facets(&without(Some(key)), std::slice::from_ref(key), &settings),
             );
         }
         let mut name_sets = Vec::new();
@@ -1566,7 +1577,7 @@ impl Snapshot {
         } else {
             (true, None)
         };
-        let mut facets = facets(&matches, &request.facets);
+        let mut facets = facets(&matches, &request.facets, &settings);
         facets.extend(facet_sets.into_values().flatten());
         let mut nested_facets = nested_facets(&matches, &request.nested_facets)?;
         for (path, name, buckets) in name_sets {

@@ -171,9 +171,10 @@ impl Cell {
     /// The facet value this cell stands for.
     pub(super) fn facet_value(self, values: FacetValues) -> Result<Value> {
         Ok(match (values, self) {
-            (FacetValues::Text, Self::Text(text)) => Value::String(text),
+            (FacetValues::Text | FacetValues::Date, Self::Text(text)) => Value::String(text),
             (FacetValues::Boolean, Self::Number(key)) => Value::Bool(unsortable(key) != 0.0),
             (FacetValues::Integer, Self::Number(key)) => Value::from(unsortable(key) as i64),
+            (FacetValues::Number, Self::Number(key)) => facet_number(unsortable(key)),
             (_, other) => anyhow::bail!("unexpected facet value {other:?}"),
         })
     }
@@ -789,22 +790,51 @@ pub(super) enum FacetValues {
     Boolean,
     /// Stored as `f64`, exact while every value stays below 2^53.
     Integer,
+    /// Like an integer, but may have a fraction; see [`one_number`].
+    Number,
+    /// Strings as they were written, beside whole seconds. A date given as a number has no
+    /// string.
+    Date,
+}
+
+/// The number that a facet counts `value` under: `2` and `2.0` are one, `2`. A number too
+/// large for `f64` to hold exactly stays as it is written.
+pub(super) fn one_number(value: &Value) -> Value {
+    match value.as_f64() {
+        Some(number) if number.abs() < EXACT_INTEGER => facet_number(number),
+        _ => value.clone(),
+    }
+}
+
+fn facet_number(number: f64) -> Value {
+    if number.fract() == 0.0 {
+        Value::from(number as i64)
+    } else {
+        Value::from(number)
+    }
+}
+
+/// Whether a facet on `key` counts numbers by value, not by how they are written.
+pub(super) fn counts_numbers(settings: &Value, key: &str) -> bool {
+    facet_table(settings, key).is_some_and(|(.., values)| matches!(values, FacetValues::Number))
 }
 
 /// The table and stored field name that hold `key`'s facet values, when stored rows give
-/// the buckets the scan gives. A `number` field can hold `2` and `2.0`, which the scan
-/// counts apart and the index stores as one value, and dates have several spellings.
+/// the buckets the scan gives. A list of dates may hold two spellings of one second, so its
+/// rows do not tell whether every date has a string.
 pub(super) fn facet_table(
     settings: &Value,
     key: &str,
 ) -> Option<(String, &'static str, FacetValues)> {
     let (name, kind) = resolve(settings, key)?;
-    let (declared, _) = mapping::kind(mapping::declaration(settings, &name)?).ok()?;
+    let (declared, array) = mapping::kind(mapping::declaration(settings, &name)?).ok()?;
     Some(match (kind, declared) {
         (Kind::String, _) => (name, "loci_field_strings", FacetValues::Text),
         (Kind::Boolean, _) => (name, "loci_field_numbers", FacetValues::Boolean),
         (Kind::Number, "integer") => (name, "loci_field_numbers", FacetValues::Integer),
-        _ => return None,
+        (Kind::Number, _) => (name, "loci_field_numbers", FacetValues::Number),
+        (Kind::Date, _) if !array => (name, "loci_field_strings", FacetValues::Date),
+        (Kind::Date, _) => return None,
     })
 }
 
@@ -891,14 +921,15 @@ pub(super) fn has_column(settings: &Value, field: &str) -> bool {
 }
 
 /// The facet table of `key` when every document holds at most one value there, so its
-/// stored rows also identify each document's group.
+/// stored rows also identify each document's group. Groups tell `2` from `2.0`, which the
+/// rows of a number do not, and dates by their spelling.
 pub(super) fn group_table(
     settings: &Value,
     key: &str,
 ) -> Option<(String, &'static str, FacetValues)> {
     let found = facet_table(settings, key)?;
     let (_, array) = mapping::kind(mapping::declaration(settings, &found.0)?).ok()?;
-    (!array).then_some(found)
+    (!array && !matches!(found.2, FacetValues::Number | FacetValues::Date)).then_some(found)
 }
 
 /// The table holding a nested facet's pair rows, how to read their values, and the field

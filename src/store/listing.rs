@@ -742,6 +742,16 @@ impl Snapshot {
         Ok(arranged)
     }
 
+    /// Whether every date of the single-valued field `name` was given as a string.
+    fn dates_written(&self, name: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT (SELECT count(*) FROM loci_field_numbers WHERE idx=?1 AND field=?2)
+                  = (SELECT count(*) FROM loci_field_strings WHERE idx=?1 AND field=?2)",
+            [&self.index, name],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Whether every stored value of the field at parameter `field` is an integer that its
     /// `f64` holds exactly.
     fn integers_fit(&self, table: &str, field: usize, params: &[Sql]) -> Result<bool> {
@@ -924,11 +934,16 @@ impl Snapshot {
         let Some((name, table, values)) = fields::facet_table(settings, key) else {
             return Ok(None);
         };
-        if let FacetValues::Integer = values {
-            let params = [&self.index, "", &name].map(|text| Sql::Text(text.to_owned()));
-            if !self.integers_fit(table, 3, &params)? {
-                return Ok(None);
+        let counted = match values {
+            FacetValues::Integer | FacetValues::Number => {
+                let params = [&self.index, "", &name].map(|text| Sql::Text(text.to_owned()));
+                self.integers_fit(table, 3, &params)?
             }
+            FacetValues::Date => self.dates_written(&name)?,
+            FacetValues::Text | FacetValues::Boolean => true,
+        };
+        if !counted {
+            return Ok(None);
         }
         let facet = Facet {
             table,
@@ -1177,6 +1192,20 @@ mod tests {
 
     fn value(random: &mut Random, field: &str) -> Value {
         match field {
+            "cost" => random.pick(&[
+                json!(0),
+                json!(-0.0),
+                json!(1.5),
+                json!(2),
+                json!(2.0),
+                json!(-3),
+            ]),
+            "made" => random.pick(&[
+                json!("1970-01-01T00:00:00Z"),
+                json!("1970-01-01T01:00:00+01:00"),
+                json!("1970-01-01T00:00:00.5Z"),
+                json!("2025-06-01T00:00:00Z"),
+            ]),
             "price" => random.pick(&[
                 json!(0),
                 json!(-0.0),
@@ -1209,8 +1238,9 @@ mod tests {
         }
     }
 
-    const FIELDS: [&str; 9] = [
-        "price", "qty", "name", "tags", "when", "open", "stock.a", "stock.b", "label.a",
+    const FIELDS: [&str; 11] = [
+        "cost", "made", "price", "qty", "name", "tags", "when", "open", "stock.a", "stock.b",
+        "label.a",
     ];
 
     fn filter(random: &mut Random, depth: u32) -> Value {
@@ -1314,7 +1344,7 @@ mod tests {
         let catalog = Catalog::open(dir.path().join("catalog.sqlite"))?;
         let settings = json!({"mappings":{
             "price":"number", "qty":"integer", "name":"keyword", "tags":"keyword[]",
-            "when":"date", "open":"boolean", "stock.*":"integer",
+            "when":"date", "made":"date", "cost":"number", "open":"boolean", "stock.*":"integer",
             "label.*":{"type":"keyword","collation":"de"},
             "attributes":{"type":"nested","properties":{
                 "name":"keyword","value":"keyword","rank":"integer","on":"boolean"}},
@@ -1352,6 +1382,7 @@ mod tests {
         let snapshot = catalog.snapshot("items")?;
         let mut indexed = 0;
         let mut faceted = 0;
+        let mut measured = [0; 2];
         let mut grouped = 0;
         let mut nested = 0;
         let mut multi = 0;
@@ -1384,6 +1415,8 @@ mod tests {
                         "label.a",
                         "price",
                         "when",
+                        "cost",
+                        "made",
                     ])
                 })
                 .collect();
@@ -1430,7 +1463,7 @@ mod tests {
             }
             if random.below(3) == 0 {
                 request["group"] = json!({
-                    "field": random.pick(&["name", "qty", "open", "stock.a", "fields.name", "tags", "price"]),
+                    "field": random.pick(&["name", "qty", "open", "stock.a", "fields.name", "tags", "price", "cost", "made"]),
                     "size": random.below(4),
                 });
             }
@@ -1454,6 +1487,9 @@ mod tests {
             );
             if !listed.facets.is_empty() {
                 faceted += 1;
+            }
+            for (key, found) in ["cost", "made"].iter().zip(&mut measured) {
+                *found += usize::from(listed.facets.contains_key(*key));
             }
             assert_eq!(listed.total_groups, scanned.total_groups, "{context}");
             assert_eq!(
@@ -1502,6 +1538,10 @@ mod tests {
         assert!(
             nested_filters > 100,
             "only {nested_filters} nested filters took the index path"
+        );
+        assert!(
+            measured.iter().all(|found| *found > 50),
+            "only {measured:?} facets on numbers and dates took the index path"
         );
         assert!(
             faceted > 300,

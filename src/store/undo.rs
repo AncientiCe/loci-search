@@ -5,7 +5,7 @@
 //! documents it changes as they were, with a marker that the generation is covered. To
 //! resume a cursor from an older generation, the old copies are put back in a transaction
 //! that is never committed, and the page is computed there as any other.
-use super::{Batch, Catalog, Document, Snapshot, connect, generation};
+use super::{Batch, Catalog, Document, Snapshot, generation};
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
@@ -108,7 +108,7 @@ pub(super) struct Rewound {
 impl Catalog {
     pub(super) fn rewind(&self, index: &str, to: u64, principals: &[String]) -> Result<Rewound> {
         let turn = self.turn()?;
-        let db = connect(&self.path)?;
+        let db = self.reader()?;
         db.execute_batch("BEGIN IMMEDIATE")?;
         ensure!(
             covered(&db, index, to)?,

@@ -139,7 +139,7 @@ impl Catalog {
             }
             let page = rewound.snapshot.search(request, principals)?;
             drop(rewound);
-            (page, connect(&self.path)?)
+            (page, self.reader()?)
         };
         let next_cursor = more(&page, request)
             .map(|end| cursor.token(&db, index, principals, end))

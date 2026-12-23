@@ -31,6 +31,9 @@ use tokio::sync::Semaphore;
 
 const BODY_LIMIT: usize = 8 * 1024 * 1024;
 
+/// Requests that may wait for a worker, per worker. Each may hold a body of [`BODY_LIMIT`].
+const WAITING: usize = 8;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Credential {
@@ -51,6 +54,8 @@ struct Inner {
     semantic: semantic::RegionalService,
     credentials: Option<Vec<Credential>>,
     workers: Arc<Semaphore>,
+    /// Places for requests at work or waiting for a worker.
+    places: Arc<Semaphore>,
     searches: AtomicU64,
     writes: AtomicU64,
 }
@@ -135,13 +140,16 @@ impl App {
     where
         F: FnOnce(&Inner) -> Result<Value> + Send + 'static,
     {
-        let permit =
-            self.0.workers.clone().try_acquire_owned().map_err(|_| {
+        let place =
+            self.0.places.clone().try_acquire_owned().map_err(|_| {
                 ApiError(StatusCode::TOO_MANY_REQUESTS, "worker queue is full".into())
             })?;
+        let worker = self.0.workers.clone().acquire_owned().await;
+        let worker = worker.map_err(|error| failure(error.into()))?;
         let state = self.0.clone();
         tokio::task::spawn_blocking(move || {
-            let _permit = permit;
+            // Held to the end even when the client has gone and nothing awaits the result.
+            let _held = (place, worker);
             f(&state)
         })
         .await
@@ -189,6 +197,9 @@ fn listen(
     }
     let data = data.to_path_buf();
     fs::create_dir_all(&data)?;
+    let workers = std::thread::available_parallelism()
+        .map_or(4, usize::from)
+        .clamp(4, 32);
     let state = App(Arc::new(Inner {
         catalog: Catalog::open(data.join("catalog.sqlite"))?,
         semantic: semantic::RegionalService::new(
@@ -198,11 +209,8 @@ fn listen(
         )?,
         data,
         credentials,
-        workers: Arc::new(Semaphore::new(
-            std::thread::available_parallelism()
-                .map_or(4, usize::from)
-                .clamp(4, 32),
-        )),
+        workers: Arc::new(Semaphore::new(workers)),
+        places: Arc::new(Semaphore::new(workers * (1 + WAITING))),
         searches: AtomicU64::new(0),
         writes: AtomicU64::new(0),
     }));
@@ -1371,7 +1379,8 @@ mod tests {
             .unwrap();
         let statuses = Arc::new(Mutex::new(Vec::new()));
         std::thread::scope(|scope| {
-            for _ in 0..64 {
+            // More than the most workers and the requests that wait for them.
+            for _ in 0..32 * (1 + WAITING) + 1 {
                 let statuses = Arc::clone(&statuses);
                 let url = format!("{base}/v1/indexes/logs/bulk");
                 let kept = &kept;

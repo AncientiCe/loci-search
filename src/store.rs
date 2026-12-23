@@ -11,6 +11,7 @@ mod listing;
 mod postings;
 mod query;
 mod ranked;
+mod reader;
 mod scores;
 pub use encoded::{EncodedPassage, PreparedDocument};
 mod mapping;
@@ -75,6 +76,7 @@ pub struct WriteResult {
 pub struct Catalog {
     path: PathBuf,
     turns: std::sync::Arc<turn::Turns>,
+    idle: std::sync::Arc<reader::Idle>,
 }
 
 /// How long a write waits for others to finish.
@@ -178,7 +180,12 @@ impl Catalog {
         Ok(Self {
             path: path.to_owned(),
             turns: turn::Turns::of(path)?,
+            idle: std::sync::Arc::default(),
         })
+    }
+
+    fn reader(&self) -> Result<reader::Reader> {
+        self.idle.reader(&self.path)
     }
 
     /// Wait for the other writes in this process. Hold the turn until the write commits.
@@ -253,7 +260,7 @@ impl Catalog {
 
     /// Every alias and the index it names, by alias.
     pub fn aliases(&self) -> Result<BTreeMap<String, String>> {
-        let db = connect(&self.path)?;
+        let db = self.reader()?;
         let mut statement = db.prepare("SELECT name, idx FROM loci_aliases ORDER BY name")?;
         let aliases = statement
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -263,7 +270,7 @@ impl Catalog {
 
     /// The index `name` stands for: itself, or the index an alias of that name points at.
     pub fn resolve(&self, name: &str) -> Result<String> {
-        let db = connect(&self.path)?;
+        let db = self.reader()?;
         let target: Option<String> = db
             .query_row("SELECT idx FROM loci_aliases WHERE name=?1", [name], |r| {
                 r.get(0)
@@ -273,7 +280,7 @@ impl Catalog {
     }
 
     pub fn list_indexes(&self) -> Result<Vec<String>> {
-        let db = connect(&self.path)?;
+        let db = self.reader()?;
         let mut statement = db.prepare("SELECT name FROM loci_indexes ORDER BY name")?;
         let names = statement
             .query_map([], |r| r.get(0))?
@@ -419,7 +426,7 @@ impl Catalog {
 
     /// A snapshot pins all subsequent reads to the same committed generation.
     pub fn snapshot(&self, index: &str) -> Result<Snapshot> {
-        let db = connect(&self.path)?;
+        let db = self.reader()?;
         db.execute_batch("BEGIN DEFERRED")?;
         let generation = generation(&db, index)?;
         Ok(Snapshot {
@@ -627,7 +634,7 @@ impl<'a> Batch<'a> {
 }
 
 pub struct Snapshot {
-    db: Connection,
+    db: reader::Reader,
     index: String,
     pub generation: u64,
 }
